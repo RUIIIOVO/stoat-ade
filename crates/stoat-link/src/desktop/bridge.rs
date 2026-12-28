@@ -1,6 +1,6 @@
 use super::*;
-use crate::{Host, Pane, PaneId, Request, Response};
-use stoat_herdr::{Attachment, Client, Snapshot, Terminal};
+use crate::{CloseInput, ClosePrompt, Host, Pane, PaneId, Request, Response};
+use stoat_herdr::{Attachment, Client, CloseIntent, CloseWarning, Snapshot, Terminal};
 use tokio::{sync::Semaphore, time::timeout};
 
 pub(super) async fn listen(shared: Arc<Shared>, ep: Endpoint, generation: u64) {
@@ -516,7 +516,11 @@ impl Session {
                 }
                 hosts.sort_by(|a, b| a.name.cmp(&b.name));
                 let panes = snapshot.terminals.iter().map(pane).collect();
-                return Ok(Response::Sessions { panes, hosts });
+                return Ok(Response::Sessions {
+                    panes,
+                    hosts,
+                    close_guard: true,
+                });
             }
             Request::Read { pane: id, lines } | Request::ReadUpdates { pane: id, lines } => {
                 let t = target(&snapshot, &id)?;
@@ -651,14 +655,44 @@ impl Session {
                 client.label(&id.address, "title", title.trim())?;
             }
             Request::Close {
-                pane: id,
+                pane,
                 confirmed,
+                confirm_task,
             } => {
-                let t = target(&snapshot, &id)?;
-                if !confirmed && t.has_active_task() {
-                    return Err("confirm: task running".into());
+                let terminal = target(&snapshot, &pane)?;
+                // Old phones also sent "confirmed" when task warnings were
+                // disabled. They cannot explicitly consent to losing input.
+                let intent = if confirmed && confirm_task.is_some() {
+                    CloseIntent::Confirmed
+                } else {
+                    CloseIntent::Check {
+                        confirm_task: confirm_task.unwrap_or(!confirmed),
+                    }
+                };
+                if let Some(warning) = client.close_terminal(&terminal, intent)? {
+                    if confirm_task.is_none() {
+                        return Err(match warning {
+                            CloseWarning::Task => "confirm: task running",
+                            _ => "invalid: check terminal input on the desktop or update the phone",
+                        }
+                        .into());
+                    }
+                    let prompt = match warning {
+                        CloseWarning::Task => ClosePrompt {
+                            task: true,
+                            input: CloseInput::Empty,
+                        },
+                        CloseWarning::Draft { task } => ClosePrompt {
+                            task,
+                            input: CloseInput::Draft,
+                        },
+                        CloseWarning::Unreadable { task } => ClosePrompt {
+                            task,
+                            input: CloseInput::Unknown,
+                        },
+                    };
+                    return Ok(Response::ConfirmClose(prompt));
                 }
-                client.kill(&id.address)?;
             }
             Request::Attach {
                 pane: id,

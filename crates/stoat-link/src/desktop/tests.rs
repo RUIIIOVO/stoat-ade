@@ -179,7 +179,8 @@ fn terminal_authorization_and_reconnect() {
     assert!(
         c.request(Request::Close {
             pane: stale,
-            confirmed: false
+            confirmed: false,
+            confirm_task: None,
         })
         .is_err()
     );
@@ -207,6 +208,7 @@ fn terminal_authorization_and_reconnect() {
         c.request(Request::Close {
             pane: child.id,
             confirmed: true,
+            confirm_task: None,
         })
         .unwrap();
     }
@@ -292,11 +294,12 @@ fn terminal_authorization_and_reconnect() {
         matches!(c.request(Request::List).unwrap(),Response::Sessions{panes,..} if panes.iter().any(|v|v.id==p&&v.status=="working")).then_some(())
     });
     assert!(
-        matches!(c.request(Request::Close{pane:p.clone(),confirmed:false}),Err(e) if e.starts_with("confirm:"))
+        matches!(c.request(Request::Close{pane:p.clone(),confirmed:false,confirm_task:None}),Err(e) if e.starts_with("confirm:"))
     );
     c.request(Request::Close {
         pane: p,
         confirmed: true,
+        confirm_task: None,
     })
     .unwrap();
     server.revoke(&id).unwrap();
@@ -432,6 +435,7 @@ fn private_relay_terminal() {
         .request(Request::Close {
             pane: p,
             confirmed: true,
+            confirm_task: None,
         })
         .unwrap();
     server.revoke(&pending.id).unwrap();

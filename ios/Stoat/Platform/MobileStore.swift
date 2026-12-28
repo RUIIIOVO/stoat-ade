@@ -1,6 +1,11 @@
 import Foundation
 import SwiftUI
 
+struct ClosePrompt: Decodable, Equatable {
+    let task: Bool
+    let input: String
+}
+
 struct MobileSession: Codable, Equatable, Identifiable {
     var id, title, cwd, host, kind, status: String
     var online, unread: Bool
@@ -104,6 +109,7 @@ struct MobileState: Decodable, Equatable {
     var terminal = false
     var terminalReady = false
     var confirmClose: String?
+    var closePrompt: ClosePrompt?
     var delivery: DeliveryReview?
     var agents: [String] = []
     var prefs = MobilePreferences()

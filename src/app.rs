@@ -45,7 +45,7 @@ pub struct App {
     sizes: HashMap<u64, (u16, u16)>,
     last_focus: Option<u64>,
     visible: Vec<u64>,
-    close_pending: Option<(u64, bool)>,
+    close_pending: Option<close::Pending>,
     recovering: bool,
     notification: Option<(String, Instant)>,
     offline: Option<String>,
@@ -198,20 +198,40 @@ impl App {
         let Some(p) = self.state.panes.get(&id) else {
             return;
         };
+        let target = self.target(p);
         if !p.draft.trim().is_empty() {
-            self.close_pending = Some((id, false));
+            let task = matches!(p.status, Status::Running | Status::Waiting);
+            self.close_pending = Some(close::Pending {
+                id,
+                target,
+                warning: stoat_herdr::CloseWarning::Draft { task },
+            });
         } else {
-            // Check the live process at close time, not a cached UI status.
-            self.close_terminal(id, self.state.settings.confirm);
+            self.close_terminal(
+                id,
+                target,
+                stoat_herdr::CloseIntent::Check {
+                    confirm_task: self.state.settings.confirm,
+                },
+            );
         }
     }
-    fn close_terminal(&mut self, id: u64, confirm: bool) {
-        let Some(p) = self.state.panes.get(&id) else {
+    fn close_terminal(
+        &mut self,
+        id: u64,
+        target: backend::Target,
+        intent: stoat_herdr::CloseIntent,
+    ) {
+        let Some(p) = self
+            .state
+            .panes
+            .get(&id)
+            .filter(|p| self.target(p) == target)
+        else {
             return;
         };
         if self.online(p.host) {
-            self.backend
-                .request(Request::Close(id, self.target(p), confirm));
+            self.backend.request(Request::Close(id, target, intent));
         } else {
             self.notice(
                 self.state
@@ -648,13 +668,17 @@ impl App {
                     });
             }
         }
-        if let Some((id, native_draft)) = self.close_pending
-            && let Some(decision) = close::dialog(ctx, self, id, native_draft)
+        if let Some(pending) = &self.close_pending
+            && let Some(decision) = close::dialog(ctx, self, pending)
+            && let Some(pending) = self.close_pending.take()
         {
-            self.close_pending = None;
             self.focus = self.state.active;
             if decision {
-                self.close_terminal(id, false);
+                self.close_terminal(
+                    pending.id,
+                    pending.target,
+                    stoat_herdr::CloseIntent::Confirmed,
+                );
             }
         }
         if self

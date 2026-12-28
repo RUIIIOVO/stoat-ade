@@ -234,7 +234,7 @@ impl App {
         if was_active {
             self.focus = self.state.active;
         }
-        if self.close_pending.is_some_and(|(pane, _)| pane == id) {
+        if self.close_pending.as_ref().is_some_and(|p| p.id == id) {
             self.close_pending = None;
         }
     }
@@ -535,10 +535,19 @@ impl App {
                 Event::Created(spec, t) => {
                     self.created(*t, Some(spec));
                 }
-                Event::Closed(id) => self.forget(id),
-                Event::ConfirmClose(id, draft) => {
-                    if self.state.panes.contains_key(&id) {
-                        self.close_pending = Some((id, draft));
+                Event::Closed(id, target) => {
+                    if self
+                        .state
+                        .panes
+                        .get(&id)
+                        .is_some_and(|p| self.target(p) == target)
+                    {
+                        self.forget(id);
+                    }
+                }
+                Event::ConfirmClose(pending) => {
+                    if self.close_pending.is_none() && pending.current(self) {
+                        self.close_pending = Some(pending);
                     }
                 }
                 Event::Agents(host, result) => {

@@ -131,6 +131,8 @@ pub struct View {
     pub terminal: bool,
     pub terminal_ready: bool,
     pub confirm_close: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub close_prompt: Option<stoat_link::ClosePrompt>,
     pub agents: Vec<String>,
     pub prefs: Preferences,
     pub revision: u64,

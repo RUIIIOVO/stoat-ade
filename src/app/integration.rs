@@ -150,10 +150,16 @@ fn desktop_lifecycle() {
     });
     app.close(original);
     until(&mut app, &ctx, |a| {
-        a.close_pending == Some((original, false))
+        a.close_pending
+            .as_ref()
+            .is_some_and(|p| p.id == original && p.warning == stoat_herdr::CloseWarning::Task)
     });
-    app.close_pending = None;
-    app.close_terminal(original, false);
+    let pending = app.close_pending.take().unwrap();
+    app.close_terminal(
+        pending.id,
+        pending.target,
+        stoat_herdr::CloseIntent::Confirmed,
+    );
     until(&mut app, &ctx, |a| !a.state.panes.contains_key(&original));
     for id in [right, bottom] {
         app.close(id);
