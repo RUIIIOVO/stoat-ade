@@ -702,6 +702,31 @@ pub(super) fn confirm(ctx: &Context, app: &mut App, dialog: &Dialog) -> bool {
 }
 
 impl Settings {
+    pub(super) fn shortcut_name(&self, id: &str) -> Option<&'static str> {
+        ACTIONS
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| self.t(a.zh, a.en))
+    }
+
+    pub(super) fn shortcut_default(&self, id: &str) -> Option<String> {
+        ACTIONS
+            .iter()
+            .find(|a| a.id == id)
+            .and_then(|a| a.default)
+            .map(Chord::label)
+    }
+
+    pub(super) fn shortcut_label(binding: &stoat_link::preferences::Binding) -> Option<String> {
+        Some(
+            Chord {
+                key: Key::from_name(&binding.key)?,
+                modifiers: binding.modifiers,
+            }
+            .label(),
+        )
+    }
+
     pub(super) fn shortcut_set(&self) -> stoat_link::preferences::Shortcuts {
         let bindings = self
             .bindings

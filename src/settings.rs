@@ -82,6 +82,13 @@ pub struct Settings {
     pub cursor: Cursor,
     // Save overrides so new versions can extend the default key map.
     bindings: BTreeMap<String, Option<keys::Chord>>,
+    // Never included in Settings::portable(). The baseline belongs to this
+    // workspace and is usable only after restoring the same signed-in account.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "sync::read_record"
+    )]
+    sync_record: Option<stoat_link::sync::Record>,
 }
 
 impl Default for Settings {
@@ -106,6 +113,7 @@ impl Default for Settings {
             ligatures: false,
             cursor: Cursor::Block,
             bindings: BTreeMap::new(),
+            sync_record: None,
         }
     }
 }
@@ -234,13 +242,28 @@ enum Dialog {
 }
 
 impl SettingsUi {
-    pub fn for_workspace(path: &std::path::Path) -> Self {
+    pub fn for_workspace(path: &std::path::Path, local: &Settings) -> Self {
         let mut settings = Self::default();
-        settings.sync.init(path);
+        settings.sync.init(path, local);
         settings
     }
-    pub fn poll_account(&mut self, ctx: &Context) {
-        self.sync.poll(ctx);
+    pub fn poll_account(
+        &mut self,
+        ctx: &Context,
+        local: &mut Settings,
+        settings_open: bool,
+        writable: bool,
+    ) {
+        let foreground = ctx.input(|i| {
+            i.focused && !i.viewport().minimized.unwrap_or(false) && !i.viewport().close_requested()
+        });
+        self.sync.poll(
+            ctx,
+            local,
+            settings_open.then_some(self.section),
+            foreground && self.dialog.is_none() && self.recording.is_none(),
+            writable,
+        );
     }
     pub fn writing_account(&self) -> bool {
         self.sync.writing_account()
@@ -471,6 +494,15 @@ fn sidebar(ui: &mut Ui, app: &mut App, rect: Rect) -> (bool, bool) {
                         14.,
                         p.muted.lerp_to_gamma(p.ink, amount.max(weight)),
                     );
+                    if section == Section::Account && !active && app.settings_ui.sync.needs_review()
+                    {
+                        ui.painter().circle_filled(
+                            row.right_center() - vec2(sp::ROW_INSET, 0.),
+                            3.5,
+                            p.accent,
+                        );
+                        resp.on_hover_text(s.t("有同步变更待确认", "Review your sync changes"));
+                    }
                     ui.add_space(sp::DETAIL_GAP);
                 }
                 ui.add_space(sp::SETTINGS_GAP - sp::DETAIL_GAP);
@@ -490,8 +522,12 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         && !Popup::is_any_open(&ctx)
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
     {
-        app.close_settings();
-        return;
+        if app.settings_ui.section == Section::Account && app.settings_ui.sync.dismiss() {
+            ctx.request_repaint();
+        } else {
+            app.close_settings();
+            return;
+        }
     }
     let rect = ui.available_rect_before_wrap();
     ui.painter().rect_filled(rect, 0, p.panel);

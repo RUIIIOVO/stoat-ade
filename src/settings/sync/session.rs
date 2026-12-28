@@ -242,8 +242,8 @@ impl Session {
         }
         self.notice = Some(Err(Error::Code));
     }
-    /// Return true on a fresh sign-in. Restoring a login alone never downloads
-    /// or applies preferences, nor can it open a browser.
+    /// Return true on a fresh sign-in. Only the sync engine can schedule
+    /// preference downloads. A silent restore never opens a browser.
     pub fn poll(&mut self, ctx: &Context) -> bool {
         if let Some((task, rx)) = &self.work {
             match rx.try_recv() {
@@ -303,7 +303,10 @@ impl Session {
                 None => ctx.request_repaint_after(Duration::from_millis(250)),
             },
             State::Ready(user, _) if !user.is_active() => self.expired(),
-            State::PendingLogout { .. } if self.retry_at.is_some_and(|t| t <= Instant::now()) => {
+            State::PendingLogout { .. }
+                if self.retry_at.is_some_and(|t| t <= Instant::now())
+                    && ctx.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false)) =>
+            {
                 self.logout()
             }
             _ => {}
