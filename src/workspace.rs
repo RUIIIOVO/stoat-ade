@@ -542,7 +542,9 @@ fn split(
             let length = if x { area.width() } else { area.height() } - GAP;
             let min = minimum(a, *axis, false);
             let max = (length - minimum(b, *axis, false)).max(min);
-            let cut = (length * ratio).round().clamp(min, max);
+            // Split by divider centers, counting half a gap at each outside edge.
+            let span = length + 2. * GAP;
+            let cut = (span * ratio - GAP).round().clamp(min, max);
             let mut first = area;
             let mut second = area;
             if x {
@@ -597,7 +599,7 @@ fn split(
                         } else {
                             16.
                         };
-                        app.set_ratio(*id, (cut + step).clamp(min, max) / length);
+                        app.set_ratio(*id, ((cut + step).clamp(min, max) + GAP) / span);
                     }
                 }
             }
@@ -616,7 +618,7 @@ fn split(
                 } else {
                     pos.y - area.top()
                 };
-                app.set_ratio(*id, (d - GAP / 2.).clamp(min, max) / length);
+                app.set_ratio(*id, ((d - GAP / 2.).clamp(min, max) + GAP) / span);
             }
         }
     }

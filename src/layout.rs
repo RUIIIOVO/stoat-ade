@@ -40,6 +40,18 @@ impl Layout {
         }
     }
     pub fn split(&mut self, target: u64, new: u64, branch: u64, axis: Axis) -> bool {
+        // A perpendicular split starts a separate row/column. Rebalance
+        // only the contiguous group containing the new pane, once.
+        self.insert(target, new, branch, axis, None)
+    }
+    fn insert(
+        &mut self,
+        target: u64,
+        new: u64,
+        branch: u64,
+        axis: Axis,
+        parent: Option<Axis>,
+    ) -> bool {
         match self {
             Self::Pane(id) if *id == target => {
                 *self = Self::Split {
@@ -52,10 +64,43 @@ impl Layout {
                 true
             }
             Self::Pane(_) => false,
-            Self::Split { a, b, .. } => {
-                a.split(target, new, branch, axis) || b.split(target, new, branch, axis)
+            Self::Split {
+                a, b, axis: here, ..
+            } => {
+                let here = *here;
+                let changed = a.insert(target, new, branch, axis, Some(here))
+                    || b.insert(target, new, branch, axis, Some(here));
+                if changed && here == axis && parent != Some(axis) && self.in_group(target, axis) {
+                    self.balance(axis);
+                }
+                changed
             }
         }
+    }
+    fn in_group(&self, id: u64, axis: Axis) -> bool {
+        match self {
+            Self::Pane(p) => *p == id,
+            Self::Split {
+                axis: here, a, b, ..
+            } => *here == axis && (a.in_group(id, axis) || b.in_group(id, axis)),
+        }
+    }
+    fn balance(&mut self, axis: Axis) -> usize {
+        if let Self::Split {
+            axis: here,
+            a,
+            b,
+            ratio,
+            ..
+        } = self
+            && *here == axis
+        {
+            let first = a.balance(axis);
+            let total = first + b.balance(axis);
+            *ratio = first as f32 / total as f32;
+            return total;
+        }
+        1
     }
     pub fn set_ratio(&mut self, branch: u64, value: f32) -> bool {
         if let Self::Split {
@@ -160,5 +205,27 @@ mod tests {
                 .remove(1)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn adding_a_third_pane_balances_only_its_axis() {
+        for axis in [Axis::X, Axis::Y] {
+            let mut root = Layout::Pane(1);
+            assert!(root.split(1, 2, 10, axis));
+            root.set_ratio(10, 0.75);
+            assert!(root.split(2, 3, 11, axis));
+            let mut cells = Vec::new();
+            root.bounds([0., 0., 1., 1.], &mut cells);
+            let k = usize::from(axis == Axis::Y);
+            assert!(
+                cells
+                    .iter()
+                    .all(|(_, r)| (r[k + 2] - r[k] - 1. / 3.).abs() < 0.0001)
+            );
+            let mut root = root.remove(3).unwrap();
+            root.set_ratio(10, 0.62);
+            assert!(root.split(1, 4, 12, if axis == Axis::X { Axis::Y } else { Axis::X }));
+            assert!(matches!(root,Layout::Split {ratio,..} if ratio==0.62));
+        }
     }
 }
