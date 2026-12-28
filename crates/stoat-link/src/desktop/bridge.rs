@@ -61,6 +61,15 @@ async fn session(shared: Arc<Shared>, conn: Connection, generation: u64) {
                         }
                     }
                     authenticated = true;
+                    let watch = conn.clone();
+                    let notify = shared.notify.clone();
+                    tokio::spawn(async move {
+                        use futures_lite::StreamExt;
+                        let mut paths = watch.paths_stream();
+                        while paths.next().await.is_some() {
+                            notify();
+                        }
+                    });
                     (shared.notify)();
                     let computer = hostname::get()
                         .ok()
@@ -191,6 +200,7 @@ async fn authenticate(
                 id: id.to_string(),
                 name,
                 online: false,
+                link: Default::default(),
                 last_seen: now(),
             },
             expires,

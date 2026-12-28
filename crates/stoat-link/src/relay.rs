@@ -14,7 +14,7 @@ pub const STOAT_RELAY: Option<&str> = option_env!("STOAT_RELAY_URL");
 
 // Each relay has a distinct identity. Never use geographic DNS to route two
 // peers that dial the same relay URL to different, independent servers.
-fn nodes() -> Result<Vec<RelayUrl>, String> {
+pub(crate) fn nodes() -> Result<Vec<RelayUrl>, String> {
     let mut nodes = Vec::new();
     for item in STOAT_RELAY.unwrap_or(US).split(',') {
         let address = url(item.trim())?;
@@ -27,81 +27,7 @@ fn nodes() -> Result<Vec<RelayUrl>, String> {
     }
     Ok(nodes)
 }
-pub(crate) fn internet_mode() -> Result<RelayMode, String> {
-    Ok(RelayMode::Custom(RelayMap::from_iter(nodes()?)))
-}
-
-// The relay verifies endpoint possession itself. Registration is rate limited,
-// independent of sync accounts, and carries no name, pairing code or private key.
-async fn register(id: iroh::EndpointId) -> Result<(), String> {
-    let http = crate::cloud::http().map_err(|_| "offline: relay access unavailable")?;
-    let mut tasks = tokio::task::JoinSet::new();
-    for relay in nodes()? {
-        if !matches!(
-            relay.host_str().map(|h| h.trim_end_matches('.')),
-            Some("relay-us.stoatade.com" | "relay-bj.stoatade.com")
-        ) {
-            continue;
-        }
-        let endpoint = relay.join("v1/relay").map_err(|_| BAD)?;
-        let request = http
-            .post(endpoint)
-            .header("X-Iroh-Endpoint-Id", id.to_string())
-            .timeout(std::time::Duration::from_secs(4));
-        tasks.spawn(async move {
-            request
-                .send()
-                .await
-                .is_ok_and(|r| r.status().as_u16() == 204)
-        });
-    }
-    if tasks.is_empty() {
-        return Ok(());
-    }
-    while let Some(result) = tasks.join_next().await {
-        if matches!(result, Ok(true)) {
-            tasks.detach_all();
-            return Ok(());
-        }
-    }
-    Err("Cannot reach relay. Try the local network instead.".into())
-}
-pub(crate) async fn prepare(id: iroh::EndpointId) -> Result<RelayMode, String> {
-    // Reconnecting a phone after a background transition should not need
-    // another network round trip within a valid lease. Never cache failures.
-    static LAST: std::sync::Mutex<Option<(iroh::EndpointId, std::time::Instant)>> =
-        std::sync::Mutex::new(None);
-    if LAST
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|(previous, at)| *previous == id && at.elapsed().as_secs() < 3600)
-    {
-        return internet_mode();
-    }
-    register(id).await?;
-    *LAST.lock().unwrap() = Some((id, std::time::Instant::now()));
-    internet_mode()
-}
-pub(crate) fn renew(ep: &iroh::Endpoint) {
-    let closed = ep.closed();
-    let id = ep.id();
-    tokio::spawn(async move {
-        let mut delay = std::time::Duration::from_secs(13 * 3600);
-        tokio::pin!(closed);
-        loop {
-            tokio::select! {
-                _=&mut closed=>return,
-                _=tokio::time::sleep(delay)=>{}
-            }
-            delay = std::time::Duration::from_secs(if register(id).await.is_ok() {
-                13 * 3600
-            } else {
-                1800
-            });
-        }
-    });
-}
+pub(crate) mod automatic;
 
 pub(crate) const MAX_CONFIG: usize = 8192;
 const BAD: &str = "invalid: invalid private relay configuration";
@@ -196,7 +122,10 @@ impl Profile {
         self.validate()?;
         let relay = RelayConfig::new(url(&self.url)?, None).with_auth_token(self.token.clone());
         let map: RelayMap = relay.into();
+        let mut probes = iroh::endpoint::NetReportConfig::default();
+        probes.captive_portal_check = false;
         Ok(builder
+            .net_report_config(probes)
             .clear_ip_transports()
             .clear_address_lookup()
             .ca_tls_config(self.trust()?)
@@ -251,28 +180,30 @@ mod tests {
 #[cfg(test)]
 mod deployed {
     use super::*;
-    use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr, endpoint::presets};
+    use iroh::{Endpoint, EndpointAddr, SecretKey, endpoint::presets};
     use std::time::Duration;
     const ALPN: &[u8] = b"stoat/check/1";
 
-    async fn endpoint() -> Endpoint {
-        let key = SecretKey::generate();
-        let mode = prepare(key.public()).await.unwrap();
+    async fn endpoint(
+        key: SecretKey,
+        peer: Option<iroh::EndpointId>,
+    ) -> (Endpoint, automatic::Automatic) {
         let mut builder = Endpoint::builder(presets::Minimal)
             .clear_ip_transports()
             .clear_address_lookup()
             .secret_key(key)
-            .alpns(vec![ALPN.to_vec()])
-            .relay_mode(mode);
+            .alpns(vec![ALPN.to_vec()]);
         if let Ok(ns) = std::env::var("STOAT_TEST_DNS") {
             builder =
                 builder.dns_resolver(iroh::dns::DnsResolver::with_nameserver(ns.parse().unwrap()));
         }
-        let ep = builder.bind().await.unwrap();
+        let (ep, auto) = automatic::Automatic::bind(builder, peer, None)
+            .await
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(15), ep.online())
             .await
             .expect("relay handshake");
-        ep
+        (ep, auto)
     }
 
     #[test]
@@ -280,11 +211,13 @@ mod deployed {
     fn official_relay_only_round_trip() {
         crate::transport::runtime().unwrap().block_on(async {
             tokio::time::timeout(Duration::from_secs(45), async {
-                let (a, b) = tokio::join!(endpoint(), endpoint());
-                let target = EndpointAddr::from_parts(
-                    b.id(),
-                    nodes().unwrap().into_iter().map(TransportAddr::Relay),
+                let key = SecretKey::generate();
+                let id = key.public();
+                let ((a, _auto_a), (b, _auto_b)) = tokio::join!(
+                    endpoint(SecretKey::generate(), Some(id)),
+                    endpoint(key, None)
                 );
+                let target = EndpointAddr::new(id);
                 let client = async {
                     let conn = a.connect(target, ALPN).await.unwrap();
                     let (mut out, mut input) = conn.open_bi().await.unwrap();

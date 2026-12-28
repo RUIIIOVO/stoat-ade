@@ -57,22 +57,15 @@ impl Route {
         if self.ips.is_empty() && !self.relay {
             return Err("invalid: missing connection address".into());
         }
-        let mut addrs = self
-            .ips
-            .iter()
-            .copied()
-            .map(TransportAddr::Ip)
-            .collect::<Vec<_>>();
         if self.relay {
-            addrs.extend(
-                crate::relay::internet_mode()?
-                    .relay_map()
-                    .urls::<Vec<_>>()
-                    .into_iter()
-                    .map(TransportAddr::Relay),
-            );
+            // Validate the distribution's configuration now. Relay destinations
+            // are supplied to iroh as their individual permits become available.
+            crate::relay::nodes()?;
         }
-        Ok(EndpointAddr::from_parts(self.id, addrs))
+        Ok(EndpointAddr::from_parts(
+            self.id,
+            self.ips.iter().copied().map(TransportAddr::Ip),
+        ))
     }
     pub fn loopback(&self) -> bool {
         !self.relay && !self.ips.is_empty() && self.ips.iter().all(|ip| ip.ip().is_loopback())

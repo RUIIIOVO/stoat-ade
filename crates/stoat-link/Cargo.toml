@@ -8,6 +8,7 @@ license = "MIT"
 desktop = ["dep:security-framework", "dep:toml", "dep:stoat-herdr", "dep:keyring", "dep:hostname", "dep:netdev"]
 
 [dependencies]
+futures-lite = "2"
 toml = { version = "1", optional = true }
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
 serde = { version = "1", features = ["derive"] }

@@ -175,9 +175,11 @@ pub enum Response {
 #[cfg(target_os = "android")]
 pub use iroh::dns::install_android_jni_context;
 mod client;
+mod network;
 mod relay;
 mod transport;
-pub use client::Client;
+pub use client::{Client, LinkMonitor};
+pub use network::{LinkPath, LinkStatus, RelayNode, RelayState, RelayStatus};
 pub use relay::{STOAT_RELAY, check_relay_config, relay_host};
 
 #[cfg(feature = "desktop")]
