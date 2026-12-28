@@ -2,6 +2,10 @@
 //! addresses can be reused after a daemon restart, so creation time matters.
 use super::*;
 use stoat_herdr::{Snapshot, Terminal};
+use stoat_link::{
+    PaneId,
+    continuity::{self, Identity},
+};
 
 pub(super) fn state_of(t: &Terminal) -> Status {
     if t.agent.is_none()
@@ -61,6 +65,61 @@ fn pane_title(t: &Terminal, kind: Kind) -> String {
             }
         })
 }
+impl State {
+    // Keep the local pane ID. Layout, focus, recipients and unacknowledged
+    // deliveries all refer to this ID, not the replacement PTY.
+    fn follow_replacements(&mut self, terminals: &[Terminal]) -> Vec<u64> {
+        if !terminals.iter().any(|t| t.previous().is_some()) {
+            return Vec::new();
+        }
+        let saved = self
+            .panes
+            .values()
+            .filter(|p| p.host == 0 && !p.shell)
+            .map(|p| {
+                (
+                    Identity {
+                        id: PaneId {
+                            address: p.address.clone(),
+                            created_ms: p.created_ms,
+                        },
+                        agent: p.kind.icon(),
+                        launch: p.launch_id.as_deref(),
+                    },
+                    p.id,
+                )
+            });
+        let endpoint = |(address, created_ms)| PaneId {
+            address,
+            created_ms,
+        };
+        let incoming = terminals.iter().map(|t| {
+            (
+                Identity {
+                    id: PaneId {
+                        address: t.address.clone(),
+                        created_ms: t.created_ms,
+                    },
+                    agent: t.agent.as_deref().unwrap_or("terminal"),
+                    launch: t.launch_id(),
+                },
+                t.previous().map(endpoint),
+                t.origin().map(endpoint),
+            )
+        });
+        let moves = continuity::replacements(saved, incoming);
+        let mut replaced = Vec::new();
+        for (next, id) in moves {
+            let p = self.panes.get_mut(&id).unwrap();
+            p.mirror = Default::default();
+            p.address = next.address;
+            p.created_ms = next.created_ms;
+            replaced.push(id);
+        }
+        replaced
+    }
+}
+
 impl App {
     pub fn host(&self, id: u64) -> Option<&Host> {
         self.state.settings.hosts.iter().find(|h| h.id == id)
@@ -208,6 +267,7 @@ impl App {
             cwd,
             kind,
             address: t.address.clone(),
+            launch_id: t.launch_id().map(str::to_owned),
             title: pane_title(&t, kind),
             created_ms: t.created_ms,
             cli,
@@ -260,6 +320,14 @@ impl App {
             self.available.remove(&host);
             self.backend.request(Request::Discover(host, machine(host)));
         }
+        for id in self.state.follow_replacements(&snapshot.terminals) {
+            self.backend.input(Input::Detach(id));
+            self.attached.remove(&id);
+            self.attaching.remove(&id);
+            self.retry.remove(&id);
+            self.visible.retain(|v| *v != id);
+            conversation::detach(&mut self.conversation_ui, id);
+        }
         let mut existing: HashMap<_, _> = self
             .state
             .panes
@@ -269,21 +337,6 @@ impl App {
         let mut terminals = snapshot.terminals;
         terminals.sort_by_key(|t| t.created_ms);
         for t in terminals {
-            if let Some(prior) = t.previous()
-                && let Some(id) = existing.remove(&prior)
-            {
-                self.backend.input(Input::Detach(id));
-                self.attached.remove(&id);
-                self.attaching.remove(&id);
-                self.retry.remove(&id);
-                self.visible.retain(|v| *v != id);
-                conversation::detach(&mut self.conversation_ui, id);
-                let p = self.state.panes.get_mut(&id).unwrap();
-                p.mirror = Default::default();
-                p.address = t.address.clone();
-                p.created_ms = t.created_ms;
-                existing.insert((p.address.clone(), p.created_ms), id);
-            }
             let Some(id) = existing.remove(&(t.address.clone(), t.created_ms)) else {
                 self.created(t, None);
                 continue;
@@ -291,6 +344,7 @@ impl App {
             let Some(p) = self.state.panes.get_mut(&id) else {
                 continue;
             };
+            p.launch_id = t.launch_id().map(str::to_owned);
             if let Some(kind) = t.agent.as_deref().and_then(Kind::parse) {
                 p.kind = kind;
             } else if p.shell || t.foreground.is_some() {
@@ -299,7 +353,10 @@ impl App {
                 p.cli = true;
             }
             let status = state_of(&t);
-            if p.status != status {
+            // A replacement can start idle. Do not erase an unacknowledged
+            // completion/error until the pane is read or a new task starts.
+            let unread = !p.read && matches!(p.status, Status::Done | Status::Error);
+            if p.status != status && !(unread && status == Status::Idle && t.previous().is_some()) {
                 p.status = status;
                 p.read = false;
             }
@@ -327,7 +384,20 @@ impl App {
                 .get(&id)
                 .is_some_and(|p| self.online(p.host))
             {
+                let orphan = self
+                    .state
+                    .panes
+                    .get_mut(&id)
+                    .filter(|p| p.host == 0 && !p.draft.is_empty())
+                    .map(|p| (p.recipient, std::mem::take(&mut p.draft)));
                 self.forget(id);
+                if let Some((recipient, text)) = orphan {
+                    let reason=self.state.settings.t(
+                        "无法确认原会话，已保留草稿。请核对后复制到正确的会话。",
+                        "The original session could not be identified. Copy the draft to the correct conversation."
+                    ).to_owned();
+                    self.reject(id, recipient, text, reason);
+                }
             }
         }
         for s in &mut self.state.spaces {
@@ -370,6 +440,16 @@ impl App {
             match e {
                 Event::Delivery(..) => unreachable!(),
                 Event::Snapshot(s) => self.reconcile(s),
+                Event::InterruptedSwitch(ids) => {
+                    let names = ids.join(", ");
+                    self.notice(if self.state.settings.zh() {
+                        format!("模型切换中断。请在 Herdr 检查终端 {names}，确认后再继续。")
+                    } else {
+                        format!(
+                            "Model switch interrupted. Check {names} in Herdr before continuing."
+                        )
+                    });
+                }
                 Event::Submitted(id, created) => {
                     if let Some(p) = self.state.panes.get_mut(&id)
                         && p.created_ms == created
@@ -539,5 +619,65 @@ impl App {
             self.last_focus = focus;
             self.backend.input(Input::Focus(focus));
         }
+    }
+}
+
+#[cfg(test)]
+mod continuity_tests {
+    use super::*;
+    const LOG: &str = "2f77965d-c02a-4ad7-bebb-14634b26ef4f";
+    #[test]
+    fn desktop_skipping_two_switches_preserves_layout_and_recipient() {
+        let mut state = State::default();
+        let first = state.next_id();
+        for (i, kind) in [(first, Kind::Codex), (state.next_id(), Kind::Pi)] {
+            state.place(
+                Pane {
+                    id: i,
+                    host: 0,
+                    address: format!("t{i}"),
+                    launch_id: (i == first).then(|| LOG.into()),
+                    created_ms: i,
+                    cwd: "/work".into(),
+                    title: kind.name().into(),
+                    kind,
+                    status: Status::Idle,
+                    cli: false,
+                    read: false,
+                    renamed: false,
+                    draft: "keep".into(),
+                    mirror: Default::default(),
+                    recipient: (i != first).then_some(first),
+                    shell: false,
+                },
+                None,
+                (i != first).then_some((first, Axis::X)),
+            );
+        }
+        state.active = Some(first);
+        state.zoom = Some(first);
+        let mut state: State =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        let mut next = Terminal {
+            address: "t9".into(),
+            created_ms: 9,
+            agent: Some("codex".into()),
+            ..Default::default()
+        };
+        for (k, v) in [
+            ("stoat-log", LOG),
+            ("stoat-agent", "codex"),
+            ("stoat-previous", "t8"),
+            ("stoat-previous-ms", "8"),
+        ] {
+            next.labels.insert(k.into(), v.into());
+        }
+        assert_eq!(state.follow_replacements(&[next]), [first]);
+        assert_eq!(state.panes[&first].address, "t9");
+        assert_eq!(state.panes[&first].draft, "keep");
+        assert_eq!(state.panes[&2].recipient, Some(first));
+        assert_eq!(state.layout(first).unwrap().leaves(), [first, 2]);
+        assert_eq!(state.active, Some(first));
+        assert_eq!(state.zoom, Some(first));
     }
 }

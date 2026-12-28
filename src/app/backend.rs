@@ -106,6 +106,7 @@ pub enum Event {
     Delivery(u64, Result<Option<u64>, String>),
     Submitted(u64, u64),
     Snapshot(Snapshot),
+    InterruptedSwitch(Vec<String>),
     Transcript(String, u64, Vec<crate::conversation::Entry>),
     Agents(u64, Vec<Kind>),
     Created(Launch, Box<Terminal>),
@@ -316,6 +317,7 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
     let mut visible = Vec::<(String, u64)>::new();
     let mut client = None;
     let mut subscription = None::<Receiver<()>>;
+    let mut interrupted = Vec::new();
     let mut refresh = Instant::now();
     let mut last_query = Instant::now();
     let mut next_retry = Duration::from_secs(1);
@@ -325,12 +327,20 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
         }
         if Instant::now() >= refresh {
             let result = (|| -> Result<Snapshot, String> {
-                if client.is_none() {
+                let reconnected = client.is_none();
+                if reconnected {
                     let connected = Client::connect()?;
                     subscription = connected.subscribe().ok();
                     client = Some(connected);
                 }
-                client.as_ref().unwrap().list()
+                let (snapshot, unresolved) = client.as_ref().unwrap().workspace(reconnected)?;
+                if unresolved != interrupted {
+                    interrupted = unresolved;
+                    if !interrupted.is_empty() {
+                        sink.emit(Event::InterruptedSwitch(interrupted.clone()));
+                    }
+                }
+                Ok(snapshot)
             })();
             last_query = Instant::now();
             match result {

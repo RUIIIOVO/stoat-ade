@@ -119,6 +119,32 @@ internal fun Sessions(
     go: (Page) -> Unit,
     create: (Pair<String, String>?) -> Unit,
 ) {
+    w.preview?.let { (id, text) ->
+        val context = androidx.compose.ui.platform.LocalContext.current
+        val close = { controller.dispatch("review_draft", "id" to "") }
+        AlertDialog(
+            onDismissRequest = close,
+            title = { Text(t("原会话已不可用，请核对后复制草稿。", "Session unavailable. Review the draft before copying.")) },
+            text = { Text(text, Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = {
+                TextButton(onClick = {
+                    val clip = android.content.ClipData.newPlainText("Stoat", text)
+                    clip.description.extras = android.os.PersistableBundle().apply {
+                        putBoolean("android.content.extra.IS_SENSITIVE", true)
+                    }
+                    context.getSystemService(android.content.ClipboardManager::class.java)?.setPrimaryClip(clip)
+                }) { Text(t("复制草稿", "Copy draft")) }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { controller.dispatch("review_draft", "id" to id, "discard" to true) }) {
+                        Text(t("丢弃草稿", "Discard draft"), color = colors.error)
+                    }
+                    TextButton(onClick = close) { Text(t("关闭", "Close")) }
+                }
+            },
+        )
+    }
     val expanded = remember { mutableStateMapOf<Pair<String, String>, Boolean>() }
     val folded = remember { mutableStateMapOf<Pair<String, String>, Boolean>() }
     val hostsFolded = remember { mutableStateMapOf<String, Boolean>() }
@@ -162,6 +188,11 @@ internal fun Sessions(
             }
         }
         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = Spacing.blockGap)) {
+            items(w.recoverable, key = { "saved:$it" }) { id ->
+                ActionRow(t("未发送的草稿", "Saved draft") + " · " + id.substringBefore(':'), R.drawable.ic_file_code) {
+                    controller.dispatch("review_draft", "id" to id)
+                }
+            }
             hosts.forEach { host ->
                 if (hosts.size > 1 || host.isNotBlank()) {
                     item(key = "host:$host") {

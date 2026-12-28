@@ -1133,6 +1133,7 @@ mod tests {
                 id,
                 host,
                 address: format!("t{id}"),
+                launch_id: None,
                 created_ms,
                 cwd: "/work".into(),
                 title: "shell".into(),

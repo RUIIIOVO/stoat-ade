@@ -78,8 +78,18 @@ impl Run {
     }
 }
 
+#[derive(Serialize)]
+pub struct DraftPreview {
+    pub id: String,
+    pub text: String,
+}
+
 #[derive(Serialize, Default)]
 pub struct View {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recoverable: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<DraftPreview>,
     pub sync_version: u64,
     pub sync_login: String,
     pub sync_check: String,
@@ -132,6 +142,11 @@ pub enum Command {
         value: String,
     },
     Poll,
+    ReviewDraft {
+        id: String,
+        #[serde(default)]
+        discard: bool,
+    },
     Locale {
         language: String,
     },

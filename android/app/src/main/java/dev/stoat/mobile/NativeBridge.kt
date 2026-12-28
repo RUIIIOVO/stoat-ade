@@ -130,6 +130,8 @@ internal data class Workspace(
     val connection: String = "loading",
     val computer: String = "",
     val verification: String = "",
+    val recoverable: List<String> = emptyList(),
+    val preview: Pair<String, String>? = null,
     val relayUrl: String = "",
     val relayTarget: String = "",
     val busy: Boolean = false,
@@ -203,6 +205,10 @@ internal data class Workspace(
                 connection = json.getString("connection"),
                 computer = json.getString("computer"),
                 verification = json.optString("verification"),
+                recoverable = json.optJSONArray("recoverable")?.let { ids ->
+                    List(ids.length()) { ids.getString(it) }
+                }.orEmpty(),
+                preview = json.optJSONObject("preview")?.let { it.getString("id") to it.getString("text") },
                 relayUrl = json.optString("relay_url"),
                 relayTarget = json.optString("relay_target"),
                 busy = json.getBoolean("busy"),

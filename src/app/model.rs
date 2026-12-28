@@ -53,6 +53,8 @@ pub struct Pane {
     pub id: u64,
     pub host: u64,
     pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_id: Option<String>,
     pub created_ms: u64,
     pub cwd: String,
     pub title: String,
@@ -324,6 +326,7 @@ mod tests {
             host,
             kind: Kind::Terminal,
             address: format!("t{id}"),
+            launch_id: None,
             created_ms: id,
             cwd: "/work".into(),
             title: "sh".into(),

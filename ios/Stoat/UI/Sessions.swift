@@ -125,6 +125,11 @@ struct SessionDrawer: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(state.recoverable ?? [], id: \.self) { id in
+                            Button { store.call("review_draft", ["id": id]) } label: {
+                                ActionLabel(icon: "file-code", title: state.t("未发送的草稿", "Saved draft") + " · " + String(id.prefix(while: { $0 != ":" })))
+                            }
+                        }
                         ForEach(state.computers, id: \.self) { host in
                             if state.computers.count > 1 {
                                 hostRow(host).padding(.top, host.isEmpty ? 0 : Spacing.groupGap)
@@ -158,6 +163,24 @@ struct SessionDrawer: View {
         .buttonStyle(.plain)
         .padding(.horizontal, Spacing.railInset)
         .background(Ink.panel.ignoresSafeArea())
+        .sheet(item: Binding(get: { state.preview }, set: { value in
+            if value == nil { store.call("review_draft", ["id": ""]) }
+        })) { draft in
+            VStack(alignment: .leading, spacing: Spacing.itemGap) {
+                Text(state.t("原会话已不可用，请核对后复制草稿。", "Session unavailable. Review the draft before copying."))
+                ScrollView { Text(draft.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                HStack {
+                    Button(state.t("复制草稿", "Copy draft")) {
+                        UIPasteboard.general.setItems([["public.utf8-plain-text": draft.text]], options: [.localOnly: true])
+                    }
+                    Spacer()
+                    Button(state.t("丢弃草稿", "Discard draft"), role: .destructive) {
+                        store.call("review_draft", ["id": draft.id, "discard": true])
+                    }
+                    Button(state.t("关闭", "Close")) { store.call("review_draft", ["id": ""]) }
+                }.buttonStyle(.bordered)
+            }.padding(Spacing.sectionGap)
+        }
     }
 
     private func hostRow(_ host: String) -> some View {

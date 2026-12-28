@@ -25,6 +25,8 @@ pub struct Local {
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
 pub struct LocalPane {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launch_id: Option<String>,
     pub draft: String,
     #[serde(skip)]
     pub mirror: stoat_link::DraftMirror,
