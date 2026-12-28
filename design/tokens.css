@@ -1,0 +1,136 @@
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("assets/JetBrainsMono-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-display: swap;
+}
+:root {
+  color-scheme: light;
+  --canvas: #ffffff;
+  --surface: #fff;
+  --panel: #f3f4f6;
+  --soft: #f7f8fa;
+  --ink: #202227;
+  --muted: #61656e;
+  --subtle: #797e88;
+  --accent: #246bd2;
+  --selected: #e7f0ff;
+  --positive: #168065;
+  --negative: #c44746;
+  --status-done: #2879ed;
+  --status-error: #e54644;
+  --status-waiting: #eeb516;
+  --claude: #d97757;
+  --line: color-mix(in srgb, var(--muted) 14%, transparent);
+  --outline: color-mix(in srgb, var(--muted) 24%, transparent);
+  --hover: color-mix(in srgb, var(--muted) 8%, transparent);
+  --shadow: 0 2px 6px #22263208, 0 6px 20px #22263205;
+
+  /* 基础间距。编号是 4px 的倍数。 */
+  --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px;
+  --s5: 20px; --s6: 24px; --s7: 28px; --s8: 32px;
+  --s9: 36px; --s10: 40px; --s11: 44px; --s12: 48px;
+
+  /* 由内到外。组件用关系选择间距，嵌套时单独确定每层的内边距。 */
+  --detail-gap: var(--s1);
+  --control-gap: var(--s2);
+  --item-gap: var(--s3);
+  --block-gap: var(--s4);
+  --group-gap: var(--s6);
+  --section-gap: var(--s8);
+  --tree-indent: var(--s5);
+  --tree-icon: 20px;
+  --tree-action: 32px;
+  --tree-hit-inset: calc((var(--row) - var(--tree-action)) / 2);
+  --action-face: var(--s6);
+  --status-size: var(--s2);
+  --status-spinner: var(--s3);
+  --rail-footer: 64px;
+  --overlay-gap: var(--s2);
+  --edge-gap: var(--s3);
+  --picker-top: calc(4 * var(--s8));
+  --field-gap: var(--s5);
+  --rail-inset: var(--s3);
+  --row-inset: var(--s3);
+  --menu-inset: var(--s2);
+  --card-inset: var(--s5);
+  --dialog-inset: var(--s6);
+  --reply-gap: var(--s5);
+  --turn-gap: var(--s10);
+  --gutter: var(--s6);
+  --pad: var(--s6);
+
+  --caption: 12px; --secondary: 13px; --ui: 14px; --body: 16px; --title: 18px;
+  --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --mono: "JetBrains Mono", "PingFang SC", monospace;
+  --rail: 268px;
+  --bar: 52px;
+  --hit: 32px;
+  --row: 36px;
+  --pane-gap: var(--s2);
+  --pane-radius: 16px;
+  --nav-selected: var(--surface);
+  --composer: 96px;
+  --send-face: var(--s8);
+  --settings-width: 688px;
+  --settings-gap: var(--s6);
+  --settings-inset: var(--s4);
+  --settings-row: 56px;
+  --settings-field: 144px;
+  --agent-field: 176px;
+  --form-height: var(--s10);
+  --menu-row: var(--s9);
+  --menu-gap: var(--s1);
+  --menu-trailing: var(--s4);
+  --field-inset: var(--s3);
+  --bubble-inset: var(--s4);
+  --bubble-vertical: var(--s2);
+  --radius: 8px;
+  --radius-panel: 12px;
+  --radius-dialog: 16px;
+  --menu-radius: calc(var(--radius) + var(--menu-inset));
+  --rule: 1px;
+  --chat: var(--body);
+  --term: var(--ui);
+  --speed: 120ms;
+}
+:root[data-theme=dark] {
+  color-scheme: dark;
+  --canvas: #202226;
+  --surface: #2b2e34;
+  --panel: #16181b;
+  --soft: #26292e;
+  --ink: #e4eaf2;
+  --muted: #a6b2c4;
+  --subtle: #93a1b7;
+  --accent: #89bcff;
+  --selected: #203958;
+  --positive: #67ceac;
+  --negative: #ff9490;
+  --status-done: #68aaff;
+  --status-error: #ff7371;
+  --status-waiting: #ffd052;
+  --shadow: 0 4px 16px #0002;
+}
+@media (max-width:1160px) {
+  :root { --rail: 244px; --gutter: var(--s6) }
+}
+@media (max-width:960px) {
+  :root { --rail: 320px }
+}
+@media (max-width:760px) {
+  :root {
+    --tree-action: 44px; --bar: 56px; --hit: 44px; --row: 44px; --composer: 104px;
+    --send-face: var(--s9);
+    --settings-inset: var(--s3); --settings-field: 128px; --settings-row: 60px;
+    --agent-field: 168px; --form-height: var(--s11);
+    --menu-row: var(--s12); --bubble-inset: var(--s3);
+    --pane-gap: 0px; --pane-radius: 0px; --pad: var(--s4); --gutter: var(--s4); --card-inset: var(--s4);
+    --dialog-inset: var(--s5); --turn-gap: var(--s8); --reply-gap: var(--s4);
+    --section-gap: var(--s6); --group-gap: var(--s5);
+  }
+}
+@media (prefers-reduced-motion:reduce) {
+  :root { --speed: 0ms }
+  *, *::before, *::after { animation: none !important; scroll-behavior: auto !important }
+}

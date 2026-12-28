@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stoat · 界面设计</title>
+<link rel="icon" href="assets/stoat.png">
+<link rel="stylesheet" href="tokens.css">
+<style>
+* { box-sizing:border-box }
+body { margin:0; color:var(--ink); background:var(--panel); height:100dvh; display:flex; flex-direction:column; font:var(--ui)/1.5 var(--sans); -webkit-font-smoothing:antialiased }
+header,footer,.inline,.group,button,a,.brand { display:flex; align-items:center; gap:var(--control-gap) }
+header { padding:var(--s3) var(--s4); background:var(--canvas); flex-wrap:wrap; gap:var(--block-gap) }
+.brand { gap:var(--item-gap); margin-left:var(--s2); font-weight:600; font-size:var(--body); min-width:172px }
+button,a,select { font:inherit; color:inherit; background:none; padding:0 var(--s3); border-radius:8px; border:none; min-height:32px; cursor:pointer; text-decoration:none; white-space:nowrap }
+select { background:var(--panel); max-width:180px }
+.group { padding:var(--s1); border-radius:12px; background:var(--panel); gap:0 }
+.group button[aria-pressed=true],button:hover,a:hover { background:var(--canvas); color:var(--accent) }
+button[aria-pressed=true]:not(.group button) { color:var(--accent); background:var(--panel) }
+header .auto { margin-left:auto }
+.ic { width:18px; height:18px; flex:none; display:block }
+#symbols { position:absolute; height:0; overflow:hidden }
+main { flex:1; overflow:hidden; display:flex; min-height:0 }
+nav { width:204px; flex:none; overflow:auto; padding:0 var(--s3) var(--s6); background:var(--canvas); scrollbar-width:none }
+nav h2 { font-size:12px; font-weight:500; color:var(--muted); margin:var(--s6) var(--s3) var(--s2) }
+nav h2:first-child { margin-top:var(--s4) }
+nav button { width:100%; min-height:36px; gap:var(--item-gap) }
+nav span { font:12px 'JetBrains Mono',monospace; color:var(--muted) }
+#preview { flex:1; min-width:0; overflow:auto; display:grid; padding:var(--s6) }
+#paper { margin:auto; overflow:hidden; box-shadow:0 4px 28px color-mix(in srgb,var(--ink) 9%,transparent) }
+iframe { display:block; border:none; transform-origin:0 0; background:var(--canvas) }
+footer { padding:var(--s3) var(--s6); gap:var(--control-gap) var(--group-gap); background:var(--canvas); flex-wrap:wrap; font-size:12px; min-height:48px }
+footer span { display:flex; align-items:center; gap:var(--control-gap); color:var(--muted) }
+footer code { font:12px 'JetBrains Mono',monospace; color:var(--ink); overflow-wrap:anywhere }
+footer button { margin-left:auto; color:var(--accent) }
+#scenes,[hidden]{display:none}
+#scale { min-width:68px; justify-content:center; font-variant-numeric:tabular-nums }
+@media(max-width:1000px){
+ nav { display:none } #scenes { display:block }
+ header { gap:var(--control-gap); padding:var(--s2) } .brand { min-width:auto }
+ #preview { padding:var(--s3) } button,a,select { padding-inline:var(--s2) } header .auto { margin-left:0 }
+}
+@media(max-width:650px){.brand { display:none } header { gap:var(--detail-gap) } .inline { gap:var(--detail-gap) } footer { padding:var(--s2) var(--s3); gap:var(--detail-gap) var(--item-gap) } footer button { display:none } #external { font-size:0; gap:0 } }
+</style>
+</head>
+<body>
+<div id="symbols"></div>
+<header>
+  <div class="brand"><img width="28" height="28" src="assets/stoat.png" alt="">Stoat</div>
+  <select id="scenes" aria-label="界面"></select>
+  <div class="group"><button id="desktop">桌面</button><button id="mobile">手机</button></div>
+  <button id="scale" title="切换适应窗口与原始尺寸"></button>
+  <button id="reload" title="恢复当前画面" aria-label="恢复当前画面"></button>
+  <button id="inspect" class="auto">标注</button>
+  <a href="index.html" target="_blank" id="external">打开原型</a>
+</header>
+<main>
+  <nav></nav>
+  <div id="preview"><div id="paper"><iframe title="Stoat 交互设计稿"></iframe></div></div>
+</main>
+<footer hidden><strong id="element"></strong><div id="fields" style="display:contents"></div><button id="copy">复制参数</button></footer>
+<script src="assets/icons.js"></script>
+<script>
+const $=s=>document.querySelector(s),frame=$('iframe'),paper=$('#paper'),preview=$('#preview');
+const icon=n=>'<svg class="ic" aria-hidden="true"><use href="#i-'+n+'"/></svg>';
+const groups=[
+  ['工作区',{workspace:'对话与终端',sidebar:'侧边栏',drawer:'全屏导航',statuses:'会话状态','local-only':'仅本机',pi:'Pi 对话','long-list':'长会话列表',remote:'远程主机',offline:'断开连接',empty:'新对话',dark:'深色模式'}],
+  ['操作',{focus:'焦点切换',session:'窗格菜单','new-tab':'新建标签页',search:'搜索',split:'分屏预览',grid:'混合分屏',single:'放大窗格',cli:'终端视图',shell:'独立终端',model:'切换模型',peers:'发送给智能体',many:'多对话选择',recipient:'已选收件人',approval:'操作审批',confirm:'关闭确认'}],
+  ['设置',{settings:'设置首页',general:'通用',appearance:'外观',agents:'智能体',terminal:'终端',keyboard:'快捷键',conflict:'快捷键冲突',hosts:'远程主机',mobile:'手机连接'}],
+  ['连接',{ 'new-space':'打开目录','add-host':'添加主机',pair:'手机配对'}]
+];
+let current='workspace',mobile=innerWidth<650,fit=true,measure=false,count=0,last;
+const phoneOnly=['drawer','settings'],deskOnly=['sidebar','single','grid'];
+function renderList(){
+  let index=0;$('#scenes').replaceChildren();
+  $('nav').innerHTML=groups.map(([name,items])=>{
+    const section=document.createElement('optgroup');section.label=name;$('#scenes').append(section);
+    return '<h2>'+name+'</h2>'+Object.entries(items).filter(([id])=>!(mobile?deskOnly:phoneOnly).includes(id)).map(([id,title])=>{
+      const n=String(++index).padStart(2,'0');section.append(new Option(title,id,false,id===current));
+      return `<button data-scene="${id}" aria-pressed="${id===current}"><span>${n}</span>${title}</button>`
+    }).join('')
+  }).join('');
+  $('#desktop').setAttribute('aria-pressed',String(!mobile));$('#mobile').setAttribute('aria-pressed',String(mobile));
+  $('#desktop').innerHTML=icon('monitor')+'1440 × 900';$('#mobile').innerHTML=icon('smartphone')+'390 × 844';
+  $('#inspect').innerHTML=icon('scan')+(measure?'结束标注':'标注');
+}
+function resize(){
+  const w=mobile?390:1440,h=mobile?844:900,gap=parseFloat(getComputedStyle(preview).padding)*2;
+  const scale=fit?Math.max(.1,Math.min(1,(preview.clientWidth-gap)/w,(preview.clientHeight-gap)/h)):1;
+  frame.width=w;frame.height=h;
+  frame.style.transform='scale('+scale+')';
+  paper.style.width=w*scale+'px';paper.style.height=h*scale+'px';
+  $('#scale').textContent=Math.round(scale*100)+'%';
+}
+function loadScene(id){
+  if(mobile && id==='sidebar')id='drawer';
+  if(!mobile && id==='drawer')id='sidebar';
+  if((mobile?deskOnly:phoneOnly).includes(id))id='workspace';
+  current=id;renderList();resize();
+  const hash='#scene='+(id==='dark'?'workspace&theme=dark':id);
+  frame.src='index.html?board='+(++count)+hash;
+  $('#external').href='index.html'+hash;
+}
+function post(){frame.contentWindow.postMessage({type:'stoat.inspect',on:measure},'*')}
+frame.onload=post;
+$('#reload').innerHTML=icon('rotate-ccw');$('#external').insertAdjacentHTML('beforeend',icon('external-link'));
+$('nav').onclick=ev=>{const btn=ev.target.closest('button');if(btn)loadScene(btn.dataset.scene)};
+$('#scenes').onchange=ev=>loadScene(ev.target.value);
+$('#mobile').onclick=()=>{mobile=true;loadScene(current)};
+$('#desktop').onclick=()=>{mobile=false;loadScene(current)};
+$('#scale').onclick=()=>{fit=!fit;resize()};
+$('#reload').onclick=()=>loadScene(current);
+$('#inspect').onclick=()=>{
+  measure=!measure;$('footer').hidden=!measure;
+  $('#inspect').setAttribute('aria-pressed',String(measure));
+  renderList();resize();post()
+};
+window.onmessage=ev=>{
+  if(ev.source!==frame.contentWindow||ev.data?.type!=='stoat.measure'||!measure)return;
+  const v=last=ev.data.result;
+  $('#element').textContent=(ev.data.locked?'已选 · ':'')+v.name;
+  $('#fields').replaceChildren();
+  for(const [k,val] of Object.entries({'坐标':v.x+'，'+v.y,'尺寸':v.w+' × '+v.h,'字形':v.size+' / '+v.line+' · '+v.weight,'前景':v.ink,'背景':v.fill,'圆角':v.radius,'内距':v.pad,'间距':v.gap,'外距':v.margin})){
+    const el=document.createElement('span'),value=document.createElement('code');
+    value.textContent=val;el.append(k,value);$('#fields').append(el)
+  }
+};
+$('#copy').onclick=async()=>{
+  if(!last)return;
+  try{await navigator.clipboard.writeText(JSON.stringify(last,null,2));$('#copy').textContent='已复制'}
+  catch{window.prompt('复制参数',JSON.stringify(last))}
+  setTimeout(()=>$('#copy').textContent='复制参数',1200)
+};
+new ResizeObserver(resize).observe(preview);
+loadScene('workspace');
+</script>
+</body>
+</html>
