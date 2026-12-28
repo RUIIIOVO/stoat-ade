@@ -327,7 +327,8 @@ impl Menu {
         }
     }
 
-    fn show(&mut self, ctx: &Context, app: &mut App, c: &Palette) -> bool {
+    fn show(&mut self, ui: &Ui, app: &mut App, bounds: Rect, rail: f32, c: &Palette) -> bool {
+        let ctx = ui.ctx();
         let items = self.entries(app);
         if items.is_empty() {
             return true;
@@ -558,15 +559,11 @@ impl Menu {
                 }
             });
         if let Some((id, axis)) = preview
-            && let Some((_, bounds)) = app.workspace_ui.pane_rects.iter().find(|(v, _)| *v == id)
+            && app.workspace_ui.pane_rects.iter().any(|(pane, _)| *pane == id)
+            && let Some((plan, pane)) = app.state.split_preview(id, axis)
+            && let Some(area) = dock::slot(ui, app, &plan, pane, bounds, rail)
         {
-            let mut area = *bounds;
-            match axis {
-                Axis::X => area.min.x = area.center().x + 4.,
-                Axis::Y => area.min.y = area.center().y + 4.,
-            }
             let p = ctx.layer_painter(egui::LayerId::background());
-            let area = area.shrink(4.);
             p.rect_filled(area, 12, c.accent.gamma_multiply(0.1));
             p.rect_stroke(area, 12, Stroke::new(1.0_f32, c.accent), StrokeKind::Inside);
         }
@@ -908,13 +905,13 @@ pub(super) fn welcome(ui: &mut Ui, app: &mut App, stage: Rect, c: &Palette) {
     app.workspace_ui.welcome = Some(form);
 }
 
-pub(super) fn show(ctx: &Context, app: &mut App, c: &Palette) {
+pub(super) fn show(ui: &Ui, app: &mut App, bounds: Rect, rail: f32, c: &Palette) {
     if let Some(mut menu) = app.workspace_ui.menu.take() {
-        if !menu.show(ctx, app, c) {
+        if !menu.show(ui, app, bounds, rail, c) {
             app.workspace_ui.menu = Some(menu);
         }
     } else if let Some(mut dialog) = app.workspace_ui.dialog.take()
-        && !dialog.show(ctx, app, c)
+        && !dialog.show(ui.ctx(), app, c)
     {
         app.workspace_ui.dialog = Some(dialog);
     }

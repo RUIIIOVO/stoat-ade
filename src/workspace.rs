@@ -461,13 +461,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         app.workspace_ui.welcome = None;
         let multi = matches!(layout, Layout::Split { .. });
         if multi {
-            // The expanded rail already supplies the left gutter.
-            stage = stage.shrink(GAP);
-            stage.min.x -= GAP * fraction;
-            // Keep the outline clear of the native window buttons when the rail folds.
-            if window_controls(ui) > 0. {
-                stage.min -= vec2(GAP, GAP) * (1. - fraction);
-            }
+            stage = split_stage(ui, stage, fraction);
         }
         let mut body = within(ui, stage, "panes");
         let w = minimum(&layout, Axis::X, false).max(stage.width());
@@ -536,7 +530,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         }
     }
     dock::show(ui, app, bounds, stage, rail, &c);
-    popup::show(ui.ctx(), app, &c);
+    popup::show(ui, app, bounds, rail, &c);
     picker::show(ui.ctx(), app, &c);
 }
 
@@ -565,6 +559,18 @@ fn unfold(ui: &mut Ui, app: &mut App, area: Rect, reveal: f32, c: &Palette) {
         app.workspace_ui.toggle_rail(&mut app.state.collapsed);
         ui.ctx().request_repaint();
     }
+}
+
+// Keep drag targets and rendered panes on the same canvas, including
+// the insets for the focus border and macOS window controls.
+fn split_stage(ui: &Ui, area: Rect, rail_fraction: f32) -> Rect {
+    let mut stage = area.shrink(GAP);
+    // The expanded rail already supplies the left gutter.
+    stage.min.x -= GAP * rail_fraction;
+    if window_controls(ui) > 0. {
+        stage.min -= vec2(GAP, GAP) * (1. - rail_fraction);
+    }
+    stage
 }
 
 fn needs_stack(layout: &Layout, bounds: Rect) -> bool {

@@ -30,6 +30,19 @@ fn preview(layout: &Layout, id: u64, area: Rect) -> Rect {
     }
 }
 
+// Show the final rebalanced pane, even when adding it collapses the rail
+// or restores a zoomed tab. Both menu and drag previews use this path.
+pub(super) fn slot(ui: &Ui, app: &App, plan: &Layout, id: u64, bounds: Rect, rail: f32) -> Option<Rect> {
+    if needs_stack(plan, bounds) {
+        return None;
+    }
+    let permanent = !app.state.collapsed && !needs_drawer(Some(plan), bounds, rail);
+    let fraction = if permanent { 1. } else { 0. };
+    let mut canvas = bounds;
+    canvas.min.x += rail * fraction;
+    Some(preview(plan, id, split_stage(ui, canvas, fraction)).shrink(4.))
+}
+
 pub(super) fn show(ui: &Ui, app: &mut App, bounds: Rect, stage: Rect, rail: f32, c: &Palette) {
     let ctx = ui.ctx();
     let Some(source) = DragAndDrop::payload::<Session>(ctx).map(|s| s.0) else {
@@ -70,9 +83,7 @@ pub(super) fn show(ui: &Ui, app: &mut App, bounds: Rect, stage: Rect, rail: f32,
     if let Some((id, (axis, before))) = target
         && let Some(plan) = app.state.drop_layout(source, id, axis, before)
     {
-        if needs_stack(&plan, bounds) {
-            hint = Some(tr(app, "窗口太小，无法分屏", "Enlarge the window to split"));
-        } else {
+        if let Some(slot) = slot(ui, app, &plan, source, bounds, rail) {
             if released {
                 if app.state.dock_pane(source, id, axis, before) {
                     app.workspace_ui.close_tree();
@@ -83,11 +94,6 @@ pub(super) fn show(ui: &Ui, app: &mut App, bounds: Rect, stage: Rect, rail: f32,
                 return;
             }
             valid = true;
-            let mut canvas = bounds;
-            if !app.state.collapsed && !needs_drawer(Some(&plan), bounds, rail) {
-                canvas.min.x += rail;
-            }
-            let slot = preview(&plan, source, canvas).shrink(4.);
             painter.rect_filled(slot, 12, c.accent.gamma_multiply(0.15));
             painter.rect_stroke(slot, 12, Stroke::new(2.0_f32, c.accent), StrokeKind::Inside);
             hint = Some(match (axis, before) {
@@ -96,6 +102,8 @@ pub(super) fn show(ui: &Ui, app: &mut App, bounds: Rect, stage: Rect, rail: f32,
                 (Axis::Y, true) => tr(app, "移到上方", "Move above"),
                 (Axis::Y, false) => tr(app, "移到下方", "Move below"),
             });
+        } else {
+            hint = Some(tr(app, "窗口太小，无法分屏", "Enlarge the window to split"));
         }
     }
     if released {

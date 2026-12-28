@@ -182,6 +182,13 @@ impl State {
         tabs
     }
 
+    /// Simulate the same insertion used by place without consuming persistent IDs.
+    pub fn split_preview(&self, target: u64, axis: Axis) -> Option<(Layout, u64)> {
+        let pane = self.serial.checked_add(1)?;
+        let mut layout = self.layout(target)?.clone();
+        layout.split(target, pane, pane.checked_add(1)?, axis).then_some((layout, pane))
+    }
+
     pub fn drop_layout(
         &self,
         source: u64,
