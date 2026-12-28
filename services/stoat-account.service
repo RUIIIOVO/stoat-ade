@@ -6,6 +6,7 @@ After=network-online.target
 DynamicUser=yes
 StateDirectory=stoat-account
 StateDirectoryMode=0700
+Environment=PYTHONPATH=/opt/stoat/vendor
 EnvironmentFile=/etc/stoat/account.env
 WorkingDirectory=/opt/stoat
 ExecStart=/usr/bin/python3 -s -B /opt/stoat/accounts.py

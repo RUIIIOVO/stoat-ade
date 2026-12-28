@@ -10,6 +10,8 @@ import smtplib
 import sqlite3
 import ssl
 import time
+
+import tencent_mail
 from contextlib import contextmanager
 from email.message import EmailMessage
 from urllib.parse import urlencode
@@ -142,6 +144,8 @@ def identify(token, logout=False):
 
 def configured(provider):
     if provider == "email":
+        if os.environ.get("MAIL_PROVIDER") == "tencent":
+            return tencent_mail.configured()
         return all(os.environ.get(k) for k in ("SMTP_HOST", "SMTP_FROM", "SMTP_USER", "SMTP_PASSWORD"))
     return all(os.environ.get(provider.upper() + suffix) for suffix in ("_ID", "_SECRET"))
 
@@ -203,6 +207,9 @@ def send_otp(email):
             raise Denied("发送次数已达限制，请稍后再试")
         db.execute("INSERT INTO sent VALUES (?,?)", (address,now))
     code = f"{secrets.randbelow(1000000):06}"
+    if os.environ.get("MAIL_PROVIDER") == "tencent":
+        tencent_mail.deliver(email, code)
+        return code
     message = EmailMessage()
     message["From"] = os.environ["SMTP_FROM"]
     message["To"] = email
