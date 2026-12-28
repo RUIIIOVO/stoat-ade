@@ -406,6 +406,12 @@ impl App {
             Err(error) => {
                 let s = &self.state.settings;
                 message.error = match error.split_once(':').map(|(code, _)| code) {
+                    Some("editor") => s
+                        .t(
+                            "无法确认终端输入框是否为空。草稿已保留，请到终端核对后发送。",
+                            "Check the terminal input before sending. Your draft is saved.",
+                        )
+                        .to_owned(),
                     Some("draft") => s
                         .t(
                             "终端草稿与当前消息不一致。请到终端核对，当前草稿已保留。",

@@ -271,21 +271,32 @@ impl Client {
             return Err("blocked: agent is busy or waiting for input".into());
         }
         let _lock = configure::SWITCH.lock().unwrap();
-        let screen = self.read(&terminal.address, 0)?;
-        if screen.trim().is_empty() || interactive_prompt(&screen) {
-            return Err("blocked: finish the current prompt in the native terminal".into());
+        // A concurrent model change or recovered shell may have replaced
+        // the original process while this message waited in the queue.
+        let mut live: Terminal =
+            decode(self.rpc("terminal.get", json!({"terminal":terminal.address}))?)?;
+        live.normalize();
+        if live.state != "live"
+            || live.address != terminal.address
+            || live.created_ms != terminal.created_ms
+            || live.agent != terminal.agent
+            || live.labels.get("stoat-agent") != terminal.labels.get("stoat-agent")
+            || live.labels.get("stoat-log") != terminal.labels.get("stoat-log")
+        {
+            return Err("missing: selected agent changed".into());
         }
-        let visible = terminal.editor(&screen);
-        let native = visible.as_ref().and_then(|edit| edit.draft.as_deref());
+        if live.has_active_task() {
+            return Err("blocked: agent is busy or waiting for input".into());
+        }
+        let require_idle = require_idle || live.agent.as_ref() != live.labels.get("stoat-agent");
+        let native = self.submission_input(&live)?;
         if let Some(expected) = expected_editor.filter(|text| !text.is_empty()) {
-            if !require_idle && native == Some(expected) {
-                return self.submit_edit(terminal, expected, text);
+            if !require_idle && native.as_deref() == Some(expected) {
+                return self.submit_edit(&live, expected, text);
             }
             return Err("draft: terminal draft has changed".into());
         }
-        if (visible.is_some() && native != Some(""))
-            || (terminal.agent.as_deref() == Some("claude") && claude_draft(&screen))
-        {
+        if native.as_deref() != Some("") {
             return Err("draft: the terminal has unsent text".into());
         }
         if require_idle {
@@ -404,22 +415,13 @@ pub fn codex_resume_locked(content: &str) -> bool {
 /// Some native menus await user input even before OSC status is available.
 /// Never infer a choice or send Enter from the chat composer while one is open.
 pub fn interactive_prompt(content: &str) -> bool {
-    // A quoted prompt in an earlier answer is not the current dialog. Only
-    // discard history when there is a recognizable, empty Codex editor.
-    let content = content
-        .rsplit_once("\n› ")
-        .and_then(|(_, tail)| {
-            let (hint, footer) = tail.split_once('\n')?;
-            (matches!(
-                hint.trim(),
-                "Ask Codex to do anything" | "Ask Codex anything" | "Ask Codex to do something"
-            ) && footer.lines().any(|line| line.contains(" · ")))
-            .then_some(tail)
-        })
-        .unwrap_or(content);
     codex_resume_locked(content)
-        || (content.contains("Choose how you want to use Codex")
-            && content.contains("Sign in with ChatGPT"))
+        || (menu_visible(content) && editor::empty_editor_tail(content).is_none_or(menu_visible))
+}
+
+fn menu_visible(content: &str) -> bool {
+    (content.contains("Choose how you want to use Codex")
+        && content.contains("Sign in with ChatGPT"))
         || (content.contains("Do you trust the contents of this directory")
             && content.contains("Yes, proceed"))
         || (content.contains("Would you like to run the following command")
