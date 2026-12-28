@@ -32,6 +32,9 @@ internal class MobileController(app: Application) : AndroidViewModel(app) {
     val issue = localError.asStateFlow()
     private var queuedDraft: Runnable? = null
     private var pendingSave: String? = null
+    val settingsFiles = SettingsFileTransfer(app, viewModelScope) {
+        dispatch("sync_settings", "action" to "import", "value" to it)
+    }
 
     init {
         io.post {

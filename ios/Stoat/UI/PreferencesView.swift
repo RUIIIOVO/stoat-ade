@@ -538,7 +538,6 @@ private struct AccountCard: View {
 
 private struct SyncSettings: View {
     @EnvironmentObject private var store: MobileStore
-    @State private var json = ""
     private var state: MobileState { store.state }
     private var version: UInt64 { state.syncVersion ?? 0 }
     private var status: String { state.syncStatus ?? "" }
@@ -594,26 +593,16 @@ private struct SyncSettings: View {
             }
         }
         if !message.isEmpty { Text(message).stoatFont(14) }
-        if !preview.isEmpty {
-            card(status == "export" ? state.t("本机设置", "Local settings") : state.t("待应用设置", "Review settings")) {
+        if status == "preview" && !preview.isEmpty {
+            card(state.t("待应用设置", "Review settings")) {
                 Text(preview).font(.system(size: 13, design: .monospaced)).textSelection(.enabled)
-                if status == "export" {
-                    Button(state.t("复制 JSON", "Copy JSON")) { UIPasteboard.general.string = preview }
-                } else {
-                    Button(state.t("替换本机偏好", "Replace local preferences")) { act("apply") }
-                    if status == "preview" {
-                        Button(state.t("保留本机设置", "Keep local settings")) { act("keep") }
-                    }
-                }
+                Button(state.t("替换本机偏好", "Replace local preferences")) { act("apply") }
+                Button(state.t("保留本机设置", "Keep local settings")) { act("keep") }
                 Button(state.t("关闭", "Close")) { act("cancel") }
             }
         } else if status != "busy" && (state.syncLogin ?? "").isEmpty {
             card(state.t("本地配置", "Local settings")) {
-                Button(state.t("导出 JSON", "Export JSON")) { act("export") }
-                TextField(state.t("粘贴设置 JSON", "Paste settings JSON"), text: $json, axis: .vertical)
-                    .lineLimit(1...4).textFieldStyle(.roundedBorder).autocorrectionDisabled()
-                Button(state.t("预览导入", "Review import")) { act("import", json); json = "" }
-                    .disabled(json.isEmpty || json.utf8.count > 16384)
+                SettingsFiles(state: state, act: act)
             }
         }
     }

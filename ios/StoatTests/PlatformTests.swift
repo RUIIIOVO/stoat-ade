@@ -69,6 +69,58 @@ final class PlatformTests: XCTestCase {
         }
     }
 
+    func testSettingsFileSizeAndEncoding() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent(SettingsFile.filename)
+        let valid = Data("{}".utf8) + Data(repeating: 32, count: SettingsFile.limit - 2)
+        try valid.write(to: url)
+        XCTAssertEqual(try SettingsFile.read(url).utf8.count, SettingsFile.limit)
+        let link = dir.appendingPathComponent("link.json")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: url)
+        XCTAssertThrowsError(try SettingsFile.read(link))
+        for data in [Data(), Data([0xc3]), valid + Data([32])] {
+            try data.write(to: url)
+            XCTAssertThrowsError(try SettingsFile.read(url))
+        }
+        XCTAssertThrowsError(try SettingsFile.read(dir))
+    }
+
+    @MainActor
+    func testGuestExportAndReviewRequireConfirmation() async throws {
+        let store = MobileStore()
+        func command(_ action: String, _ value: String = "") async throws {
+            let revision = store.state.revision
+            store.call("sync_settings", ["action": action, "value": value])
+            for _ in 0..<100 where store.state.revision == revision {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        try await command("export")
+        let original = store.state.prefs
+        let content = try XCTUnwrap(store.state.syncPreview)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any])
+        XCTAssertEqual(object["version"] as? Int, 1)
+        XCTAssertNil(object["default_agents"])
+        XCTAssertNil(object["secret"])
+        XCTAssertEqual(store.state.syncSignedIn, false)
+        try await command("cancel_file", content)
+        object["chat_size"] = original.chatSize == 18 ? 16 : 18
+        let edited = String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
+        try await command("import", edited)
+        let review = try XCTUnwrap(store.state.syncPreview)
+        XCTAssertEqual(store.state.syncStatus, "import")
+        XCTAssertEqual(store.state.prefs, original)
+        try await command("cancel_file", review)
+        XCTAssertEqual(store.state.prefs, original)
+        try await command("import", edited)
+        try await command("apply_file", review)
+        XCTAssertEqual(store.state.syncStatus, "applied")
+        XCTAssertEqual(store.state.prefs.chatSize, object["chat_size"] as? Int)
+        store.save(original)
+    }
+
     func testRelayImportSizeAndAddressPrivacy() throws {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: path) }

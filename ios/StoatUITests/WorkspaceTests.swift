@@ -42,6 +42,22 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertTrue(app.buttons["pair.scan"].waitForExistence(timeout: 4))
     }
 
+    func testGuestSettingsFileActions() {
+        let settings = app.buttons["workspace.settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 8))
+        settings.tap()
+        app.buttons["settings.sync"].tap()
+        let open = app.buttons["settings.file.import"]
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        app.buttons["Export JSON"].tap()
+        XCTAssertTrue(app.buttons["settings.file.save"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["settings.file.share"].exists)
+        XCTAssertTrue(app.staticTexts["stoat-settings.json"].exists)
+        app.buttons["Done"].tap()
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["settings.file.apply"].exists)
+    }
+
     func testSettingsAndRotation() {
         let settings = app.buttons["workspace.settings"]
         XCTAssertTrue(settings.waitForExistence(timeout: 8))
