@@ -1,2 +1,27 @@
 /target/
 /.idea/
+
+# Local account, relay and signing credentials
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+account.env
+client_secret*.json
+stoat-relay.json
+ca.key
+server.key
+*-key.pem
+*.p12
+*.pfx
+
+# SQLite state and its journals
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
