@@ -96,7 +96,7 @@ class Login(stoat_sync.Preferences):
         self.wfile.write(data)
 
     def account(self, db):
-        if self.path != "/v1/preferences":
+        if not stoat_sync.PREFERENCE_PATH.fullmatch(self.path):
             self.respond(404)
             return None
         user = auth.identify(db, self.token())
@@ -127,6 +127,8 @@ class Login(stoat_sync.Preferences):
     def do_DELETE(self):
         if self.path == "/v1/links":
             return self.manage_link()
+        if self.path == stoat_sync.HISTORY:
+            return self.manage_history(enable=False)
         if self.path != "/v1/session":
             return self.respond(404)
         # Login cancellation can never delete a live session.
@@ -163,7 +165,7 @@ class Login(stoat_sync.Preferences):
         return self.browser()
 
     def do_GET(self):
-        if self.path == "/v1/preferences":
+        if stoat_sync.PREFERENCE_PATH.fullmatch(self.path):
             return super().do_GET()
         if self.path == "/v1/session":
             result = auth.restore(self.token())
@@ -432,8 +434,19 @@ class Login(stoat_sync.Preferences):
             self.page(self.view.error("stale"), status=403)
 
 
+class AccountServer(ThreadingHTTPServer):
+    # The standard server calls service_actions even with no connected clients.
+    # Bound each batch and never wait for another writer on the accept loop.
+    next_sweep = 0
+
+    def service_actions(self):
+        now = time.monotonic()
+        if now >= self.next_sweep:
+            self.next_sweep = now + stoat_sync.sweep_history()
+
+
 if __name__ == "__main__":
     os.umask(0o077)
     auth.initialize()
     stoat_sync.DATABASE = auth.DB
-    ThreadingHTTPServer(("127.0.0.1", 18743), Login).serve_forever()
+    AccountServer(("127.0.0.1", 18743), Login).serve_forever()
