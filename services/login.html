@@ -1,12 +1,392 @@
-<!doctype html><html lang="zh-CN"><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{title}} · Stoat</title>
-<style>
-:root{color-scheme:light dark;--ink:#171c21;--bg:#f5f6f8;--paper:white;--muted:#616a74;--border:#dfe3e8;--accent:#255fce}
-@media(prefers-color-scheme:dark){:root{--ink:#e8edf3;--bg:#101318;--paper:#181c23;--muted:#a3adbc;--border:#333b48;--accent:#4170d6}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.65 system-ui,sans-serif;display:grid;min-height:100svh;place-items:center;padding:20px}
-main{width:min(100%,394px);padding:32px;background:var(--paper);border:1px solid var(--border);border-radius:20px;box-shadow:0 16px 48px #14233108}
-header{font-weight:650;letter-spacing:-.04em;font-size:19px}header b{color:var(--accent)}h1{margin:28px 0 4px;letter-spacing:-.04em;font-size:26px}p,.or{font-size:14px;color:var(--muted);overflow-wrap:anywhere;margin:0 0 24px}
-.or{text-align:center;margin:14px 0 0}strong{display:block;letter-spacing:.14em;font:600 24px/2 ui-monospace,monospace;font-variant-numeric:tabular-nums;margin:0 0 12px}
-button,input{margin-top:10px;width:100%;border:1px solid var(--border);border-radius:10px;padding:12px;background:var(--paper);color:var(--ink);font:inherit}
-button{cursor:pointer;font-weight:550;transition:background-color .15s}button:hover{background:var(--bg)}button.primary{color:white;background:var(--accent);border-color:transparent}button.primary:hover{filter:brightness(1.08)}:focus-visible{outline:3px solid #5592ff80;outline-offset:2px}
-</style><main><header>Stoat <b>·</b> 白鼬</header><h1>{{title}}</h1>{{body}}</main></html>
+<!doctype html>
+<html lang="{{lang}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>{{page_title}}</title>
+  <style>
+    :root {
+      --canvas: #eef4fa;
+      --surface: #fff;
+      --ink: #102339;
+      --muted: #50647a;
+      --border: #c6d4e3;
+      --edge: #7b8fa6;
+      --field: #f6f9fc;
+      --active: #1965bc;
+      --hover: #f0f6fd;
+      --key: #fff;
+      --alert: #b63b31;
+      --ok: #11705e;
+      --sky: #dceefe;
+      --horizon: #fbfdff;
+      --sun: #ffffffe6;
+      --peak: #afcfea;
+      --ice: #f1f9ff;
+      --crest: #86b5dd;
+      --slope: #6494c1;
+      --pine: #39638e;
+      --drift: #ebf6ff;
+      --snow: #fafdff;
+      --animal: #fff;
+      --shadow: #bed4eb;
+      --soot: #2b2830;
+      --brand: #102f4e;
+      font-family: "Helvetica Neue", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      text-spacing-trim: trim-start;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --canvas: #0d131d;
+        --surface: #17202d;
+        --ink: #f1f6fc;
+        --muted: #a9bbcf;
+        --border: #495b71;
+        --edge: #7489a2;
+        --field: #111a26;
+        --active: #86bdff;
+        --hover: #243143;
+        --key: #122338;
+        --alert: #ffa99f;
+        --ok: #76dbc2;
+        --sky: #102642;
+        --horizon: #5686ae;
+        --sun: #f1f7ffdc;
+        --peak: #49739b;
+        --ice: #9cbfe0;
+        --crest: #335777;
+        --slope: #224264;
+        --pine: #142d4c;
+        --drift: #617f9f;
+        --snow: #90aecb;
+        --animal: #f0f6fc;
+        --shadow: #809ec4;
+        --brand: #f6fbff;
+      }
+    }
+    * { box-sizing: border-box }
+    body, h1, p, form { margin: 0 }
+    body {
+      display: grid;
+      place-items: center;
+      grid-template-columns: minmax(0, 1fr);
+      min-height: 100vh;
+      min-height: 100svh;
+      padding: 32px 24px;
+      background: var(--canvas);
+      color: var(--ink);
+      font-size: 15px;
+      line-height: 1.6;
+    }
+    main {
+      display: grid;
+      grid-template-columns: 42% minmax(0, 1fr);
+      width: min(100%, 844px);
+      min-height: 548px;
+      background: var(--surface);
+      border-radius: 26px;
+      overflow: hidden;
+      box-shadow: 0 1px 3px #142c4812, 0 24px 80px -24px #183c663d;
+    }
+    .scene {
+      position: relative;
+      isolation: isolate;
+      overflow: hidden;
+      color: var(--brand);
+      background: linear-gradient(167deg, var(--sky) 3%, var(--horizon) 64%);
+    }
+    .wordmark {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 32px 36px;
+      font-size: 27px;
+      font-weight: 700;
+      letter-spacing: -.045em;
+    }
+    .wordmark span { font-size: 18px; font-weight: 600; letter-spacing: .02em }
+    .scene svg { position: absolute; z-index: -1; pointer-events: none }
+    .scene::before {
+      content: "";
+      position: absolute;
+      z-index: -1;
+      width: 24%;
+      aspect-ratio: 1;
+      bottom: 56%;
+      right: 16%;
+      border-radius: 50%;
+      background: var(--sun);
+      box-shadow: 0 0 48px var(--sun);
+    }
+    .peaks { width: 100%; height: 82%; bottom: 0 }
+    .stoat { width: 90%; bottom: 0; left: -3% }
+    .panel {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      padding: 40px clamp(34px, 5vw, 60px);
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    h1 {
+      font-size: 30px;
+      letter-spacing: -.04em;
+      line-height: 1.22;
+      font-weight: 600;
+      text-wrap: balance;
+    }
+    h1:lang(zh) { letter-spacing: -.025em }
+    p { font-size: 15px; color: var(--muted); text-wrap: pretty }
+    h1 + p { margin-top: 10px }
+    p + form, .providers { margin-top: 26px }
+    .providers { display: grid; gap: 12px }
+    .or {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin: 20px 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .or::before, .or::after { content: ""; flex: 1; height: 1px; background: var(--border) }
+    button, input:not([type="hidden"]) {
+      display: block;
+      width: 100%;
+      min-height: 48px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      color: inherit;
+      background: var(--surface);
+      font: inherit;
+      padding: 10px 16px;
+    }
+    button {
+      position: relative;
+      font-weight: 550;
+      line-height: 1.4;
+      cursor: pointer;
+      touch-action: manipulation;
+      transition: border-color .16s, background-color .16s, transform .16s;
+    }
+    .providers button { padding-inline: 40px }
+    .providers button::after {
+      content: "";
+      position: absolute;
+      top: 50%;
+      right: 20px;
+      width: 7px;
+      height: 7px;
+      border: solid var(--muted);
+      border-width: 1.5px 1.5px 0 0;
+      transform: translateY(-50%) rotate(45deg);
+      transition: right .16s;
+    }
+    .resend {
+      color: var(--active);
+      background: transparent;
+      border-color: transparent;
+      min-height: 44px;
+      margin-top: 6px;
+      font-size: 14px;
+    }
+    .primary {
+      background: var(--ink);
+      border-color: transparent;
+      color: var(--key);
+      box-shadow: inset 0 1px 0 #ffffff24, 0 2px 4px #10233912;
+    }
+    @media (hover: hover) {
+      button:hover { background: var(--hover); border-color: var(--active) }
+      .providers button:hover::after { right: 17px }
+      .primary:hover { background: var(--active) }
+    }
+    button:active { transform: scale(.985) }
+    :focus-visible { outline: 3px solid var(--active); outline-offset: 3px }
+    label { display: block; font-size: 14px; font-weight: 550; margin-bottom: 6px }
+    input:not([type="hidden"]) {
+      background: var(--field);
+      font-size: 16px;
+      caret-color: var(--active);
+      border-color: var(--edge);
+    }
+    input::placeholder { color: var(--muted); opacity: .9 }
+    input:not([type="hidden"]) + button { margin-top: 14px }
+    input[name="code"], .check {
+      font-family: ui-monospace, Menlo, Consolas, monospace;
+      text-align: center;
+      font-size: 24px;
+      line-height: 1.4;
+      letter-spacing: .24em;
+      text-indent: .24em;
+      font-variant-numeric: tabular-nums;
+    }
+    .address { display: block; direction: ltr; color: var(--ink); font-weight: 550; unicode-bidi: isolate }
+    .check {
+      display: block;
+      margin-block: 22px 16px;
+      background: var(--field);
+      color: var(--active);
+      padding-block: 16px;
+      border-radius: 12px;
+      font-weight: 600;
+      font-size: clamp(20px, 6vw, 28px);
+      letter-spacing: .145em;
+      text-indent: .145em;
+      user-select: all;
+    }
+    .foot {
+      display: flex;
+      align-items: flex-start;
+      margin-top: 20px;
+      gap: 8px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .foot svg { flex: none; margin-top: 2px }
+    .feedback { margin-top: 6px; color: var(--muted); font-size: 14px; line-height: 1.5 }
+    .feedback + button { margin-top: 18px }
+    input[aria-invalid="true"] { border-color: var(--alert) }
+    [role="alert"], .error { color: var(--alert) }
+    .success { color: var(--ok) }
+    .result { display: block; margin-bottom: 18px }
+    @media (min-width: 741px) and (max-height: 640px) {
+      body { padding-block: 10px }
+      main { min-height: min(548px, calc(100svh - 20px)) }
+      .panel { padding-block: 22px }
+    }
+    @media (max-width: 740px) {
+      body { padding: 20px 14px }
+      main { width: min(100%, 438px); grid-template-columns: 100%; min-height: 0; border-radius: 20px }
+      .scene { height: clamp(108px, 32vw, 144px) }
+      .wordmark { margin: 16px 24px; font-size: 24px; gap: 8px }
+      .wordmark span { font-size: 16px }
+      .scene::before { display: none }
+      .peaks { height: 168%; bottom: -82% }
+      .stoat { width: 47%; left: auto; right: 1%; transform: translateY(26%) }
+      .panel { padding: 28px clamp(20px, 6vw, 32px) 32px }
+      h1 { font-size: 26px }
+      .providers, p + form { margin-top: 20px }
+      .or { margin: 16px 0 }
+    }
+    @media (max-width: 740px) and (max-height: 685px) {
+      body { padding-block: 10px }
+      .scene { height: 86px }
+      .stoat { width: 136px; transform: translateY(32%) }
+      .wordmark { margin-block: 10px }
+      .panel { padding-block: 20px }
+      .panel p { font-size: 14px }
+      .foot { margin-top: 14px }
+      h1 + p { margin-top: 8px }
+      .providers, p + form { margin-top: 14px }
+      .providers { gap: 8px }
+      .or { margin: 12px 0 }
+    }
+    /* Animate the arriving panel only. Never cross-fade the previous code
+       or an old confirmation button over the next step. */
+    @media (prefers-reduced-motion: no-preference) {
+      .panel { animation: arrive .18s cubic-bezier(.2, .75, .3, 1) }
+      @keyframes arrive { from { opacity: .7; transform: translateY(3px) } }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::after { transition: none !important }
+    }
+    @media (prefers-contrast: more) {
+      :root { --border: var(--muted); --edge: var(--muted) }
+    }
+    @media (forced-colors: active) {
+      .peaks, .stoat, .scene::before { display: none }
+      .scene { height: auto }
+      .resend {
+      color: var(--active);
+      background: transparent;
+      border-color: transparent;
+      min-height: 44px;
+      margin-top: 6px;
+      font-size: 14px;
+    }
+    .primary { border-color: ButtonText }
+      .check { outline: 1px solid CanvasText }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <div class="scene">
+    <!-- Inline art keeps the same self-contained page under the no-image CSP. -->
+    <div class="wordmark">Stoat <span lang="zh-CN">白鼬</span></div>
+    <svg class="peaks" viewBox="0 0 400 440" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+      <defs>
+        <linearGradient id="range" x2="0" y2="1">
+          <stop stop-color="var(--peak)"/><stop offset="1" stop-color="var(--horizon)"/>
+        </linearGradient>
+        <linearGradient id="ridge" x2="0" y2="1">
+          <stop stop-color="var(--crest)"/><stop offset="1" stop-color="var(--peak)"/>
+        </linearGradient>
+        <path id="pine" d="M0 0l-4 15 2-1-5 12 4-1-7 14 6-1-9 15 12-3v5h2v-5l12 3-9-15 6 1-7-14 4 1-5-12 2 1Z"/>
+      </defs>
+      <path fill="url(#range)" d="M0 127l38 6 32-13 19 3 17-8 11 7 23-9 21 1 25-11 26 17 27 7 13 12 27 5 42-14 19 4 60-22v208H0Z"/>
+      <path fill="var(--ice)" d="M113 143l73-40 26 17 27 7-35-2-14-7-9 9-4-5-19 13 2-7Z"/>
+      <path fill="url(#ridge)" d="M0 158l36-35 34 13 32-22 14 19 12 4 34 23 32-5 36 15 26-13 17-4 37-27 22-4 19-12 49 30v201H0Z"/>
+      <path fill="var(--ice)" d="M36 123l34 13-21 6-6-4-29 16 14-14Zm34 13 32-22 14 19 12 4 13 10-22-6-12-10-5 4-7-6-7 10Zm185 22 55-32 22-4 19-12 49 30-22-6-17-12-7 15-8-5-13 17 6-18-25 16 4-9-14 2Z"/>
+      <path fill="var(--crest)" d="M0 141c61 33 93 44 117 53 36 14 83 23 146 31l137 10v205H0Z"/>
+      <path fill="var(--slope)" d="M0 245c125 3 175-23 231-37s86-15 169-58v290H0Z"/>
+      <path fill="var(--ice)" opacity=".8" d="M103 269c93-34 163-28 297-87v258H0V308Z"/>
+      <g fill="var(--slope)">
+        <use href="#pine" transform="translate(314 197) scale(.53)"/>
+        <use href="#pine" transform="translate(326 197) scale(.4)"/>
+        <use href="#pine" transform="translate(343 174) scale(.85)"/>
+        <use href="#pine" transform="translate(365 176) scale(.65)"/>
+        <use href="#pine" transform="translate(396 132) scale(1.5)"/>
+      </g>
+      <g fill="var(--pine)">
+        <use href="#pine" transform="translate(288 230) scale(.6)"/>
+        <use href="#pine" transform="translate(304 221) scale(.8)"/>
+        <use href="#pine" transform="translate(358 186) scale(1.25)"/>
+        <use href="#pine" transform="translate(385 166) scale(1.72)"/>
+      </g>
+      <path fill="var(--drift)" d="M0 296c91-25 205-17 303-41 41-10 67-19 97-27v212H0Z"/>
+      <path fill="var(--snow)" d="M0 360q65-44 216-50t184-34v164H0Z"/>
+      <path fill="var(--drift)" d="M0 380q86-28 203-14t197 54v20H0Z"/>
+    </svg>
+    <svg class="stoat" viewBox="0 0 316 302" aria-hidden="true" focusable="false">
+      <defs>
+        <linearGradient id="fur" x1=".3" y1=".3" x2="1" y2=".8">
+          <stop stop-color="var(--animal)"/><stop offset="1" stop-color="var(--shadow)"/>
+        </linearGradient>
+        <radialGradient id="nose" cx=".4" cy=".1" r=".9">
+          <stop stop-color="#b97987"/><stop offset="1" stop-color="#7b4458"/>
+        </radialGradient>
+        <radialGradient id="chin"><stop stop-color="var(--soot)" stop-opacity=".08"/><stop offset="1" stop-color="var(--shadow)" stop-opacity="0"/></radialGradient>
+      </defs>
+      <g transform="rotate(-8 176 150)">
+        <path fill="url(#fur)" d="M-31 235C50 224 71 179 66 139 65 127 52 108 56 77c2-14 6-16 11-23C75 32 90 23 106 25c11 1 18 6 26 11 24-4 41-6 65-1 10-9 24-19 42-7 10 6 12 15 15 21 15 15 14 39 8 56 0 37-20 55-40 70-30 24-29 89-95 161H-31Z"/>
+        <path fill="#dcdce5" d="M77 83c-9-15 4-43 17-45 7-2 15 2 20 8l-10 2 3 2-16 8 4 2q-18 6-18 23Zm149-44c14-10 33 23 25 38-1-15-10-22-15-23l4-1-11-7 4-1-12 1Z"/>
+        <path fill="var(--soot)" d="M118 111c-7-7 4-29 14-23 9 5 17 17 8 22-7 4-18 4-22 1Zm93-4c-8-4-2-24 8-23 7 0 16 20 11 24-4 3-13 2-19-1Z"/>
+        <g fill="white"><circle cx="127" cy="94" r="2.6"/><circle cx="217" cy="90" r="2.4"/></g>
+        <ellipse fill="url(#chin)" cx="185" cy="169" rx="47" ry="13"/>
+        <path fill="#c5c5d1" d="M184 144h2c0 7 0 9 12 10-12 0-12-2-13-2s-3 2-14 2c12-2 13-3 13-10Z"/>
+        <path fill="url(#nose)" d="M169 132c2-9 30-9 32 0 2 5-10 14-16 14s-18-9-16-14Z"/>
+        <path fill="#5b3241" opacity=".48" d="M170 137q9-3 11 8-6-2-11-8Zm30 0q-9-3-11 8 6-2 11-8Z"/>
+        <g fill="none" stroke-linecap="round" stroke="var(--animal)" stroke-width="1.45">
+          <path d="M123 133q-58-17-94-4m96 9q-59-7-90 10m192-19q40-11 72-3m-70 8q41-4 65 10"/>
+        </g>
+        <path fill="none" stroke="#818595" opacity=".29" stroke-width="1.25" d="M123 133q-58-17-94-4m96 9q-59-7-90 10m192-19q40-11 72-3m-70 8q41-4 65 10"/>
+      </g>
+    </svg>
+  </div>
+  <section class="panel" aria-labelledby="title">
+    {{status}}
+    <h1 id="title">{{title}}</h1>
+    {{body}}
+    <div class="foot">
+      <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true" focusable="false">
+        <path d="M5 8V6a5 5 0 0 1 10 0v2"/><rect x="3" y="8" width="14" height="10" rx="3"/><path d="M10 12v2"/>
+      </svg>
+      <span>{{scope}}</span>
+    </div>
+  </section>
+</main>
+</body>
+</html>
