@@ -80,6 +80,13 @@ impl Run {
 
 #[derive(Serialize, Default)]
 pub struct View {
+    pub sync_version: u64,
+    pub sync_login: String,
+    pub sync_check: String,
+    pub sync_signed_in: bool,
+    pub sync_ready: bool,
+    pub sync_status: String,
+    pub sync_preview: String,
     pub connection: String,
     pub computer: String,
     pub verification: String,
@@ -119,6 +126,7 @@ pub(crate) struct Envelope {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Command {
+    SyncSettings {action:String, #[serde(default)] value:String},
     Poll,
     Locale {
         language: String,

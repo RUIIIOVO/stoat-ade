@@ -156,6 +156,8 @@ pub use relay::{STOAT_RELAY, check_relay_config, relay_host};
 pub mod desktop;
 
 pub mod diff;
+pub mod cloud;
+pub mod preferences;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choices {

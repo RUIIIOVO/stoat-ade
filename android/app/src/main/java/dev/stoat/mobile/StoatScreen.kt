@@ -24,6 +24,7 @@ internal enum class Page {
     Agents,
     Terminal,
     Connection,
+    Sync,
 }
 
 internal enum class Popup {
@@ -52,6 +53,7 @@ internal fun StoatScreen(w: Workspace, controller: MobileController, issue: Stri
                 Page.Appearance,
                 Page.Terminal,
                 Page.Connection,
+                Page.Sync,
                 Page.Agents,
             )
     val paired = w.connection == "offline" || w.connected

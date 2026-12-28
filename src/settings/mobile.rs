@@ -21,6 +21,7 @@ pub(super) use crate::phone::AccessMode as Mode;
 pub(super) enum Dialog {
     Relay {
         mode: Mode,
+        pair: bool,
         custom_host: Option<String>,
     },
     Pair(Invitation),
@@ -288,9 +289,9 @@ fn device_row(ui: &mut Ui, device: &Device, s: &Settings, index: usize, view: &V
 
 fn internet_hint(s: &Settings) -> &'static str {
     if stoat_link::STOAT_RELAY.is_some() {
-        s.t("设备优先直连。需要中转时，Stoat 官方节点只转发端到端加密的数据，无法读取对话和文件内容。节点可见 IP 地址和流量大小。","Devices connect directly when possible. Stoat relays forward end-to-end encrypted data and cannot read chats or files. IP addresses and traffic volume are visible to the relay.")
+        s.t("优先直连，必要时通过此版本指定的中继转发加密数据。中继可见设备标识、IP 地址和流量大小。","Connect directly when possible. The configured relay sees device IDs, IP addresses and traffic volume, not content.")
     } else {
-        s.t("设备优先直连。当前版本通过 n0 的 Iroh 公共中继转发端到端加密的数据。中继无法读取对话和文件内容，但可见 IP 地址和流量大小。","Devices connect directly when possible. This version uses n0’s public Iroh relays. They forward end-to-end encrypted data and see IP addresses and traffic volume, but cannot read chats or files.")
+        s.t("无需登录。优先直连，必要时由美国节点转发端到端加密的数据。节点可见设备标识、IP 地址和流量大小。","No sign-in required. Direct when possible, otherwise via the US relay. It sees device IDs, IP addresses and traffic volume, not content.")
     }
 }
 
@@ -325,8 +326,8 @@ pub(super) fn show(ui: &mut Ui, app: &mut App) {
     let mut apply = false;
     let mut revoke = None;
     let choices = [
-        (Mode::Local, s.t("局域网直连", "Local network")),
-        (Mode::Internet, s.t("Stoat 跨网连接", "Stoat Connect")),
+        (Mode::Local, s.t("仅局域网", "LAN only")),
+        (Mode::Internet, s.t("自动（允许跨网）", "Auto · Internet")),
         (Mode::Private, s.t("自定义中继", "Custom relay")),
     ];
     group(ui, s.t("远程访问", "Remote access"), |ui| {
@@ -339,9 +340,6 @@ pub(super) fn show(ui: &mut Ui, app: &mut App) {
             );
         } else {
             toggle(ui, r, "mobile-access", label, &mut enabled);
-        }
-        if !enabled {
-            return;
         }
         let r = row(ui, s.t("连接方式", "Connection"), false);
         ui.add_enabled_ui(!view.busy, |ui| {
@@ -359,16 +357,44 @@ pub(super) fn show(ui: &mut Ui, app: &mut App) {
             Mode::Private=>s.t("使用自己的 Iroh 中继。电脑和手机需填写同一个中继地址，可分别使用不同的令牌。","Use your own Iroh relay. Enter the same address on both devices. Each device may use a separate token."),
         };
         paragraph(ui, hint, p.muted);
+        if !enabled && !view.busy && !access_failed && state.relay != Mode::Private {
+            ui.add_space(sp::CONTROL_GAP);
+            let action = row_rect(ui, sp::SETTINGS_ROW);
+            if button(
+                ui,
+                right_box(action, 176.),
+                "pair-now",
+                s.t("开启并配对手机", "Enable and pair"),
+                true,
+            )
+            .clicked()
+            {
+                enabled = true;
+                invite = true;
+            }
+        }
         ui.add_space(sp::SETTINGS_INSET);
     });
     if enabled != was {
-        state.mobile_setup = enabled;
-        if enabled {
-            state.relay = Mode::Local;
-            app.phone.start(false);
-        } else {
+        if !enabled {
+            state.mobile_setup = false;
             app.phone.stop();
             state.manage_devices = false;
+        } else if state.relay == Mode::Internet {
+            state.dialog = Some(SettingsDialog::Mobile(Dialog::Relay {
+                mode: Mode::Internet,
+                custom_host: None,
+                pair: invite,
+            }));
+        } else {
+            state.mobile_setup = true;
+            if state.relay == Mode::Local {
+                app.phone.start(false);
+                if invite {
+                    state.dialog =
+                        Some(SettingsDialog::Mobile(Dialog::Pair(Invitation::default())));
+                }
+            }
         }
         return;
     }
@@ -593,7 +619,11 @@ pub(super) fn show(ui: &mut Ui, app: &mut App) {
         } else {
             None
         };
-        app.settings_ui.dialog = Some(SettingsDialog::Mobile(Dialog::Relay { mode, custom_host }));
+        app.settings_ui.dialog = Some(SettingsDialog::Mobile(Dialog::Relay {
+            mode,
+            custom_host,
+            pair: false,
+        }));
     } else if invite {
         app.settings_ui.dialog = Some(SettingsDialog::Mobile(Dialog::Pair(Invitation::default())));
     }
@@ -604,7 +634,11 @@ pub(super) fn dialog(ctx: &Context, app: &mut App, dialog: &mut Dialog) -> bool 
     let phone = &app.phone;
     let close = s.t("关闭", "Close");
     match dialog {
-        Dialog::Relay { mode, custom_host } => {
+        Dialog::Relay {
+            mode,
+            custom_host,
+            pair,
+        } => {
             let mut allow = false;
             let done = modal(
                 ctx,
@@ -635,7 +669,12 @@ pub(super) fn dialog(ctx: &Context, app: &mut App, dialog: &mut Dialog) -> bool 
                         app.phone.form.dirty = false;
                     }
                 } else {
+                    app.settings_ui.mobile_setup = true;
                     phone.start(*mode == Mode::Internet);
+                    if *pair {
+                        app.settings_ui.dialog =
+                            Some(SettingsDialog::Mobile(Dialog::Pair(Invitation::default())));
+                    }
                 }
             }
             done

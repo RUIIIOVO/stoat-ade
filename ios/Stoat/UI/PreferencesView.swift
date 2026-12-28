@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct PreferencesView: View {
-    enum Page: String { case list, general, appearance, terminal, agents, connection }
+    enum Page: String { case list, general, appearance, terminal, agents, connection, sync }
 
     @EnvironmentObject private var store: MobileStore
     @State private var page = Page.list
@@ -34,6 +34,7 @@ struct PreferencesView: View {
                     case .appearance: appearance
                     case .terminal: terminal
                     case .agents: agents
+                    case .sync: SyncSettings()
                     case .connection: connection
                     }
                 }
@@ -61,6 +62,7 @@ struct PreferencesView: View {
         case .appearance: state.t("外观", "Appearance")
         case .terminal: state.t("终端", "Terminal")
         case .agents: state.t("智能体", "Agents")
+        case .sync: state.t("配置同步", "Settings sync")
         case .connection: state.t("电脑连接", "Computer")
         }
     }
@@ -84,6 +86,7 @@ struct PreferencesView: View {
             link(.agents, "bot")
         }
         section(state.t("连接", "Connection"), card: false) {
+            link(.sync, "rotate-ccw")
             link(.connection, "monitor")
         }
     }
@@ -381,5 +384,84 @@ private struct ThemeSample: View {
                 context.fill(Path(roundedRect: item, cornerRadius: 4), with: .color(color.opacity(opacity)))
             }
         }.clipShape(.rect(cornerRadius: 12))
+    }
+}
+
+private struct SyncSettings: View {
+    @EnvironmentObject private var store: MobileStore
+    @Environment(\.openURL) private var openURL
+    @State private var json = ""
+    private var state: MobileState { store.state }
+    private var version: UInt64 { state.syncVersion ?? 0 }
+    private var status: String { state.syncStatus ?? "" }
+    private var preview: String { state.syncPreview ?? "" }
+
+    private func act(_ action: String, _ value: String = "") {
+        store.call("sync_settings", ["action": action, "value": value])
+    }
+
+    private var message: String {
+        switch status {
+        case "busy": state.t("正在同步…", "Syncing…")
+        case "uploaded": state.t("已上传加密配置", "Encrypted settings uploaded")
+        case "applied": state.t("设置已应用", "Settings applied")
+        case "conflict": state.t("云端已更新，请下载后核对。", "Cloud copy changed. Download to review.")
+        case "missing": state.t("云端暂无配置。", "No cloud copy yet.")
+        case "code": state.t("登录已过期，请重新登录。", "Sign in again.")
+        case "invalid": state.t("配置无效或版本不兼容。", "Invalid or incompatible settings.")
+        case "offline", "limited": state.t("同步服务暂时不可用，请稍后重试。", "Sync unavailable. Try again later.")
+        default: ""
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Spacing.itemGap) {
+            Text(state.t("Stoat 云同步", "Stoat Sync")).stoatFont(17, .semibold)
+            Text(state.t("在浏览器中登录。仅同步语言、外观、字体、终端显示和默认视图。配对与主机信息留在本机。",
+                         "Sign in with your browser. Sync language, appearance, fonts, terminal display and default view. Pairing and hosts stay local."))
+                .stoatFont(14).foregroundStyle(Ink.muted)
+            if let link = state.syncLogin, link.hasPrefix("https://api.stoatade.com/login?request="), let url = URL(string: link) {
+                Text(state.t("浏览器核对码  ", "Browser code  ") + (state.syncCheck ?? ""))
+                Link(state.t("打开登录页", "Open sign-in"), destination: url)
+                Button(state.t("取消", "Cancel")) { act("logout") }
+            } else if state.syncSignedIn != true && preview.isEmpty {
+                Button(state.t("登录或注册", "Sign in or register")) { act("login") }
+            } else if state.syncSignedIn == true {
+                Text(state.t("已登录 · v", "Signed in · v") + String(version))
+                if preview.isEmpty {
+                    Button(state.t("上传本机设置", "Upload local settings")) { act("upload") }.disabled(state.syncReady != true)
+                    Button(state.t("下载并预览", "Download and review")) { act("download") }
+                }
+                Button(state.t("退出登录", "Sign out")) { act("logout") }
+            }
+            if !message.isEmpty { Text(message).stoatFont(14) }
+            Divider()
+            if status == "login" {
+                EmptyView()
+            } else if preview.isEmpty {
+                Button(state.t("导出 JSON", "Export JSON")) { act("export") }
+                TextField(state.t("粘贴设置 JSON", "Paste settings JSON"), text: $json, axis: .vertical)
+                    .lineLimit(1...4).textFieldStyle(.roundedBorder).autocorrectionDisabled()
+                Button(state.t("预览导入", "Review import")) { act("import", json); json = "" }
+                    .disabled(json.isEmpty || json.utf8.count > 16384)
+            } else {
+                Text(preview).font(.system(size: 13, design: .monospaced)).textSelection(.enabled)
+                if status == "export" {
+                    Button(state.t("复制 JSON", "Copy JSON")) { UIPasteboard.general.string = preview }
+                } else {
+                    Button(state.t("替换本机偏好", "Replace local preferences")) { act("apply") }
+                    if status == "preview" {
+                        Button(state.t("保留本机设置", "Keep local settings")) { act("keep") }
+                    }
+                }
+                Button(state.t("关闭", "Close")) { act("cancel") }
+            }
+        }
+        .onChange(of: state.syncLogin) { _, link in
+            if let link, link.hasPrefix("https://api.stoatade.com/login?request="), let url = URL(string: link) { openURL(url) }
+        }
+        .buttonStyle(.bordered).disabled(status == "busy")
+        .padding(Spacing.settingsInset).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Ink.soft, in: .rect(cornerRadius: 12))
     }
 }

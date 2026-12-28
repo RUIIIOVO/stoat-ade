@@ -162,6 +162,7 @@ impl Client {
         }
         route.target()?;
         runtime()?.block_on(async move {
+            let id = key.public();
             let mut builder = Endpoint::builder(presets::Minimal).secret_key(key);
             if let Some(p) = &profile {
                 builder = p.configure(builder)?;
@@ -171,12 +172,21 @@ impl Client {
                     .bind_addr((Ipv4Addr::LOCALHOST, 0))
                     .map_err(|_| "offline: local bind failed")?;
             } else if route.relay {
-                builder = builder.relay_mode(crate::relay::internet_mode()?);
+                // A local address can still work even if enrollment is offline.
+                let mode = match crate::relay::prepare(id).await {
+                    Ok(mode) => mode,
+                    Err(_) if !route.ips.is_empty() => iroh::RelayMode::Disabled,
+                    Err(e) => return Err(e),
+                };
+                builder = builder.relay_mode(mode);
             }
             let endpoint = builder
                 .bind()
                 .await
                 .map_err(|_| "offline: unable to initialize network")?;
+            if route.relay && profile.is_none() {
+                crate::relay::renew(&endpoint);
+            }
             let cancel = async {
                 if let Some(signal) = cancelled {
                     while !signal.load(Ordering::Acquire) {

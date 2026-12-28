@@ -532,6 +532,7 @@ async fn bind(
     port: u16,
     profile: Option<&Profile>,
 ) -> Result<Endpoint, String> {
+    let identity = key.public();
     let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(key)
         .alpns(vec![ALPN.to_vec()])
@@ -568,7 +569,7 @@ async fn bind(
                 .map_err(|_| "Unable to bind the selected network")?;
         }
         if relay {
-            builder = builder.relay_mode(crate::relay::internet_mode()?);
+            builder = builder.relay_mode(crate::relay::prepare(identity).await?);
         }
     }
     let ep = builder
@@ -582,6 +583,9 @@ async fn bind(
     {
         ep.close().await;
         return Err("Cannot reach relay. Try the local network instead.".into());
+    }
+    if relay && profile.is_none() {
+        crate::relay::renew(&ep);
     }
     Ok(ep)
 }

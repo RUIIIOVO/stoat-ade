@@ -149,6 +149,13 @@ internal data class Workspace(
     val agents: List<String> = emptyList(),
     val hosts: List<Host> = emptyList(),
     val prefs: Preferences = Preferences(),
+    val syncVersion: Long = 0,
+    val syncCheck: String = "",
+    val syncLogin: String = "",
+    val syncSignedIn: Boolean = false,
+    val syncReady: Boolean = false,
+    val syncStatus: String = "",
+    val syncPreview: String = "",
     val revision: Long = 0,
 ) {
     val connected
@@ -287,6 +294,13 @@ internal data class Workspace(
                             }
                             .orEmpty(),
                     ),
+                syncVersion = json.optLong("sync_version"),
+                syncCheck = json.optString("sync_check"),
+                syncLogin = json.optString("sync_login"),
+                syncSignedIn = json.optBoolean("sync_signed_in"),
+                syncReady = json.optBoolean("sync_ready"),
+                syncStatus = json.optString("sync_status"),
+                syncPreview = json.optString("sync_preview"),
                 revision = json.getLong("revision"),
             )
         }

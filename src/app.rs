@@ -479,7 +479,7 @@ impl App {
             "settings" => {
                 self.workspace_ui.close_tree();
                 self.settings_open = true;
-                self.settings_ui = SettingsUi::default();
+                self.settings_ui.open();
             }
             "keyboard" | "shortcuts" => {
                 self.workspace_ui.close_tree();

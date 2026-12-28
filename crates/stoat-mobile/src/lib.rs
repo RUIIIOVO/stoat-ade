@@ -6,6 +6,7 @@ pub mod model;
 mod storage;
 mod terminal;
 mod worker;
+mod sync;
 
 use model::{Command, Entry, Session, View};
 use std::{
@@ -64,6 +65,7 @@ fn as_entry(item: stoat_link::Entry) -> Entry {
 }
 
 pub struct Mobile {
+    sync: sync::Sync,
     name: String,
     chinese: bool,
     pending_relay: Option<Zeroizing<String>>,
@@ -120,6 +122,7 @@ impl Mobile {
         Self {
             name,
             chinese: true,
+            sync:Default::default(),
             pending_relay: None,
             relay_config: None,
             worker: None,
@@ -199,6 +202,7 @@ impl Mobile {
             self.error("无效的操作。", "Invalid command.");
         }
         self.receive();
+        self.sync_poll();
         self.tick();
         if self.store.failed() {
             self.error("未能保存本机偏好。", "Could not save local preferences.");
@@ -383,6 +387,13 @@ impl Mobile {
             connection: if revoked { "revoked" } else { "unpaired" }.into(),
             cursor: -1,
             forget_secret: true,
+            sync_signed_in:self.data.sync_signed_in,
+            sync_status:std::mem::take(&mut self.data.sync_status),
+            sync_preview:std::mem::take(&mut self.data.sync_preview),
+            sync_login:std::mem::take(&mut self.data.sync_login),
+            sync_check:std::mem::take(&mut self.data.sync_check),
+            sync_version:self.data.sync_version,
+            sync_ready:self.data.sync_ready,
             revision: self.data.revision,
             ..Default::default()
         };
@@ -571,7 +582,8 @@ impl Mobile {
         // session/offline notifications during continuous input.
         if !self.refresh_pending && now >= self.next_list && !writing && now >= self.input_until {
             self.refresh_pending = self.queue(Task::Refresh, Request::List);
-            self.next_list = now + Duration::from_millis(1500);
+            let active = self.sessions.iter().any(|s| s.online && s.status=="running");
+            self.next_list = now + Duration::from_millis(if active { 1500 } else { 3500 });
             if self.data.terminal {
                 return;
             }
@@ -632,7 +644,7 @@ impl Mobile {
             self.next_read = now + Duration::from_millis(delay);
         } else {
             self.next_read =
-                now + Duration::from_millis(if p.status == "running" { 250 } else { 850 });
+                now + Duration::from_millis(if p.status == "running" { 250 } else if self.data.entries.is_empty() {850} else { 1800 });
             let request = Request::Conversation {
                 pane,
                 include_draft: self.local.panes.get(&id).is_some_and(|p| p.mirror.pending && p.recipient.is_empty()),
@@ -681,18 +693,31 @@ impl Mobile {
         let mut rows = Vec::new();
         let mut live = HashMap::new();
         let mut dirty = false;
+        // On cold start the live index is empty, but persisted keys still
+        // identify the previous terminal by address, creation time and agent.
+        if self.panes.is_empty() {
+            for p in &panes {
+                if let Some(previous) = &p.previous {
+                    let old = pane_key(previous,p.agent.as_deref());
+                    if self.local.panes.contains_key(&old) && !self.local.panes.contains_key(&key(p)) {
+                        self.panes.insert(old,previous.clone());
+                    }
+                }
+            }
+        }
         for p in panes {
             let id = key(&p);
-            if let Some(old) = p.previous.as_ref().map(|prior| pane_key(prior,p.agent.as_deref()))
-                && !self.local.panes.contains_key(&id)
-                && let Some(meta) = self.local.panes.remove(&old)
+            if let Some(prior) = &p.previous
+                && let Some((old, _)) = self.panes.iter().find(|(_, v)| *v == prior)
+                && let Some(mut meta) = self.local.panes.remove(old)
             {
+                meta.mirror = Default::default();
                 self.local.panes.insert(id.clone(), meta);
-                if self.local.active == old {
+                if self.local.active == *old {
                     self.local.active = id.clone();
                 }
                 for other in self.local.panes.values_mut() {
-                    if other.recipient == old {
+                    if other.recipient == *old {
                         other.recipient = id.clone();
                     }
                 }
@@ -913,6 +938,7 @@ impl Mobile {
         let id = self.data.active.clone();
         match cmd {
             Poll => (),
+            SyncSettings {action,value}=>self.sync_command(&action,Zeroizing::new(value)),
             Locale { language } => {
                 self.chinese = language.to_lowercase().starts_with("zh");
             }

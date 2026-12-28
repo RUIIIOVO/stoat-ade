@@ -6,6 +6,7 @@ mod keys;
 mod mobile;
 pub(crate) use mobile::RelayForm;
 mod pages;
+mod sync;
 pub(crate) use controls::{agent_selector, choose, edit_field};
 pub use keys::dispatch;
 
@@ -204,6 +205,7 @@ pub struct SettingsUi {
     mobile_initialized: bool,
     manage_devices: bool,
     mobile_setup: bool,
+    sync: sync::SyncUi,
 }
 
 enum Dialog {
@@ -218,17 +220,22 @@ enum Dialog {
 impl SettingsUi {
     pub fn open_shortcuts(&mut self) {
         *self = Self {
+            sync: std::mem::take(&mut self.sync),
             section: Section::Shortcuts,
             ..Self::default()
         };
     }
 
+    pub fn open(&mut self) {
+        *self = Self { sync: std::mem::take(&mut self.sync), ..Self::default() };
+    }
     pub fn cancel_terminal_key(&mut self) {
         self.terminal_key = None;
     }
 
     pub fn open_hosts(&mut self) {
         *self = Self {
+            sync: std::mem::take(&mut self.sync),
             section: Section::Hosts,
             ..Self::default()
         };
@@ -236,6 +243,7 @@ impl SettingsUi {
 
     pub fn open_mobile(&mut self) {
         *self = Self {
+            sync: std::mem::take(&mut self.sync),
             section: Section::Mobile,
             ..Self::default()
         };
@@ -500,7 +508,11 @@ pub fn show(ui: &mut Ui, app: &mut App) {
             ui.spacing_mut().item_spacing.y = 0.;
             ui.add_space(SETTINGS_START - HEADER_TOP - HEADER_HEIGHT);
             match section {
-                Section::General => pages::general(ui, &mut app.state.settings),
+                Section::General => {
+                    pages::general(ui, &mut app.state.settings);
+                    ui.add_space(sp::SETTINGS_GAP);
+                    app.settings_ui.sync.show(ui, &mut app.state.settings);
+                }
                 Section::Appearance => pages::appearance(ui, &mut app.state.settings),
                 Section::Agents => pages::agents(ui, app),
                 Section::Terminal => pages::terminal(ui, &mut app.state.settings),

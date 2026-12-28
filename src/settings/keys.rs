@@ -689,6 +689,63 @@ pub(super) fn confirm(ctx: &Context, app: &mut App, dialog: &Dialog) -> bool {
     })
 }
 
+impl Settings {
+    pub(super) fn shortcut_set(&self) -> stoat_link::preferences::Shortcuts {
+        let bindings = self
+            .bindings
+            .iter()
+            .map(|(id, chord)| {
+                (
+                    id.clone(),
+                    chord.map(|c| stoat_link::preferences::Binding {
+                        key: c.key.name().to_string(),
+                        modifiers: c.modifiers,
+                    }),
+                )
+            })
+            .collect();
+        [(std::env::consts::OS.to_string(), bindings)].into()
+    }
+
+    pub(super) fn import_shortcuts(
+        &mut self,
+        sets: &stoat_link::preferences::Shortcuts,
+    ) -> Result<(), ()> {
+        let Some(bindings) = sets.get(std::env::consts::OS) else {
+            return Ok(());
+        };
+        let mut next = self.clone();
+        next.bindings.clear();
+        for (id, value) in bindings {
+            if !ACTIONS.iter().any(|a| a.id == id) {
+                return Err(());
+            }
+            let chord = if let Some(b) = value {
+                let chord = Chord {
+                    modifiers: b.modifiers,
+                    key: Key::from_name(&b.key).ok_or(())?,
+                };
+                if !chord.valid() || (!cfg!(target_os = "macos") && chord.modifiers & 8 != 0) {
+                    return Err(());
+                }
+                Some(chord)
+            } else {
+                None
+            };
+            next.bindings.insert(id.clone(), chord);
+        }
+        let mut used = Vec::new();
+        for key in ACTIONS.iter().filter_map(|a| next.binding(a)) {
+            if used.contains(&key) {
+                return Err(());
+            }
+            used.push(key);
+        }
+        self.bindings = next.bindings;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

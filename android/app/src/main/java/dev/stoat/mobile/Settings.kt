@@ -35,6 +35,7 @@ internal fun Settings(
     val terminal = t("终端", "Terminal")
     val agents = t("智能体", "Agents")
     val connection = t("连接电脑", "Computer")
+    val sync = t("配置同步", "Settings sync")
     val prefs = w.prefs
     val auto = t("跟随系统", "System")
     val title =
@@ -43,6 +44,7 @@ internal fun Settings(
             Page.Appearance -> appearance
             Page.Terminal -> terminal
             Page.Agents -> agents
+            Page.Sync -> sync
             Page.Connection -> connection
             else -> t("设置", "Settings")
         }
@@ -59,6 +61,7 @@ internal fun Settings(
     ) {
         Column(Modifier.widthIn(max = Spacing.settingsWidth).fillMaxWidth()) {
             when (page) {
+                Page.Sync -> SyncSettings(w, controller)
                 Page.Settings -> {
                     NavigationGroup(t("偏好设置", "Preferences")) {
                         Destination(general, R.drawable.ic_sliders) { go(Page.General) }
@@ -67,6 +70,7 @@ internal fun Settings(
                         Destination(terminal, R.drawable.ic_terminal) { go(Page.Terminal) }
                     }
                     NavigationGroup(t("连接", "Connection")) {
+                        Destination(sync, R.drawable.ic_rotate_ccw) { go(Page.Sync) }
                         Destination(connection, R.drawable.ic_monitor_smartphone) {
                             go(Page.Connection)
                         }
@@ -263,6 +267,80 @@ internal fun Settings(
                     }
                 }
                 else -> Unit
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyncSettings(w: Workspace, controller: MobileController) {
+    val browser = androidx.compose.ui.platform.LocalUriHandler.current
+    fun signIn() {
+        if (w.syncLogin.startsWith("https://api.stoatade.com/login?request=")) {
+            runCatching { browser.openUri(w.syncLogin) }
+        }
+    }
+    LaunchedEffect(w.syncLogin) { if (w.syncLogin.isNotEmpty()) signIn() }
+    var json by remember { mutableStateOf("") }
+    val status = w.syncStatus
+    val busy = status == "busy"
+    val preview = w.syncPreview.isNotEmpty()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    fun act(action: String, value: String = "") =
+        controller.dispatch("sync_settings", "action" to action, "value" to value)
+    Group(t("Stoat 云同步", "Stoat Sync")) {
+        Text(t("在浏览器中登录。仅同步语言、外观、字体、终端显示和默认视图。配对与主机信息留在本机。",
+            "Sign in with your browser. Sync language, appearance, fonts, terminal display and default view. Pairing and hosts stay local."))
+        Spacer(Modifier.height(Spacing.itemGap))
+        if (w.syncLogin.isNotEmpty()) {
+            Text(t("浏览器核对码  ", "Browser code  ") + w.syncCheck, fontWeight = FontWeight.SemiBold)
+            TextButton(onClick = { signIn() }) { Text(t("打开登录页", "Open sign-in")) }
+            TextButton(onClick = { act("logout") }) { Text(t("取消", "Cancel")) }
+        } else if (!w.syncSignedIn && !preview) {
+            Button(enabled = !busy, onClick = { act("login") }) {
+                Text(t("登录或注册", "Sign in or register"))
+            }
+        } else if (w.syncSignedIn) {
+            Text(t("已登录 · v", "Signed in · v") + w.syncVersion)
+            if (!preview) {
+                TextButton(enabled = !busy && w.syncReady, onClick = { act("upload") }) { Text(t("上传本机设置", "Upload local settings")) }
+                TextButton(enabled = !busy, onClick = { act("download") }) { Text(t("下载并预览", "Download and review")) }
+            }
+            TextButton(enabled = !busy, onClick = { act("logout") }) { Text(t("退出登录", "Sign out")) }
+        }
+        val label = when (status) {
+            "busy" -> t("正在同步…", "Syncing…")
+            "uploaded" -> t("已上传加密配置", "Encrypted settings uploaded")
+            "applied" -> t("设置已应用", "Settings applied")
+            "conflict" -> t("云端已更新，请下载后核对。", "Cloud copy changed. Download to review.")
+            "missing" -> t("云端暂无配置。", "No cloud copy yet.")
+            "code" -> t("登录已过期，请重新登录。", "Sign in again.")
+            "invalid" -> t("配置无效或版本不兼容。", "Invalid or incompatible settings.")
+            "offline", "limited" -> t("同步服务暂时不可用，请稍后重试。", "Sync unavailable. Try again later.")
+            else -> ""
+        }
+        if (label.isNotEmpty()) Text(label)
+    }
+    if (preview) {
+        Group(if (status == "export") t("本机设置", "Local settings") else t("待应用设置", "Review settings")) {
+            Text(w.syncPreview)
+            if (status == "export") {
+                TextButton(onClick = { context.getSystemService(android.content.ClipboardManager::class.java)?.setPrimaryClip(android.content.ClipData.newPlainText("Stoat", w.syncPreview)) }) {
+                    Text(t("复制 JSON", "Copy JSON"))
+                }
+            } else {
+                Button(onClick = { act("apply") }) { Text(t("替换本机偏好", "Replace local preferences")) }
+                if (status == "preview") TextButton(onClick = { act("keep") }) { Text(t("保留本机设置", "Keep local settings")) }
+            }
+            TextButton(onClick = { act("cancel") }) { Text(t("关闭", "Close")) }
+        }
+    } else if (!busy && w.syncLogin.isEmpty()) {
+        Group(t("本地配置", "Local settings")) {
+            TextButton(onClick = { act("export") }) { Text(t("导出 JSON", "Export JSON")) }
+            OutlinedTextField(json, { if (it.length <= 16384) json = it }, maxLines = 4,
+                label = { Text(t("粘贴设置 JSON", "Paste settings JSON")) }, modifier = Modifier.fillMaxWidth())
+            TextButton(enabled = json.isNotBlank(), onClick = { act("import", json); json = "" }) {
+                Text(t("预览导入", "Review import"))
             }
         }
     }

@@ -94,6 +94,13 @@ struct MobileState: Decodable, Equatable {
     var confirmClose: String?
     var agents: [String] = []
     var prefs = MobilePreferences()
+    var syncLogin: String? = nil
+    var syncCheck: String? = nil
+    var syncSignedIn: Bool? = nil
+    var syncReady: Bool? = nil
+    var syncStatus: String? = nil
+    var syncVersion: UInt64? = nil
+    var syncPreview: String? = nil
     var revision: UInt64 = 0
 }
 
@@ -294,7 +301,7 @@ final class MobileStore: ObservableObject {
 
     private func schedule() {
         guard foreground, polling == nil,
-              !["unpaired", "revoked"].contains(state.connection) || state.busy else { return }
+              !["unpaired", "revoked"].contains(state.connection) || state.busy || state.syncStatus == "busy" || state.syncStatus == "login" else { return }
         polling = Task { [weak self] in
             while !Task.isCancelled {
                 guard let delay = self?.pollDelay else {
@@ -310,6 +317,8 @@ final class MobileStore: ObservableObject {
     }
 
     private var pollDelay: Duration? {
+        if state.syncStatus == "login" { return .milliseconds(800) }
+        if state.syncStatus == "busy" { return .milliseconds(250) }
         if state.connection == "connected" && state.terminal {
             return .milliseconds(120)
         }
