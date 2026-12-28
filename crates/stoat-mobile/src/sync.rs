@@ -156,6 +156,11 @@ impl Mobile {
             }
             self.changed();
         }
+        if self.showing_local_file() {
+            // Never apply a reply against settings the user is importing.
+            self.sync.job = None;
+            return;
+        }
         let Some(job) = &self.sync.job else { return };
         let status = match job.try_recv() {
             Ok(Ok(reply)) => {

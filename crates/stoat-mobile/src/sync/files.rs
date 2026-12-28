@@ -26,8 +26,12 @@ impl Mobile {
                 if action == "export" {
                     self.data.sync_status = "export".into();
                     self.data.sync_preview = self.local.prefs.shared().json();
-                } else if let Some(mut prefs) = Shared::parse(value.as_bytes()) {
-                    prefs.shortcuts.clear();
+                } else if let Some(prefs) = Shared::parse(value.as_bytes()).and_then(|file| {
+                    stoat_link::sync::Device::mobile()
+                        .import(&self.local.prefs.shared(), &file, false)?
+                        .candidate()
+                        .cloned()
+                }) {
                     self.data.sync_preview = summary(&prefs, self.chinese_ui());
                     self.sync.preview = Some((prefs, None));
                     self.data.sync_status = "import".into();
@@ -38,7 +42,7 @@ impl Mobile {
             "apply_file" | "cancel_file" if !local || value != self.data.sync_preview => {
                 return true;
             }
-            "apply_file" | "apply" if local => {
+            "apply_file" => {
                 let Some((prefs, None)) = &self.sync.preview else {
                     return true;
                 };
@@ -54,12 +58,14 @@ impl Mobile {
                     self.data.sync_status = "applied".into();
                 }
             }
-            "cancel_file" | "cancel" if local => {
+            "cancel_file" => {
                 self.sync.preview = None;
                 self.data.sync_preview.clear();
                 self.data.sync_status.clear();
             }
-            "download" | "upload" | "keep" if local => return true,
+            // An old cloud button can still dispatch after opening the file
+            // sheet. Only the exact file preview can be accepted or dismissed.
+            "apply" | "cancel" | "download" | "upload" | "keep" if local => return true,
             _ => return false,
         }
         self.changed();
@@ -223,5 +229,31 @@ mod tests {
         assert_eq!(result["sync_status"], "save_failed");
         assert_eq!(app.local.prefs, original);
         assert_eq!(fs::read(&path).unwrap(), b"corrupt");
+    }
+    #[test]
+    fn a_late_cloud_action_or_reply_cannot_apply_or_replace_a_local_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = Mobile::new(dir.path().into(), "Mock");
+        let original = app.local.prefs.clone();
+        let review =
+            command(&mut app, "import", &desktop_file().to_string())["sync_preview"].clone();
+        for action in ["apply", "cancel", "keep", "upload", "download"] {
+            command(&mut app, action, "");
+            assert_eq!(app.data.sync_status, "import");
+            assert_eq!(app.data.sync_preview, review);
+            assert_eq!(app.local.prefs, original);
+        }
+        let (reply, receiver) = std::sync::mpsc::channel();
+        app.sync.job = Some(receiver);
+        reply
+            .send(Ok(stoat_link::cloud::Reply {
+                revision: 12,
+                preferences: Some(original.shared()),
+            }))
+            .unwrap();
+        app.sync_poll();
+        assert_eq!(app.data.sync_status, "import");
+        assert_eq!(app.data.sync_preview, review);
+        assert_eq!(app.local.prefs, original);
     }
 }
