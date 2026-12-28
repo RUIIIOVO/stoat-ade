@@ -167,6 +167,9 @@ struct WorkspaceView: View {
     private var workspace: some View {
         VStack(spacing: 0) {
             WorkspaceBar(page: $page, sheet: $sheet, start: start)
+            if let delivery = state.delivery {
+                DeliveryBanner(delivery: delivery).id(delivery.ticket)
+            }
             if let session = state.current {
                 Group {
                     if !session.online {
@@ -415,5 +418,65 @@ private struct RenameSession: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         .onAppear { focused = true }
+    }
+}
+
+private struct DeliveryBanner: View {
+    @EnvironmentObject private var store: MobileStore
+    @State private var reviewing = false
+    let delivery: DeliveryReview
+    private var state: MobileState { store.state }
+
+    var body: some View {
+        Button { reviewing = true } label: {
+            HStack(spacing: Spacing.controlGap) {
+                StoatIcon("circle-alert", size: 16).foregroundStyle(Ink.waiting)
+                Text(state.t("发送结果未知，点此核对", "Delivery unknown. Review message"))
+                    .stoatFont(14, .medium).lineLimit(1)
+                Spacer()
+                StoatIcon("chevron-right", size: 14)
+            }
+            .padding(.horizontal, Spacing.gutter).frame(minHeight: Spacing.hit)
+            .background(Ink.soft)
+        }
+        .buttonStyle(.plain).accessibilityIdentifier("delivery.review")
+        .sheet(isPresented: $reviewing) {
+            VStack(alignment: .leading, spacing: Spacing.itemGap) {
+                HStack {
+                    Text(state.t("核对发送结果", "Check delivery")).stoatFont(17, .semibold)
+                    Spacer()
+                    CopyText(text: delivery.text, title: state.t("复制消息", "Copy message"))
+                    Button(state.t("稍后", "Later")) { reviewing = false }
+                }
+                Text(delivery.caption).stoatFont(13).foregroundStyle(Ink.muted).lineLimit(2)
+                Text(state.t("请先查看原会话。Stoat 不会自动重发，确认后将移除这条记录。",
+                             "Check the original conversation first. Stoat won't resend. Marking reviewed removes this record."))
+                    .stoatFont(14)
+                ScrollView {
+                    Text(verbatim: delivery.text).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(Spacing.itemGap)
+                .background(Ink.soft, in: .rect(cornerRadius: 10))
+                HStack {
+                    if state.sessions.contains(where: { $0.id == delivery.target && $0.online }) {
+                        Button(state.t("查看原会话", "Open conversation")) {
+                            store.call("open_delivery", ["ticket": delivery.ticket])
+                            reviewing = false
+                        }.accessibilityIdentifier("delivery.open")
+                    }
+                    Spacer()
+                    Button(state.t("已核对", "Mark reviewed")) {
+                        store.call("dismiss_delivery", ["ticket": delivery.ticket])
+                        reviewing = false
+                    }.accessibilityIdentifier("delivery.dismiss")
+                }
+                .frame(minHeight: Spacing.hit)
+            }
+            .padding(Spacing.gutter)
+            .foregroundStyle(Ink.text).tint(Ink.accent)
+            .presentationBackground(Ink.surface)
+            .presentationDetents([.medium, .large])
+        }
     }
 }

@@ -2,6 +2,8 @@ package dev.stoat.mobile
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -91,6 +93,7 @@ internal fun Home(
         }
         HorizontalDivider(color = colors.line)
     }
+    w.delivery?.let { DeliveryBanner(w, it, controller) }
     when {
         !w.connected || session?.online == false -> {
             Column(
@@ -384,4 +387,56 @@ internal fun FileChips(files: List<Entry>) {
             CodePanel(entry.detail.ifBlank { entry.text }, "diff", 14)
         }
     }
+}
+
+@Composable
+private fun DeliveryBanner(w: Workspace, item: DeliveryReview, controller: MobileController) {
+    var reviewing by remember(item.ticket) { mutableStateOf(false) }
+    Row(
+        Modifier.fillMaxWidth().background(colors.soft)
+            .clickable { reviewing = true }
+            .heightIn(min = Spacing.hit).padding(horizontal = Spacing.gutter),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Spacing.controlGap),
+    ) {
+        Glyph(R.drawable.ic_circle_alert, 16, colors.waiting)
+        Text(t("发送结果未知，点此核对", "Delivery unknown. Review message"),
+            modifier = Modifier.weight(1f), fontSize = 14.sp, maxLines = 1,
+            overflow = TextOverflow.Ellipsis)
+        Glyph(R.drawable.ic_chevron_right, 14)
+    }
+    if (!reviewing) return
+    AlertDialog(
+        onDismissRequest = { reviewing = false },
+        title = {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(t("核对发送结果", "Check delivery"), Modifier.weight(1f), fontSize = 18.sp)
+                CopyText(item.text, t("复制消息", "Copy message"))
+            }
+        },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(Spacing.itemGap)) {
+                Text(item.caption, color = colors.muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(t("请先查看原会话。Stoat 不会自动重发，确认后将移除这条记录。",
+                    "Check the original conversation first. Stoat won't resend. Marking reviewed removes this record."))
+                SelectionContainer { Text(item.text) }
+            }
+        },
+        dismissButton = {
+            if (w.sessions.any { it.id == item.target && it.online }) {
+                TextButton(onClick = {
+                    controller.dispatch("open_delivery", "ticket" to item.ticket)
+                    reviewing = false
+                }) { Text(t("查看原会话", "Open conversation")) }
+            }
+            TextButton(onClick = { reviewing = false }) { Text(t("稍后", "Later")) }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                controller.dispatch("dismiss_delivery", "ticket" to item.ticket)
+                reviewing = false
+            }) { Text(t("已核对", "Mark reviewed")) }
+        },
+    )
 }

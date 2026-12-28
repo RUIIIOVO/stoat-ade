@@ -1,6 +1,7 @@
 //! Native mobile shells exchange UTF-8 JSON with this shared Rust controller.
 //! Polling drives refresh only while a shell is in the foreground. All remote
 //! work, including initial authorization, runs outside the caller's thread.
+mod delivery;
 mod ffi;
 pub mod model;
 mod storage;
@@ -8,6 +9,7 @@ mod sync;
 mod terminal;
 mod worker;
 
+use delivery::{Outcome, Receipts};
 use model::{Command, Entry, Session, View};
 use std::{
     collections::HashMap,
@@ -76,6 +78,7 @@ pub struct Mobile {
     pending_relay: Option<Zeroizing<String>>,
     relay_config: Option<Zeroizing<String>>,
     worker: Option<Worker>,
+    receipts: Receipts,
     secret: Zeroizing<String>,
     store: Store,
     local: Local,
@@ -103,6 +106,7 @@ pub struct Mobile {
 impl Mobile {
     pub fn new(dir: PathBuf, name: &str) -> Self {
         let (store, mut local) = Store::load(dir);
+        local.recover_submissions();
         if !local.prefs.restore {
             local.active.clear();
         }
@@ -131,6 +135,7 @@ impl Mobile {
             pending_relay: None,
             relay_config: None,
             worker: None,
+            receipts: Receipts::default(),
             secret: Zeroizing::default(),
             store,
             local,
@@ -159,6 +164,7 @@ impl Mobile {
     /// Each command returns a snapshot. The optional credential in this
     /// snapshot is consumed once by the system keychain adapter.
     pub fn call(&mut self, input: &str) -> String {
+        self.late_receipts();
         let cmd = if input.len() <= MAX_INPUT {
             serde_json::from_str::<model::Envelope>(input).ok()
         } else {
@@ -190,9 +196,27 @@ impl Mobile {
                         && self.panes.contains_key(&id)
                         && let Some(p) = self.local.panes.get_mut(&id)
                     {
-                        p.mirror.pending = false;
-                        p.draft = text;
-                        self.save();
+                        // A keyboard edit can be queued while a receipt clears
+                        // its original addressee. Never redirect it to this pane.
+                        if let Some(expected) = input.expected_recipient.as_ref()
+                            && p.recipient != *expected
+                            && (!p.draft.is_empty() || !p.recipient.is_empty())
+                        {
+                            self.error(
+                                "收件人已变化，请核对草稿。",
+                                "Recipient changed. Check your draft.",
+                            );
+                        } else {
+                            if let Some(expected) = input.expected_recipient {
+                                p.recipient = expected;
+                            }
+                            p.mirror.pending = false;
+                            if p.draft != text {
+                                p.submitted = None;
+                            }
+                            p.draft = text;
+                            self.save();
+                        }
                     }
                 } else {
                     self.error(
@@ -229,6 +253,7 @@ impl Mobile {
         }
         self.data.prefs = self.local.prefs.clone();
         self.data.sessions = self.filtered();
+        self.data.delivery = self.review().cloned();
         self.data.draft.clear();
         self.data.recipient.clear();
         if let Some(p) = self.local.panes.get(&self.data.active) {
@@ -360,6 +385,7 @@ impl Mobile {
         self.changed();
     }
     fn stop_worker(&mut self) {
+        self.interrupt_send();
         self.worker = None;
         self.reconnect_at = None;
         self.attached.clear();
@@ -384,6 +410,7 @@ impl Mobile {
         self.secret.zeroize();
         self.data.secret.zeroize();
         self.local.clear();
+        self.receipts = Receipts::default();
         self.query.clear();
         self.sessions.clear();
         self.panes.clear();
@@ -540,6 +567,20 @@ impl Mobile {
                     match result {
                         Ok(reply) => self.accept(task, reply),
                         Err(e) => {
+                            if let Task::Send(ticket) = task {
+                                let rejected = matches!(
+                                    e.split(':').next(),
+                                    Some("draft" | "blocked" | "missing" | "invalid")
+                                );
+                                self.finish_send(
+                                    ticket,
+                                    if rejected {
+                                        Outcome::Rejected
+                                    } else {
+                                        Outcome::Unknown
+                                    },
+                                );
+                            }
                             if let Task::Close(id) = &task
                                 && e.starts_with("confirm:")
                             {
@@ -836,6 +877,7 @@ impl Mobile {
             ) if id == self.data.active && !self.data.terminal => {
                 if let Some(p) = self.local.panes.get_mut(&id)
                     && p.mirror.pending
+                    && p.submitted.is_none()
                     && p.recipient.is_empty()
                     && let Some(text) = native_draft
                 {
@@ -915,28 +957,8 @@ impl Mobile {
                     }
                 }
             }
-            (
-                Task::Send {
-                    source,
-                    destination,
-                    text,
-                },
-                Response::Ok,
-            ) => {
-                if let Some(p) = self.local.panes.get_mut(&source)
-                    && p.draft == text
-                    && p.recipient == destination
-                {
-                    p.draft.clear();
-                    if destination.is_empty() {
-                        p.mirror = Default::default();
-                    }
-                    p.recipient.clear();
-                    self.save();
-                }
-                self.next_list = Instant::now();
-                self.next_read = Instant::now();
-            }
+            (Task::Send(ticket), Response::Ok) => self.finish_send(ticket, Outcome::Accepted),
+            (Task::Send(ticket), _) => self.finish_send(ticket, Outcome::Unknown),
             (Task::Launch(terminal), Response::Created { pane }) => {
                 let id = key(&pane);
                 self.local.active = id.clone();
@@ -1124,6 +1146,7 @@ impl Mobile {
                     && p.draft != text
                 {
                     p.mirror.pending = false;
+                    p.submitted = None;
                     p.draft = text;
                     self.save();
                 }
@@ -1140,6 +1163,13 @@ impl Mobile {
                     return;
                 }
                 if let Some(p) = self.local.panes.get_mut(&id) {
+                    if p.submitted.is_some() {
+                        self.error(
+                            "请等待当前消息发送完成。",
+                            "Wait for the current message to finish sending.",
+                        );
+                        return;
+                    }
                     p.mirror.pending = false;
                     p.recipient = recipient;
                     self.save();
@@ -1278,60 +1308,9 @@ impl Mobile {
                     },
                 );
             }
-            Send { text } => {
-                if self.mutation_pending || text.trim().is_empty() {
-                    return;
-                }
-                if text.len() > MAX_MESSAGE {
-                    self.error("消息过长。", "Message too long.");
-                    return;
-                }
-                let Some(current) = self.local.panes.get_mut(&id) else {
-                    return;
-                };
-                let destination = current.recipient.clone();
-                current.mirror.pending = false;
-                let expected_editor = if destination.is_empty() {
-                    current.mirror.original.clone()
-                } else {
-                    None
-                };
-                current.draft = text.clone();
-                self.save();
-                let target = if destination.is_empty() {
-                    &id
-                } else {
-                    &destination
-                };
-                let Some(agent) = self.sessions.iter().find(|s| {
-                    s.id == *target
-                        && s.online
-                        && s.kind != "terminal"
-                        && !matches!(s.status.as_str(), "running" | "waiting")
-                }) else {
-                    self.error(
-                        "目标会话暂时无法接收消息，请查看当前状态。",
-                        "This session cannot receive a message right now.",
-                    );
-                    return;
-                };
-                let expected_agent = agent.kind.clone();
-                if let Some(pane) = self.panes.get(target).cloned() {
-                    self.queue(
-                        Task::Send {
-                            source: id,
-                            destination,
-                            text: text.clone(),
-                        },
-                        Request::Send {
-                            pane,
-                            text,
-                            expected_agent,
-                            expected_editor,
-                        },
-                    );
-                }
-            }
+            Send { text } => self.send_chat(id, text),
+            OpenDelivery { ticket } => self.review_action(ticket, false),
+            DismissDelivery { ticket } => self.review_action(ticket, true),
             Write { text } => {
                 if !self.can_write() {
                     self.error("终端尚未连接。", "Terminal is not connected yet.");

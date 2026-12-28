@@ -78,8 +78,20 @@ impl Run {
     }
 }
 
+/// Only the paired device sees the captured text. The exact target key
+/// includes the terminal creation time, so a reused address cannot match.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Delivery {
+    pub ticket: u64,
+    pub target: String,
+    pub caption: String,
+    pub text: String,
+}
+
 #[derive(Serialize, Default)]
 pub struct View {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Delivery>,
     pub sync_version: u64,
     pub sync_login: String,
     pub sync_check: String,
@@ -161,6 +173,12 @@ pub enum Command {
     },
     Send {
         text: String,
+    },
+    OpenDelivery {
+        ticket: u64,
+    },
+    DismissDelivery {
+        ticket: u64,
     },
     Recipient {
         id: String,

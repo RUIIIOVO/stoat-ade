@@ -1,6 +1,8 @@
 package dev.stoat.mobile
 
 import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.font.FontWeight
 import org.commonmark.ext.gfm.tables.TableBlock
 import org.commonmark.node.FencedCodeBlock
@@ -76,5 +78,31 @@ class ChatTest {
         assertEquals("pi", state.initialProgram("", programs))
         assertEquals("codex", state.initialProgram("", listOf("claude", "codex")))
         assertEquals("terminal", state.initialProgram("", emptyList()))
+    }
+
+    @Test
+    fun recreatedEditorReconcilesReceiptsWithoutReplacingLocalEdits() {
+        val original = TextFieldValue("outbound")
+        val busy = Workspace(busy = true, draft = original.text, recipient = "target")
+        val settled = Workspace()
+        assertEquals(original, mergeChatDraft(original, busy.draft, null, busy))
+        assertEquals("", mergeChatDraft(original, busy.draft, null, settled).text)
+        assertEquals("", mergeChatDraft(original, busy.draft, original.text, settled.copy(error = "unknown")).text)
+        val fresh = TextFieldValue("new message")
+        assertEquals(fresh, mergeChatDraft(fresh, busy.draft, original.text, settled))
+        val composing = TextFieldValue("outbound", composition = TextRange(0, 3))
+        assertEquals(composing, mergeChatDraft(composing, busy.draft, original.text, settled))
+        val rejected = busy.copy(busy = false, error = "rejected")
+        assertEquals(original, mergeChatDraft(original, busy.draft, original.text, rejected))
+    }
+
+    @Test
+    fun offlineHostDoesNotFallBackToOtherComputer() {
+        val local = Host("", true, listOf("codex"))
+        val other = Host("remote", false, listOf("pi"))
+        val w = Workspace(hosts = listOf(local, other))
+        assertEquals("remote", w.newSessionHost("remote"))
+        assertEquals("", w.newSessionHost(null))
+        assertEquals("remote", w.copy(hosts = listOf(local)).newSessionHost("remote"))
     }
 }
