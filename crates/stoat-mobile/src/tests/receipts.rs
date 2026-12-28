@@ -308,3 +308,125 @@ fn editing_review_never_exposes_an_in_flight_submission_as_a_lost_draft() {
     app.finish_send(ticket, Outcome::Rejected);
     assert_eq!(app.data.recoverable, vec![key(&current)]);
 }
+
+#[test]
+fn task_opt_out_never_claims_the_user_confirmed_discarding_a_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let (_events, tasks) = connected(&mut app);
+    app.local.prefs.confirm = false;
+    app.close_guard = true;
+    app.data.terminal = true;
+    let id = app.data.active.clone();
+    invoke(&mut app, json!({"op":"close","expected":id}));
+    let (Task::Close(source), request) = tasks.try_recv().unwrap() else {
+        panic!("expected a live close check");
+    };
+    assert_eq!(source, id);
+    let wire = serde_json::to_value(request).unwrap();
+    assert_eq!(wire["Close"]["confirmed"], false);
+    assert_eq!(wire["Close"]["confirm_task"], false);
+}
+
+#[test]
+fn legacy_desktop_and_local_drafts_require_explicit_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let (_events, tasks) = connected(&mut app);
+    app.local.prefs.confirm = false;
+    let id = app.data.active.clone();
+    let old = invoke(&mut app, json!({"op":"close","expected":id}));
+    assert_eq!(old["confirm_close"], id);
+    assert_eq!(old["close_prompt"]["input"], "unknown");
+    assert!(
+        tasks
+            .try_iter()
+            .all(|(_, request)| !matches!(request, Request::Close { .. }))
+    );
+    app.close_guard = true;
+    invoke(
+        &mut app,
+        json!({"op":"draft","expected":id,"text":"local only"}),
+    );
+    let local = invoke(&mut app, json!({"op":"close","expected":id}));
+    assert_eq!(local["confirm_close"], id);
+    assert_eq!(local["close_prompt"]["input"], "draft");
+    assert_eq!(local["draft"], "local only");
+    assert!(
+        tasks
+            .try_iter()
+            .all(|(_, request)| !matches!(request, Request::Close { .. }))
+    );
+    invoke(
+        &mut app,
+        json!({"op":"close","expected":id,"confirmed":true}),
+    );
+    let (_, request) = tasks.try_recv().unwrap();
+    assert!(matches!(
+        request,
+        Request::Close {
+            confirmed: true,
+            confirm_task: Some(false),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_late_close_warning_must_not_apply_to_a_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let (events, tasks) = connected(&mut app);
+    app.close_guard = true;
+    let source = app.data.active.clone();
+    let other = app.sessions[1].id.clone();
+    invoke(&mut app, json!({"op":"close","expected":source}));
+    let (task, _) = tasks.try_recv().unwrap();
+    invoke(&mut app, json!({"op":"select","id":other}));
+    events
+        .send(Reply::Data(
+            task,
+            Ok(Response::ConfirmClose(ClosePrompt {
+                task: false,
+                input: CloseInput::Draft,
+            })),
+        ))
+        .unwrap();
+    let after = invoke(&mut app, json!({"op":"poll"}));
+    assert_eq!(after["confirm_close"], "");
+    assert!(after["close_prompt"].is_null());
+    invoke(
+        &mut app,
+        json!({"op":"close","confirmed":true,"expected":source}),
+    );
+    assert_eq!(app.data.active, other);
+    assert!(
+        tasks
+            .try_iter()
+            .all(|(_, request)| !matches!(request, Request::Close { .. }))
+    );
+}
+
+#[test]
+fn queued_input_and_untargeted_confirmation_cannot_bypass_close_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let (_events, tasks) = connected(&mut app);
+    app.close_guard = true;
+    app.data.terminal = true;
+    let id = app.data.active.clone();
+    app.attached = id.clone();
+    invoke(
+        &mut app,
+        json!({"op":"write","expected":id,"text":"queued"}),
+    );
+    let closed = invoke(&mut app, json!({"op":"close","expected":id}));
+    assert_eq!(closed["close_prompt"]["input"], "unknown");
+    let stale = invoke(&mut app, json!({"op":"close","confirmed":true}));
+    assert!(!stale["error"].as_str().unwrap().is_empty());
+    assert!(
+        tasks
+            .try_iter()
+            .all(|(_, request)| !matches!(request, Request::Close { .. }))
+    );
+}

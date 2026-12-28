@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use stoat_link::{
-    Pane, PaneId, Request, Response,
+    CloseInput, ClosePrompt, Pane, PaneId, Request, Response,
     continuity::{self, Identity},
 };
 use storage::{Local, Store};
@@ -103,6 +103,7 @@ pub struct Mobile {
     refresh_pending: bool,
     read_pending: bool,
     mutation_pending: bool,
+    close_guard: bool,
     reconnect_at: Option<Instant>,
     failures: u32,
 }
@@ -160,6 +161,7 @@ impl Mobile {
             refresh_pending: false,
             read_pending: false,
             mutation_pending: false,
+            close_guard: false,
             reconnect_at: None,
             failures: 0,
         }
@@ -184,10 +186,10 @@ impl Mobile {
         // Target the pane that was actually on screen when the command was
         // issued. A pending refresh must never redirect text to its successor.
         if let Some(input) = cmd {
-            let stale = input
-                .expected
-                .as_ref()
-                .is_some_and(|id| *id != self.data.active);
+            let stale = match &input.expected {
+                Some(id) => *id != self.data.active,
+                None => matches!(input.command, Command::Close { confirmed: true }),
+            };
             let changed_recipient = input.expected_recipient.as_ref().is_some_and(|target| {
                 self.local
                     .panes
@@ -275,6 +277,7 @@ impl Mobile {
         self.data.secret.zeroize();
         self.data.forget_secret = false;
         self.data.confirm_close.clear();
+        self.data.close_prompt = None;
         output
     }
 
@@ -390,6 +393,7 @@ impl Mobile {
     }
     fn stop_worker(&mut self) {
         self.interrupt_send();
+        self.close_guard = false;
         self.data.recoverable.clear();
         self.data.preview = None;
         self.worker = None;
@@ -594,11 +598,13 @@ impl Mobile {
                             if let Task::Close(id) = &task
                                 && e.starts_with("confirm:")
                             {
-                                if *id == self.data.active {
-                                    self.data.confirm_close = id.clone();
-                                    self.next_list = Instant::now();
-                                    self.changed();
-                                }
+                                self.warn_close(
+                                    id,
+                                    ClosePrompt {
+                                        task: true,
+                                        input: CloseInput::Empty,
+                                    },
+                                );
                                 continue;
                             }
                             if matches!(task, Task::Read(_) | Task::Poll(_) | Task::Detach)
@@ -920,7 +926,18 @@ impl Mobile {
 
     fn accept(&mut self, task: Task, response: Response) {
         match (task, response) {
-            (Task::Refresh, Response::Sessions { panes, hosts }) => self.reconcile(panes, hosts),
+            (
+                Task::Refresh,
+                Response::Sessions {
+                    panes,
+                    hosts,
+                    close_guard,
+                },
+            ) => {
+                self.close_guard = close_guard;
+                self.reconcile(panes, hosts)
+            }
+            (Task::Close(id), Response::ConfirmClose(prompt)) => self.warn_close(&id, prompt),
             (
                 Task::Read(id),
                 Response::Conversation {
@@ -1045,6 +1062,15 @@ impl Mobile {
 }
 
 impl Mobile {
+    fn warn_close(&mut self, id: &str, prompt: ClosePrompt) {
+        if id == self.data.active && self.panes.contains_key(id) {
+            self.data.confirm_close = id.to_owned();
+            self.data.close_prompt = Some(prompt);
+            self.next_list = Instant::now();
+            self.changed();
+        }
+    }
+
     fn command(&mut self, cmd: Command) {
         use Command::*;
         let id = self.data.active.clone();
@@ -1421,15 +1447,29 @@ impl Mobile {
                 }
             }
             Close { confirmed } => {
-                if !confirmed
-                    && self.local.prefs.confirm
-                    && self
-                        .sessions
-                        .iter()
-                        .any(|p| p.id == id && matches!(p.status.as_str(), "running" | "waiting"))
+                let Some(session) = self.sessions.iter().find(|p| p.id == id) else {
+                    return;
+                };
+                let task = matches!(session.status.as_str(), "running" | "waiting");
+                let input = if self
+                    .local
+                    .panes
+                    .get(&id)
+                    .is_some_and(|p| !p.draft.trim().is_empty())
                 {
-                    self.data.confirm_close = id.clone();
-                    self.changed();
+                    CloseInput::Draft
+                } else if session.kind != "terminal"
+                    && (!self.close_guard || self.worker.as_ref().is_some_and(Worker::writing))
+                {
+                    // An old desktop cannot inspect input. A queued write
+                    // may not yet appear in even a current desktop snapshot.
+                    CloseInput::Unknown
+                } else {
+                    CloseInput::Empty
+                };
+                if !confirmed && (input != CloseInput::Empty || (task && self.local.prefs.confirm))
+                {
+                    self.warn_close(&id, ClosePrompt { task, input });
                     return;
                 }
                 if let Some(pane) = self.panes.get(&id).cloned() {
@@ -1437,7 +1477,8 @@ impl Mobile {
                         Task::Close(id),
                         Request::Close {
                             pane,
-                            confirmed: confirmed || !self.local.prefs.confirm,
+                            confirmed,
+                            confirm_task: Some(self.local.prefs.confirm),
                         },
                     );
                 }

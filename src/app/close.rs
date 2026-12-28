@@ -2,35 +2,74 @@
 use super::{App, Status};
 use crate::{spacing as sp, visual};
 use egui::{Align2, Color32, Context, FontFamily, FontId, Id, Rect, Sense, Ui, vec2};
+use stoat_herdr::CloseWarning;
 
-pub(super) fn dialog(ctx: &Context, app: &App, id: u64, native_draft: bool) -> Option<bool> {
-    let Some(pane) = app.state.panes.get(&id) else {
+pub(super) struct Pending {
+    pub id: u64,
+    pub target: super::backend::Target,
+    pub warning: CloseWarning,
+}
+
+impl Pending {
+    pub fn current(&self, app: &App) -> bool {
+        app.state
+            .panes
+            .get(&self.id)
+            .is_some_and(|pane| app.target(pane) == self.target)
+    }
+}
+
+pub(super) fn dialog(ctx: &Context, app: &App, pending: &Pending) -> Option<bool> {
+    if !pending.current(app) {
         return Some(false);
-    };
+    }
+    let id = pending.id;
+    let pane = &app.state.panes[&id];
     let s = &app.state.settings;
-    let draft = native_draft || !pane.draft.trim().is_empty();
-    // An empty draft gets here only after the backend found an active task.
-    let task = !draft || matches!(pane.status, Status::Running | Status::Waiting);
-    let description = match (task, draft) {
-        (true, true) => s.t(
+    let task = matches!(
+        pending.warning,
+        CloseWarning::Task
+            | CloseWarning::Draft { task: true }
+            | CloseWarning::Unreadable { task: true }
+    ) || matches!(pane.status, Status::Running | Status::Waiting);
+    let draft =
+        !pane.draft.trim().is_empty() || matches!(pending.warning, CloseWarning::Draft { .. });
+    let unknown = matches!(pending.warning, CloseWarning::Unreadable { .. });
+    let description = if draft && task {
+        s.t(
             "关闭会停止当前任务，未发送的草稿也会丢失。",
             "Closing will stop the task and discard your unsent draft.",
-        ),
-        (false, true) => s.t(
-            "还有一条消息未发送，关闭后草稿将丢失。",
-            "Your unsent draft will be discarded.",
-        ),
-        _ if pane.status == Status::Waiting => s.t(
+        )
+    } else if draft {
+        s.t(
+            "还有未发送的文字，关闭后将丢失。",
+            "Closing will discard unsent text.",
+        )
+    } else if unknown && task {
+        s.t(
+            "无法确认终端输入框是否为空。关闭会停止当前任务并丢弃未发送的输入。",
+            "Cannot verify the terminal input. Closing stops the task and discards any unsent text.",
+        )
+    } else if unknown {
+        s.t(
+            "无法确认终端输入框是否为空。关闭后，未发送的输入将丢失。",
+            "Cannot verify the terminal input. Closing will discard any unsent text.",
+        )
+    } else if pane.status == Status::Waiting {
+        s.t(
             "任务正在等待确认，关闭后将停止。",
             "This task is waiting for input. Closing will stop it.",
-        ),
-        _ => s.t(
+        )
+    } else {
+        s.t(
             "任务仍在运行，关闭后将停止。",
             "The task is still running. Closing will stop it.",
-        ),
+        )
     };
     let action = if task {
         s.t("停止并关闭", "Stop and close")
+    } else if unknown {
+        s.t("仍要关闭", "Close anyway")
     } else {
         s.t("丢弃并关闭", "Discard and close")
     };

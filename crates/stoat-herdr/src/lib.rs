@@ -1,9 +1,11 @@
 //! Platform-independent Herdr Core client. A transport owns no terminal lifetime.
 //! All RPCs are synchronous for use on a background worker. Clones multiplex the
 //! same relay. On disconnect, discard the client, reconnect and list live terminals.
+mod close;
 mod configure;
 mod discovery;
 mod editor;
+pub use close::{CloseIntent, CloseWarning};
 pub use editor::{Editor, editor};
 mod model;
 mod recovery;

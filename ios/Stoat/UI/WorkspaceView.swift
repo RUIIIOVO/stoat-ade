@@ -32,34 +32,28 @@ enum WorkspaceSheet: Identifiable {
 
 enum WorkspacePage: Equatable { case content, drawer, settings }
 
-private extension MobileState {
-    var hasCloseDraft: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+private struct CloseRequest {
+    let session: MobileSession
+    let prompt: ClosePrompt
 
-    func needsCloseConfirmation(_ session: MobileSession) -> Bool {
-        hasCloseDraft || (prefs.confirm && ["running", "waiting"].contains(session.status))
+    func action(_ state: MobileState) -> String {
+        if prompt.task { return state.t("停止并关闭", "Stop and close") }
+        if prompt.input == "draft" { return state.t("丢弃并关闭", "Discard and close") }
+        return state.t("仍要关闭", "Close anyway")
     }
 
-    func closeTitle(_ session: MobileSession?) -> String {
-        guard let session else { return t("关闭会话？", "Close session?") }
-        let name = friendlyTitle(session)
-        return t("关闭「\(name)」？", "Close “\(name)”?")
-    }
-
-    func closeAction(_ session: MobileSession) -> String {
-        if hasCloseDraft && !["running", "waiting"].contains(session.status) {
-            return t("丢弃并关闭", "Discard and close")
+    func detail(_ state: MobileState) -> String {
+        if prompt.input == "draft" {
+            return prompt.task
+                ? state.t("关闭会停止当前任务，未发送的草稿也会丢失。", "Closing will stop the task and discard your unsent draft.")
+                : state.t("还有未发送的文字，关闭后将丢失。", "Closing will discard unsent text.")
         }
-        return t("停止并关闭", "Stop and close")
-    }
-
-    func closeDetail(_ session: MobileSession) -> String {
-        if hasCloseDraft {
-            if ["running", "waiting"].contains(session.status) {
-                return t("关闭会停止当前任务，未发送的草稿也会丢失。", "Closing will stop the task and discard your unsent draft.")
-            }
-            return t("还有一条消息未发送，关闭后草稿将丢失。", "Your unsent draft will be discarded.")
+        if prompt.input == "unknown" {
+            return prompt.task
+                ? state.t("无法确认终端输入框是否为空。关闭会停止当前任务并丢弃未发送的输入。", "Cannot verify the terminal input. Closing stops the task and discards any unsent text.")
+                : state.t("无法确认终端输入框是否为空。关闭后，未发送的输入将丢失。", "Cannot verify the terminal input. Closing will discard any unsent text.")
         }
-        return t("关闭会停止电脑上的当前任务。", "Closing will stop the current task on your computer.")
+        return state.t("关闭会停止电脑上的当前任务。未发送的输入将丢失。", "Closing stops the task on your computer and discards any unsent text.")
     }
 }
 
@@ -69,7 +63,8 @@ struct WorkspaceView: View {
     @State private var page: WorkspacePage = .content
     @State private var sheet: WorkspaceSheet?
     @State private var scanning = false
-    @State private var closeRequest: MobileSession?
+    @State private var closeRequest: CloseRequest?
+    @State private var closeAfterDismiss: String?
     @State private var previousPage: WorkspacePage = .content
     private var state: MobileState {
         store.state
@@ -98,7 +93,13 @@ struct WorkspaceView: View {
         .foregroundStyle(Ink.text)
         .tint(Ink.accent)
         .background(Ink.canvas.ignoresSafeArea())
-        .sheet(item: $sheet) { route in
+        .sheet(item: $sheet, onDismiss: {
+            // Do not compete with the sheet dismissal for alert presentation.
+            if let id = closeAfterDismiss {
+                closeAfterDismiss = nil
+                requestClose(id)
+            }
+        }) { route in
             sheetBody(route)
                 .foregroundStyle(Ink.text)
                 .tint(Ink.accent)
@@ -111,6 +112,8 @@ struct WorkspaceView: View {
         }
         .onChange(of: state.connection) { _, connection in
             if connection != "connected" {
+                closeRequest = nil
+                closeAfterDismiss = nil
                 if page == .drawer {
                     page = .content
                 }
@@ -126,26 +129,22 @@ struct WorkspaceView: View {
                 page = .drawer
             }
         }
-        .onChange(of: state.confirmClose) { _, id in
-            if let id, !id.isEmpty, id == state.active {
-                closeRequest = state.current
+        .onChange(of: state.revision) { _, _ in
+            if let prompt = state.closePrompt, let session = state.current,
+               state.confirmClose == session.id, state.connected, session.online {
+                closeRequest = CloseRequest(session: session, prompt: prompt)
             }
         }
-        .alert(state.closeTitle(closeRequest),
-               isPresented: Binding(get: { closeRequest != nil }, set: {
-                   if !$0 {
-                       closeRequest = nil
-                   }
-               }),
-               presenting: closeRequest)
-        { session in
+        .alert(closeTitle, isPresented: Binding(
+            get: { closeRequest != nil }, set: { if !$0 { closeRequest = nil } }
+        ), presenting: closeRequest) { request in
             Button(state.t("取消", "Cancel"), role: .cancel) {}
-            Button(state.closeAction(session), role: .destructive) {
-                if store.state.active == session.id {
-                    store.call("close", ["expected": session.id, "confirmed": true])
+            Button(request.action(state), role: .destructive) {
+                if request.session.id == store.state.active && store.state.connected {
+                    store.call("close", ["expected": request.session.id, "confirmed": true])
                 }
             }
-        } message: { session in Text(state.closeDetail(session)) }
+        } message: { request in Text(request.detail(state)) }
         .onChange(of: state.active) { _, _ in
             closeRequest = nil
             switch sheet {
@@ -153,6 +152,17 @@ struct WorkspaceView: View {
             default: break
             }
         }
+    }
+
+    private var closeTitle: String {
+        guard let request = closeRequest else { return state.t("关闭会话？", "Close session?") }
+        let name = state.friendlyTitle(request.session)
+        return state.t("关闭「\(name)」？", "Close “\(name)”?")
+    }
+
+    private func requestClose(_ id: String) {
+        guard store.state.active == id, store.state.connected, store.state.current?.online == true, !store.state.busy else { return }
+        store.call("close", ["expected": id])
     }
 
     private func settings() {
@@ -220,12 +230,7 @@ struct WorkspaceView: View {
                 } label: { Label(state.t("向下分屏", "Split down"), systemImage: "rectangle.split.1x2") }
                 Divider()
                 Button(role: .destructive) {
-                    guard let live = store.state.current, live.id == session.id else { return }
-                    if store.state.needsCloseConfirmation(live) {
-                        closeRequest = live
-                    } else {
-                        store.call("close", ["expected": session.id])
-                    }
+                    requestClose(session.id)
                 } label: { Label(state.t("关闭窗格", "Close pane"), systemImage: "xmark") }
             }
         }
@@ -261,9 +266,10 @@ struct WorkspaceView: View {
             PaneMenu(host: session.host, cwd: session.cwd, source: session) { page = .content }
         case let .pane(session):
             if session.id == state.active {
-                SessionActions(session: session) {
-                    sheet = .rename(session)
-                }.presentationDetents([.height(128), .medium])
+                SessionActions(rename: { sheet = .rename(session) }, close: {
+                    closeAfterDismiss = session.id
+                    sheet = nil
+                }).presentationDetents([.height(128), .medium])
             }
         case let .rename(session):
             if session.id == state.active {
@@ -335,10 +341,8 @@ private struct WorkspaceBar: View {
 
 private struct SessionActions: View {
     @EnvironmentObject private var store: MobileStore
-    @Environment(\.dismiss) private var dismiss
-    let session: MobileSession
     let rename: () -> Void
-    @State private var closing: MobileSession?
+    let close: () -> Void
     private var state: MobileState {
         store.state
     }
@@ -349,15 +353,7 @@ private struct SessionActions: View {
                 Button(action: rename) { ActionLabel(icon: "pencil", title: state.t("重命名", "Rename")) }
                     .accessibilityIdentifier("session.rename")
                 Divider().padding(.vertical, Spacing.detailGap)
-                Button {
-                    guard state.active == session.id, let live = state.current else { return }
-                    if state.needsCloseConfirmation(live) {
-                        closing = live
-                    } else {
-                        dismiss()
-                        store.call("close", ["expected": session.id])
-                    }
-                } label: {
+                Button(action: close) {
                     ActionLabel(icon: "x", title: state.t("关闭窗格", "Close pane"), color: Ink.error)
                         .foregroundStyle(Ink.error)
                 }.accessibilityIdentifier("session.close")
@@ -365,23 +361,6 @@ private struct SessionActions: View {
             .buttonStyle(.plain)
             .padding(.horizontal, Spacing.sectionGap).padding(.vertical, Spacing.itemGap)
         }.scrollBounceBehavior(.basedOnSize)
-            .alert(state.closeTitle(closing), isPresented: Binding(
-                get: { closing != nil }, set: {
-                    if !$0 {
-                        closing = nil
-                    }
-                }
-            ), presenting: closing) { session in
-                Button(state.closeAction(session), role: .destructive) {
-                    if session.id == store.state.active {
-                        dismiss()
-                        store.call("close", ["expected": session.id, "confirmed": true])
-                    }
-                }
-                Button(state.t("取消", "Cancel"), role: .cancel) {}
-            } message: { session in
-                Text(state.closeDetail(session))
-            }
     }
 }
 

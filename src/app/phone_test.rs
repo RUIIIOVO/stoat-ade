@@ -577,3 +577,91 @@ fn sidebar_drop_moves_live_panes_without_sending_mouse_input() {
     core.kill(&original_address).unwrap();
     std::fs::remove_file(capture).unwrap();
 }
+
+#[test]
+#[ignore = "requires a fresh sqa-phone-close-* HOME and an isolated loopback Herdr Core"]
+fn mobile_terminal_edit_requires_discard_even_when_task_warnings_are_off() {
+    use std::{env, fs, os::unix::fs::PermissionsExt};
+
+    let _lease = EXCLUSIVE.lock().unwrap();
+    let dir = environment();
+    let session = env::var("STOAT_HERDR_SESSION").unwrap();
+    let home = PathBuf::from(env::var_os("HOME").unwrap());
+    assert!(session.starts_with("sqa-phone-close-") && home.ends_with(&session));
+    assert_eq!(env::var("HC_SESSION").unwrap(), session);
+    assert!(dir.starts_with(&home));
+    assert!(env::var_os("STOAT_HERDR_BIN").is_some());
+    for key in ["XDG_CONFIG_HOME", "XDG_STATE_HOME"] {
+        assert!(PathBuf::from(env::var_os(key).unwrap()).starts_with(&home));
+    }
+    fs::create_dir_all(&dir).unwrap();
+    let fake = home.join("claude");
+    assert!(!fake.exists());
+    fs::write(&fake, r#"#!/usr/bin/python3
+import os, tty
+tty.setraw(0)
+draft=b""
+while True:
+    os.write(1, "\033[2J\033[H────────────\r\n❯ ".encode()+draft+"\r\n────────────\r\n? for shortcuts".encode())
+    draft+=os.read(0,64)
+"#).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    let core = stoat_herdr::Client::connect().unwrap();
+    assert!(core.list().unwrap().terminals.is_empty());
+    assert_eq!(core.agents(None).unwrap(), ["claude"]);
+    let mut d = Desktop::new();
+    d.app.state.settings.confirm = false;
+    d.app.state.settings.start_terminal = true;
+    d.app
+        .open(0, dir.to_string_lossy().into_owned(), Kind::Claude);
+    d.until(|a| a.state.active.is_some_and(|id| a.attached.contains(&id)));
+    let source = d.app.state.active.unwrap();
+    let address = d.app.state.panes[&source].address.clone();
+    assert_eq!(
+        core.list().unwrap().terminals[0].argv[0],
+        fake.display().to_string()
+    );
+    d.app.action("mobile");
+    d.until(|a| !a.phone.view().busy);
+    let mut m = Handset::new(dir.join("phone"), "Close guard");
+    let code = d.code();
+    m.authorize(&mut d, &code, true);
+    m.until(&mut d, "first pane", |v| {
+        v["active"].as_str().is_some_and(|id| !id.is_empty())
+    });
+    let first = m.view["active"].as_str().unwrap().to_owned();
+    m.call(json!({"op":"prefs","prefs":{"confirm":false}}));
+    if m.view["terminal"] != true {
+        m.call(json!({"op":"toggle_view","expected":first}));
+    }
+    m.until(&mut d, "terminal attached", |v| v["terminal_ready"] == true);
+    m.call(json!({"op":"write","expected":first,"text":"hold-824"}));
+    m.screen(&mut d, "hold-824");
+    assert_eq!(m.view["draft"], "");
+    m.call(json!({"op":"close","expected":first}));
+    m.until(&mut d, "native draft prompt", |v| {
+        v["confirm_close"] == first
+    });
+    assert_eq!(m.view["close_prompt"]["input"], "draft");
+    assert_eq!(m.view["close_prompt"]["task"], false);
+    assert!(core.read(&address, 0).unwrap().contains("hold-824"));
+    d.app.close_settings();
+    d.until(|a| a.attached.contains(&source));
+    assert!(d.app.state.panes[&source].draft.is_empty());
+    d.app.action("close");
+    d.until(|a| a.close_pending.is_some());
+    assert_eq!(
+        d.app.close_pending.as_ref().unwrap().warning,
+        stoat_herdr::CloseWarning::Draft { task: false }
+    );
+    d.click(&["取消", "Cancel"]);
+    assert!(core.read(&address, 0).unwrap().contains("hold-824"));
+    m.call(json!({"op":"close","expected":first,"confirmed":true}));
+    m.until(&mut d, "explicit close", |v| {
+        v["sessions"].as_array().unwrap().is_empty()
+    });
+    assert!(core.list().unwrap().terminals.is_empty());
+    d.app.phone.stop();
+    d.until(|a| !a.phone.view().enabled);
+    fs::remove_file(fake).unwrap();
+}

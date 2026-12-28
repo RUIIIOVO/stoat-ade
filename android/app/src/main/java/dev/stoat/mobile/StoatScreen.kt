@@ -110,15 +110,11 @@ internal fun StoatScreen(w: Workspace, controller: MobileController, issue: Stri
                 if (selected != null && selected.second.isNotBlank()) Popup.NewTab else Popup.Create
         }
     }
+    var closePrompt by remember(w.active) { mutableStateOf<ClosePrompt?>(null) }
     val closePane: () -> Unit = {
-        val current = w.current
-        if (current != null && w.writable) {
-            if (w.draft.isNotBlank() || (w.prefs.confirm && current.status in setOf("waiting", "running"))) {
-                popup = Popup.Close
-            } else {
-                controller.pane(w, "close", "confirmed" to false)
-                popup = Popup.None
-            }
+        if (w.writable) {
+            controller.pane(w, "close", "confirmed" to false)
+            popup = Popup.None
         }
     }
     BackHandler(page != Page.Home && popup == Popup.None, back)
@@ -129,8 +125,17 @@ internal fun StoatScreen(w: Workspace, controller: MobileController, issue: Stri
             popup = Popup.None
         }
     }
-    LaunchedEffect(w.confirmClose) {
-        if (w.confirmClose.isNotEmpty() && w.confirmClose == w.active) popup = Popup.Close
+    LaunchedEffect(w.confirmClose, w.revision) {
+        if (w.connected && w.confirmClose == w.active && w.closePrompt != null) {
+            closePrompt = w.closePrompt
+            popup = Popup.Close
+        }
+    }
+    LaunchedEffect(w.connected) {
+        if (!w.connected && popup == Popup.Close) {
+            closePrompt = null
+            popup = Popup.None
+        }
     }
     BoxWithConstraints(
         Modifier.fillMaxSize()
@@ -240,8 +245,9 @@ internal fun StoatScreen(w: Workspace, controller: MobileController, issue: Stri
         Popup.Close -> {
             val forget = popup == Popup.Forget
             val name = w.current?.let { it.label + w.suffix(it) }.orEmpty()
-            val draft = w.draft.isNotBlank()
-            val task = !draft || w.current?.status in setOf("waiting", "running")
+            val draft = closePrompt?.input == "draft"
+            val unknown = closePrompt?.input == "unknown"
+            val task = closePrompt?.task == true
             val title = if (forget) t("解除配对？", "Remove this pairing?") else t("关闭「$name」？", "Close “$name”?")
             val message = when {
                 forget -> t(
@@ -249,12 +255,15 @@ internal fun StoatScreen(w: Workspace, controller: MobileController, issue: Stri
                     "This removes the pairing from this device. Tasks on the computer will keep running.",
                 )
                 draft && task -> t("关闭会停止当前任务，未发送的草稿也会丢失。", "Closing will stop the task and discard your unsent draft.")
-                draft -> t("还有一条消息未发送，关闭后草稿将丢失。", "Your unsent draft will be discarded.")
-                else -> t("关闭会停止电脑上的当前任务。", "Closing will stop the current task on your computer.")
+                draft -> t("还有未发送的文字，关闭后将丢失。", "Closing will discard unsent text.")
+                task && unknown -> t("无法确认终端输入框是否为空。关闭会停止当前任务并丢弃未发送的输入。", "Cannot verify the terminal input. Closing stops the task and discards any unsent text.")
+                unknown -> t("无法确认终端输入框是否为空。关闭后，未发送的输入将丢失。", "Cannot verify the terminal input. Closing will discard any unsent text.")
+                else -> t("关闭会停止电脑上的当前任务。未发送的输入将丢失。", "Closing stops the task on your computer and discards any unsent text.")
             }
             val action = when {
                 forget -> t("解除配对", "Remove")
                 task -> t("停止并关闭", "Stop and close")
+                unknown -> t("仍要关闭", "Close anyway")
                 else -> t("丢弃并关闭", "Discard and close")
             }
             AlertDialog(
@@ -265,7 +274,7 @@ internal fun StoatScreen(w: Workspace, controller: MobileController, issue: Stri
                     TextButton(
                         onClick = {
                             if (forget) controller.dispatch("forget")
-                            else controller.pane(w, "close", "confirmed" to true)
+                            else if (w.writable && closePrompt != null) controller.pane(w, "close", "confirmed" to true)
                             if (forget) page = Page.Home
                             close()
                         }

@@ -94,8 +94,13 @@ pub enum Request {
     },
     Close {
         pane: PaneId,
+        /// Only the destructive dialog's action sets this. The task
+        /// preference is independent and cannot waive editor checks.
         #[serde(default)]
         confirmed: bool,
+        /// Absent on older phones where "confirmed" also meant opt-out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm_task: Option<bool>,
     },
     Attach {
         pane: PaneId,
@@ -121,9 +126,26 @@ pub enum Request {
     Detach,
     Disconnect,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseInput {
+    Empty,
+    Draft,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosePrompt {
+    pub task: bool,
+    pub input: CloseInput,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Response {
+    ConfirmClose(ClosePrompt),
     Sessions {
+        #[serde(default)]
+        close_guard: bool,
         panes: Vec<Pane>,
         hosts: Vec<Host>,
     },

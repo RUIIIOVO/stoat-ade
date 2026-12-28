@@ -53,6 +53,8 @@ internal data class Run(
     val inverse: Boolean,
 )
 
+internal data class ClosePrompt(val task: Boolean, val input: String)
+
 internal data class DeliveryReview(
     val ticket: Long,
     val target: String,
@@ -146,6 +148,7 @@ internal data class Workspace(
     val sessions: List<Session> = emptyList(),
     val active: String = "",
     val confirmClose: String = "",
+    val closePrompt: ClosePrompt? = null,
     val delivery: DeliveryReview? = null,
     val entries: List<Entry> = emptyList(),
     val screen: String = "",
@@ -240,6 +243,9 @@ internal data class Workspace(
                     },
                 active = json.optString("active"),
                 confirmClose = json.optString("confirm_close"),
+                closePrompt = json.optJSONObject("close_prompt")?.let {
+                    ClosePrompt(it.getBoolean("task"), it.getString("input"))
+                },
                 delivery = json.optJSONObject("delivery")?.let {
                     DeliveryReview(it.getLong("ticket"), it.getString("target"),
                         it.getString("caption"), it.getString("text"))

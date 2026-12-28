@@ -14,6 +14,7 @@ use std::{
 };
 use stoat_herdr::{Attachment, Client, Snapshot, Terminal};
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct Target {
     pub address: String,
     pub created_ms: u64,
@@ -85,7 +86,7 @@ pub enum Request {
         text: String,
     },
     Interrupt(Target),
-    Close(u64, Target, bool),
+    Close(u64, Target, stoat_herdr::CloseIntent),
     Rename(Target, String),
     Attach(u64, Target, u16, u16),
     Connect(u64, String, String),
@@ -110,8 +111,8 @@ pub enum Event {
     Transcript(String, u64, Vec<crate::conversation::Entry>),
     Agents(u64, super::AgentProbe),
     Created(Launch, Box<Terminal>),
-    Closed(u64),
-    ConfirmClose(u64, bool),
+    Closed(u64, Target),
+    ConfirmClose(super::close::Pending),
 
     InvalidPath(String),
     Failed(String),
@@ -485,21 +486,17 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
             Request::Rename(target, title) => target
                 .live(client)
                 .and_then(|_| client.label(&target.address, "title", &title)),
-            Request::Close(id, target, confirm) => target.live(client).and_then(|t| {
-                let draft = confirm
-                    && t.agent.is_some()
-                    && client.read(&t.address, 0).ok().is_some_and(|screen| {
-                        t.editor(&screen)
-                            .is_some_and(|v| v.draft.as_deref() != Some(""))
-                    });
-                if confirm && (t.has_active_task() || draft) {
-                    sink.emit(Event::ConfirmClose(id, draft));
-                    Ok(())
+            Request::Close(id, target, intent) => target.live(client).and_then(|t| {
+                if let Some(warning) = client.close_terminal(&t, intent)? {
+                    sink.emit(Event::ConfirmClose(super::close::Pending {
+                        id,
+                        target,
+                        warning,
+                    }));
                 } else {
-                    client
-                        .kill(&target.address)
-                        .map(|()| sink.emit(Event::Closed(id)))
+                    sink.emit(Event::Closed(id, target));
                 }
+                Ok(())
             }),
             Request::Interrupt(target) => target
                 .live(client)
