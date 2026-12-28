@@ -4798,12 +4798,15 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 name = "stoat"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "chrono",
  "core-text",
  "directories",
  "eframe",
  "egui",
  "font-kit",
  "glob",
+ "keyring",
  "linkify",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -4820,6 +4823,7 @@ dependencies = [
  "stoat-link",
  "stoat-mobile",
  "sys-locale",
+ "tempfile",
  "ttf-parser",
  "url",
  "vt100",

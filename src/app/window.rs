@@ -75,7 +75,13 @@ impl eframe::App for Window {
         match self.exit {
             Exit::Open => {
                 app.frame(ctx);
-                if closing && !app.storage.flush(&app.state) {
+                if closing && app.settings_ui.writing_account() {
+                    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                    app.notice(app.state.settings.t(
+                        "正在更新登录信息，完成后请再关闭窗口。",
+                        "Updating sign-in. Close the window again when finished.",
+                    ));
+                } else if closing && !app.storage.flush(&app.state) {
                     ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                     self.exit = Exit::ConfirmDiscard;
                     ctx.request_repaint();

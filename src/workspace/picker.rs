@@ -41,6 +41,7 @@ fn action_icon(id: &str) -> &'static str {
         "space" => "folder-plus",
         "new" => "square-pen",
         "settings" => "settings",
+        "account" => "shield-check",
         "shortcuts" => "keyboard",
         "right" | "split" => "columns-2",
         "resize" => "sliders",

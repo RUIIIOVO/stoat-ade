@@ -191,6 +191,7 @@ const ACTIONS: &[Action] = &[
     binding("close", "关闭窗格", "Close pane", CMD, Key::W),
     binding("toggle", "切换侧边栏", "Toggle sidebar", CMD, Key::B),
     binding("settings", "打开设置", "Open settings", CMD, Key::Comma),
+    unbound("account", "账号与同步", "Account & sync"),
     binding(
         "terminalKey",
         "将下一次按键发送到终端",

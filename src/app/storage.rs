@@ -10,6 +10,7 @@ use std::{
 type WriteJob = (Vec<u8>, Sender<io::Result<()>>);
 
 pub(super) struct Storage {
+    pub workspace_path: PathBuf,
     sender: Sender<Option<WriteJob>>,
     receipt: Option<Receiver<io::Result<()>>>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -75,6 +76,7 @@ impl Storage {
             Err(e) => return Err(e),
         };
         let (sender, rx) = mpsc::channel::<Option<WriteJob>>();
+        let workspace_path = path.clone();
         let worker = std::thread::Builder::new()
             .name("workspace-save".into())
             .spawn(move || {
@@ -85,6 +87,7 @@ impl Storage {
             })?;
         Ok((
             Self {
+                workspace_path,
                 sender,
                 receipt: None,
                 worker: Some(worker),
