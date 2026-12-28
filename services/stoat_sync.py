@@ -10,6 +10,8 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 DATABASE = Path(os.environ.get("STATE_DIRECTORY", ".")) / "preferences.sqlite3"
+MAX_PERMITS = 1024
+LEASE_SECONDS = 24 * 3600
 MAX_ACCOUNTS = 10000
 MAX_BYTES = 16384 + 28
 HISTORY = "/v1/preferences/history"
@@ -88,6 +90,28 @@ def initialize():
         db.execute("CREATE TABLE IF NOT EXISTS permits (device BLOB PRIMARY KEY, expires INTEGER NOT NULL) WITHOUT ROWID")
 
 
+def purge_permits(db, now):
+    db.execute("PRAGMA secure_delete=ON")
+    db.execute("DELETE FROM permits WHERE expires<=?", (now,))
+
+
+class PermitServer(HTTPServer):
+    # Called by serve_forever on traffic and idle intervals. At most
+    # MAX_PERMITS rows exist. Never wait for a writer on the accept loop.
+    next_sweep = 0
+
+    def service_actions(self):
+        now = time.monotonic()
+        if now < self.next_sweep:
+            return
+        try:
+            with closing(sqlite3.connect(DATABASE, timeout=0)) as db, db:
+                purge_permits(db, int(time.time()))
+            self.next_sweep = now + 60
+        except sqlite3.Error:
+            self.next_sweep = now + 5
+
+
 class Preferences(BaseHTTPRequestHandler):
     server_version = "Stoat"
     sys_version = ""
@@ -134,12 +158,15 @@ class Preferences(BaseHTTPRequestHandler):
             row = db.execute("SELECT expires FROM permits WHERE device=?", (key,)).fetchone()
             if self.path == "/internal/allowed":
                 return self.respond(200, data=b"true" if row and row[0] > now else b"false")
-            if row and row[0] > now + 43200:
+            if row and row[0] > now + LEASE_SECONDS // 2:
                 return self.respond(204)
-            db.execute("DELETE FROM permits WHERE expires<=?", (now,))
-            if not row and db.execute("SELECT count(*) FROM permits").fetchone()[0] >= 1024:
-                return self.respond(429)
-            db.execute("INSERT OR REPLACE INTO permits VALUES (?,?)", (key, now + 86400))
+            # Keep renewals available at capacity. A new device can reclaim
+            # an expired slot immediately, even before the next idle sweep.
+            if not row and db.execute("SELECT COUNT(*) FROM permits").fetchone()[0] >= MAX_PERMITS:
+                purge_permits(db, now)
+                if db.execute("SELECT COUNT(*) FROM permits").fetchone()[0] >= MAX_PERMITS:
+                    return self.respond(429)
+            db.execute("INSERT OR REPLACE INTO permits VALUES (?,?)", (key, now + LEASE_SECONDS))
         self.respond(204)
 
     def manage_history(self, enable):
@@ -233,4 +260,4 @@ class Preferences(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     os.umask(0o077)
     initialize()
-    HTTPServer(("127.0.0.1", 18741), Preferences).serve_forever()
+    PermitServer(("127.0.0.1", 18741), Preferences).serve_forever(poll_interval=5)
