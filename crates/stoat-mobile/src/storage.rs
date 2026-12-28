@@ -27,7 +27,11 @@ pub struct Local {
         deserialize_with = "read_sync"
     )]
     pub sync: Option<stoat_link::sync::Record>,
+    // Keep the original digest for older v1 clients; only consult it when
+    // upgrading an archive that has no explicit authenticated pairing scope.
     owner: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pairing_scope: String,
     pub active: String,
     pub panes: BTreeMap<String, LocalPane>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -61,20 +65,27 @@ impl Local {
     /// hash of the complete credential. Recognize both the bytes we restored
     /// and their normalized encoding, then store an endpoint-pair fingerprint.
     pub fn bind(&mut self, scope: &str, credentials: &[&str]) -> bool {
-        if self.owner == scope {
+        let fingerprint = |value: &str| blake3::hash(value.as_bytes()).to_hex().to_string();
+        let canonical = credentials.last().map(|v| fingerprint(v));
+        if self.pairing_scope == scope && canonical.as_ref().is_none_or(|v| *v == self.owner) {
             return false;
         }
-        let same_pair = credentials.iter().any(|value| {
-            !value.is_empty() && blake3::hash(value.as_bytes()).to_hex().as_str() == self.owner
-        });
-        if !same_pair {
+        let legacy_match = self.pairing_scope.is_empty()
+            && credentials
+                .iter()
+                .any(|v| !v.is_empty() && fingerprint(v) == self.owner);
+        if self.pairing_scope != scope && !legacy_match {
             self.clear();
         }
-        self.owner = scope.to_owned();
+        self.pairing_scope = scope.to_owned();
+        if let Some(canonical) = canonical {
+            self.owner = canonical;
+        }
         true
     }
     pub fn clear(&mut self) {
         self.owner.clear();
+        self.pairing_scope.clear();
         self.prefs.default_agents.clear();
         self.panes.clear();
         self.deliveries.clear();
@@ -285,10 +296,13 @@ mod tests {
             let saved = serde_json::to_string(&local).unwrap();
             assert!(!saved.contains(original) && !saved.contains(normalized));
             let mut restored: Local = serde_json::from_str(&saved).unwrap();
+            assert!(restored.bind("first-pair", &["different-route"]));
             assert!(!restored.bind("first-pair", &["different-route"]));
+            assert!(restored.owner == blake3::hash(b"different-route").to_hex().as_str());
             assert_eq!(restored.panes["pane"].draft, "private");
             assert_eq!(restored.active, "pane");
-            assert!(restored.bind("other-pair", &["other-secret"]));
+            // Never accept an obsolete fallback hash if the pairing changed.
+            assert!(restored.bind("other-pair", &["different-route", "other-secret"]));
             assert!(restored.panes.is_empty() && restored.active.is_empty());
         }
     }

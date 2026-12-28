@@ -192,10 +192,13 @@ fn paired_phone_lifecycle() {
     // Simulate upgrading an existing phone whose private store is still
     // keyed by the exact v1 credential string.
     let mut legacy: Value = serde_json::from_str(&saved).unwrap();
-    let scope = legacy["owner"].take();
+    let scope = legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("pairing_scope")
+        .unwrap();
     assert!(scope.as_str().is_some_and(|s| !s.is_empty()));
-    legacy["owner"] = blake3::hash(secret.as_bytes()).to_hex().to_string().into();
-    assert!(legacy["owner"] != scope);
+    assert!(legacy["owner"] == blake3::hash(secret.as_bytes()).to_hex().as_str());
     std::fs::write(&archive, serde_json::to_vec(&legacy).unwrap()).unwrap();
     let mut resumed = Mobile::new(dir.into(), "phone");
     command(&mut resumed, json!({"op":"restore","secret":secret}));
@@ -224,7 +227,8 @@ fn paired_phone_lifecycle() {
     });
     assert_eq!(paused["link_wake_ms"], 0);
     let migrated: Value = serde_json::from_slice(&std::fs::read(&archive).unwrap()).unwrap();
-    assert!(migrated["owner"] == scope);
+    assert!(migrated["pairing_scope"] == scope);
+    assert!(migrated["owner"] == legacy["owner"]);
     command(&mut resumed, json!({"op":"sync_foreground","active":true}));
     let again = wait(&mut resumed, "foreground after write", |v| {
         v["terminal_ready"] == true && v["screen"].as_str().unwrap().contains("suspend-935")
