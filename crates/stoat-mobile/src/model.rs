@@ -94,8 +94,34 @@ pub struct DraftPreview {
     pub text: String,
 }
 
+/// Public account details only. OAuth credentials, tickets and account IDs
+/// are kept out of the state observed by the native UI.
+#[derive(Serialize, Default)]
+pub struct AccountView {
+    pub status: &'static str,
+    pub message: &'static str,
+    pub can_login: bool,
+    pub can_retry: bool,
+    pub can_logout: bool,
+    pub busy: bool,
+    pub retry: bool,
+    pub email_hint: String,
+    pub providers: Vec<String>,
+    pub email_enabled: bool,
+    pub expires_at: u64,
+}
+
+#[derive(Serialize)]
+pub struct VaultRequest {
+    pub id: u64,
+    pub op: &'static str,
+}
+
 #[derive(Serialize, Default)]
 pub struct View {
+    pub account: AccountView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_vault: Option<VaultRequest>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery: Option<Delivery>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

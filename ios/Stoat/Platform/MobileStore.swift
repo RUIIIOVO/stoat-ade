@@ -85,6 +85,14 @@ struct DraftPreview: Decodable, Equatable, Identifiable {
     let text: String
 }
 
+struct AccountInfo: Decodable, Equatable {
+    let status, message, emailHint: String
+    let busy, retry, canLogin, canRetry, canLogout: Bool
+    let providers: [String]
+    let emailEnabled: Bool
+    let expiresAt: UInt64
+}
+
 /// Secrets never enter the observable state, accessibility hierarchy or app logs.
 struct MobileState: Decodable, Equatable {
     var connection = "unpaired"
@@ -113,6 +121,7 @@ struct MobileState: Decodable, Equatable {
     var delivery: DeliveryReview?
     var agents: [String] = []
     var prefs = MobilePreferences()
+    var account: AccountInfo? = nil
     var syncLogin: String? = nil
     var syncCheck: String? = nil
     var syncSignedIn: Bool? = nil
@@ -123,22 +132,30 @@ struct MobileState: Decodable, Equatable {
     var revision: UInt64 = 0
 }
 
+private struct VaultRequest: Decodable {
+    let id: UInt64
+    let op: String
+}
+
 private struct Response: Decodable {
     let state: MobileState?
+    let accountVault: VaultRequest?
     let secret: String
     let forgetSecret: Bool
 
-    enum CodingKeys: String, CodingKey { case unchanged, secret, forgetSecret }
+    enum CodingKeys: String, CodingKey { case unchanged, secret, forgetSecret, accountVault }
 
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         if try fields.decodeIfPresent(Bool.self, forKey: .unchanged) == true {
             state = nil
+            accountVault = nil
             secret = ""
             forgetSecret = false
             return
         }
         state = try MobileState(from: decoder)
+        accountVault = try fields.decodeIfPresent(VaultRequest.self, forKey: .accountVault)
         secret = try fields.decode(String.self, forKey: .secret)
         forgetSecret = try fields.decode(Bool.self, forKey: .forgetSecret)
     }
@@ -167,7 +184,9 @@ private final class Engine: @unchecked Sendable {
     private var handle: UnsafeMutableRawPointer?
     private var loadedCredential = false
     private var deletionPending = false
-    private let credential = PairingKey()
+    private var pairingWarningShown = false
+    private let credential = DeviceCredential(service: .pairing)
+    private let account = DeviceCredential(service: .account)
     private let decoder: JSONDecoder = {
         let value = JSONDecoder()
         value.keyDecodingStrategy = .convertFromSnakeCase
@@ -203,13 +222,42 @@ private final class Engine: @unchecked Sendable {
         guard let reply = stoat_mobile_call(handle, string) else { throw MobileFailure.invalidReply }
         defer { stoat_mobile_free(reply) }
         let data = Data(bytes: reply, count: strlen(reply))
-        return try decoder.decode(Response.self, from: data)
+        let decoded = try decoder.decode(Response.self, from: data)
+        if let task = decoded.accountVault { handleAccount(task, handle) }
+        return decoded
     }
 
-    func execute(_ request: Data) throws -> MobileState? {
-        if handle == nil {
-            try create()
+    // This runs on the private bridge queue. Keychain errors go back to the
+    // account state machine, never through the pairing error and reset path.
+    private func handleAccount(_ task: VaultRequest, _ handle: UnsafeMutableRawPointer) {
+        var data = Data()
+        var success = false
+        defer {
+            data.withUnsafeBytes { bytes in
+                stoat_mobile_account_complete(handle, task.id, success,
+                                              bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
+            }
+            data.resetBytes(in: data.startIndex ..< data.endIndex)
         }
+        do {
+            switch task.op {
+            case "load": data = try account.readData() ?? Data()
+            case "store":
+                guard let value = stoat_mobile_account_value(handle, task.id) else { return }
+                defer { stoat_mobile_free(value) }
+                var record = Data(bytes: value, count: strlen(value))
+                defer { record.resetBytes(in: record.startIndex ..< record.endIndex) }
+                try account.saveData(record)
+            case "clear": try account.clear()
+            default: return
+            }
+            success = true
+        } catch {
+            success = false
+        }
+    }
+
+    private func preparePairing() throws {
         if deletionPending {
             try credential.clear()
             deletionPending = false
@@ -221,6 +269,28 @@ private final class Engine: @unchecked Sendable {
                 try persist(initial)
             }
             loadedCredential = true
+        }
+    }
+
+    func execute(_ request: Data, op: String) throws -> MobileState? {
+        if handle == nil { try create() }
+        do {
+            try preparePairing()
+            pairingWarningShown = false
+        } catch MobileFailure.keychain {
+            // Device lock can prevent the pairing Keychain record from
+            // loading. Continue the independent account flow and preferences,
+            // but never expose a workspace until pairing storage is usable.
+            guard ["poll", "sync_settings", "prefs"].contains(op) else { throw MobileFailure.keychain }
+            let reply = try invoke(request)
+            guard var snapshot = reply.state else { return nil }
+            guard ["unpaired", "revoked"].contains(snapshot.connection),
+                  reply.secret.isEmpty else { throw MobileFailure.keychain }
+            if !pairingWarningShown {
+                snapshot.error = MobileFailure.keychain.localized
+                pairingWarningShown = true
+            }
+            return snapshot
         }
         let reply = try invoke(request)
         try persist(reply)
@@ -319,8 +389,7 @@ final class MobileStore: ObservableObject {
     }
 
     private func schedule() {
-        guard foreground, polling == nil,
-              !["unpaired", "revoked"].contains(state.connection) || state.busy || state.syncStatus == "busy" || state.syncStatus == "login" else { return }
+        guard foreground, polling == nil, pollDelay != nil else { return }
         polling = Task { [weak self] in
             while !Task.isCancelled {
                 guard let delay = self?.pollDelay else {
@@ -336,15 +405,17 @@ final class MobileStore: ObservableObject {
     }
 
     private var pollDelay: Duration? {
-        if state.syncStatus == "login" { return .milliseconds(800) }
-        if state.syncStatus == "busy" { return .milliseconds(250) }
         if state.connection == "connected" && state.terminal {
             return .milliseconds(120)
         }
+        if state.syncStatus == "busy" || state.account?.busy == true { return .milliseconds(250) }
         if state.busy || ["connecting", "pairing", "connected"].contains(state.connection) {
             return .milliseconds(350)
         }
-        return state.connection == "offline" ? .seconds(2) : nil
+        if state.connection == "offline" { return .seconds(2) }
+        if state.account?.retry == true { return .seconds(5) }
+        if state.syncSignedIn == true { return .seconds(30) }
+        return nil
     }
 
     func pair(_ code: String) {
@@ -461,7 +532,7 @@ final class MobileStore: ObservableObject {
             pendingPoll = true
         }
         queue.async { [weak self, engine] in
-            let result = Result { try engine.execute(data) }
+            let result = Result { try engine.execute(data, op: op) }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 if op == "poll" {
@@ -483,7 +554,12 @@ final class MobileStore: ObservableObject {
                         self.input = TerminalBurst()
                     }
                     if next != self.state {
+                        let oldDelay = self.pollDelay
                         self.state = next
+                        if oldDelay != self.pollDelay {
+                            self.polling?.cancel()
+                            self.polling = nil
+                        }
                     }
                     self.schedule()
                 case let .failure(error):

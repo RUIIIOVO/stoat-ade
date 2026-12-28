@@ -13,6 +13,10 @@ internal object NativeBridge {
 
     external fun call(core: Long, json: String): String
 
+    // Only the serial storage worker calls these. No credentials in Workspace.
+    external fun accountValue(core: Long, request: Long): ByteArray?
+    external fun accountComplete(core: Long, request: Long, ok: Boolean, bytes: ByteArray)
+
     external fun destroy(core: Long)
 }
 
@@ -134,6 +138,38 @@ internal data class Preferences(
             .put("ligatures", ligatures)
 }
 
+internal data class AccountInfo(
+    val status: String = "guest",
+    val message: String = "",
+    val busy: Boolean = false,
+    val canLogin: Boolean = false,
+    val canRetry: Boolean = false,
+    val canLogout: Boolean = false,
+    val emailHint: String = "",
+    val providers: List<String> = emptyList(),
+    val emailEnabled: Boolean = false,
+    val expiresAt: Long = 0,
+) {
+    companion object {
+        fun read(json: JSONObject?): AccountInfo {
+            if (json == null) return AccountInfo()
+            val providers = json.optJSONArray("providers") ?: JSONArray()
+            return AccountInfo(
+                status = json.optString("status", "guest"),
+                message = json.optString("message"),
+                busy = json.optBoolean("busy"),
+                canLogin = json.optBoolean("can_login"),
+                canRetry = json.optBoolean("can_retry"),
+                canLogout = json.optBoolean("can_logout"),
+                emailHint = json.optString("email_hint"),
+                providers = List(providers.length()) { providers.getString(it) },
+                emailEnabled = json.optBoolean("email_enabled"),
+                expiresAt = json.optLong("expires_at"),
+            )
+        }
+    }
+}
+
 // Never expose the transport credential in a UI or saved-instance-state object.
 internal data class Workspace(
     val connection: String = "loading",
@@ -162,6 +198,7 @@ internal data class Workspace(
     val agents: List<String> = emptyList(),
     val hosts: List<Host> = emptyList(),
     val prefs: Preferences = Preferences(),
+    val account: AccountInfo = AccountInfo(),
     val syncVersion: Long = 0,
     val syncCheck: String = "",
     val syncLogin: String = "",
@@ -322,6 +359,7 @@ internal data class Workspace(
                             }
                             .orEmpty(),
                     ),
+                account = AccountInfo.read(json.optJSONObject("account")),
                 syncVersion = json.optLong("sync_version"),
                 syncCheck = json.optString("sync_check"),
                 syncLogin = json.optString("sync_login"),

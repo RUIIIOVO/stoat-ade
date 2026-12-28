@@ -5,18 +5,29 @@ import XCTest
 
 final class PlatformTests: XCTestCase {
     func testKeychainUsesIndependentRecordsAndReplacesExistingValues() throws {
-        let record = PairingKey(account: UUID().uuidString)
-        let other = PairingKey(account: UUID().uuidString)
-        defer { try? record.clear() }
+        let id = UUID().uuidString
+        let record = DeviceCredential(service: .pairing, account: id)
+        let other = DeviceCredential(service: .account, account: id)
+        defer {
+            try? record.clear()
+            try? other.clear()
+        }
         XCTAssertNil(try record.read())
         try record.save("test-a")
         XCTAssertNil(try other.read())
+        XCTAssertEqual(try record.read(), "test-a")
+        try other.saveData(Data("test-login".utf8))
+        try other.saveData(Data("test-revoke".utf8))
         XCTAssertEqual(try record.read(), "test-a")
         try record.save("test-b")
         XCTAssertEqual(try record.read(), "test-b")
         try record.clear()
         try record.clear()
         XCTAssertNil(try record.read())
+        XCTAssertEqual(try other.readData(), Data("test-revoke".utf8))
+        try record.save("test-c")
+        try other.clear()
+        XCTAssertEqual(try record.read(), "test-c")
     }
 
     @MainActor

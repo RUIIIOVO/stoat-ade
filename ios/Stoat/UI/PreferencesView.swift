@@ -62,7 +62,7 @@ struct PreferencesView: View {
         case .appearance: state.t("外观", "Appearance")
         case .terminal: state.t("终端", "Terminal")
         case .agents: state.t("智能体", "Agents")
-        case .sync: state.t("配置同步", "Settings sync")
+        case .sync: state.t("账号与同步", "Account & sync")
         case .connection: state.t("电脑连接", "Computer")
         }
     }
@@ -381,9 +381,117 @@ private struct ThemeSample: View {
     }
 }
 
+private struct AccountCard: View {
+    let state: MobileState
+    let info: AccountInfo
+    let action: (String) -> Void
+    @Environment(\.openURL) private var openURL
+    @State private var openRequested = false
+    @State private var failed = false
+    @State private var remove = false
+
+    private var methods: String {
+        var names = info.providers.map { $0 == "google" ? "Google" : "GitHub" }
+        if info.emailEnabled { names.append(state.t("邮箱验证码", "Email code")) }
+        return names.joined(separator: " · ")
+    }
+
+    private func openSignIn(_ link: String) {
+        let prefix = "https://api.stoatade.com/login?request="
+        guard link.hasPrefix(prefix), link.utf8.count == prefix.utf8.count + 64,
+              link.dropFirst(prefix.count).utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              let url = URL(string: link)
+        else { failed = true; return }
+        openURL(url) { accepted in failed = !accepted }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Spacing.controlGap) {
+            if state.syncSignedIn == true {
+                HStack(spacing: Spacing.controlGap) {
+                    StoatIcon("shield-check").foregroundStyle(Ink.positive)
+                    Text(info.emailHint).stoatFont(16, .semibold)
+                }
+                if !methods.isEmpty {
+                    Text(state.t("登录方式  ", "Sign-in methods  ") + methods).stoatFont()
+                }
+                let date = Date(timeIntervalSince1970: TimeInterval(info.expiresAt))
+                let locale = Locale(identifier: state.prefs.chinese ? "zh-Hans" : "en")
+                let expiry = date.formatted(.dateTime.locale(locale).year().month().day().hour().minute())
+                Text(state.t("登录有效期至  ", "Signed in until  ") + expiry)
+                    .stoatFont(13).foregroundStyle(Ink.muted)
+            }
+            if !info.message.isEmpty {
+                Text(info.message).stoatFont().foregroundStyle(info.canRetry ? Ink.error : Ink.muted)
+                    .accessibilityIdentifier("account.status")
+            }
+            if let link = state.syncLogin, !link.isEmpty {
+                Text(state.syncCheck ?? "").font(.system(size: 22, weight: .semibold, design: .monospaced))
+                if failed {
+                    Text(state.t("无法打开浏览器，请重试。", "Could not open the browser. Retry."))
+                        .stoatFont().foregroundStyle(Ink.error)
+                }
+                HStack {
+                    Button(state.t("打开登录页", "Open sign-in")) { openSignIn(link) }
+                    // A grant can arrive while this tap is queued. Revoke it too.
+                    Button(state.t("取消登录", "Cancel sign-in")) { action("logout") }
+                        .accessibilityIdentifier("account.cancel")
+                }
+            } else if info.canLogin && (state.syncPreview ?? "").isEmpty {
+                Button {
+                    openRequested = true
+                    action("login")
+                } label: {
+                    HStack {
+                        StoatIcon("external-link", size: 18)
+                        Text(state.t("登录或注册", "Sign in or register")).stoatFont(15, .semibold)
+                    }.frame(maxWidth: .infinity, minHeight: 32)
+                }
+                .buttonStyle(.borderedProminent).accessibilityIdentifier("account.login")
+            }
+            if info.canRetry || info.canLogout || ["damaged", "locked"].contains(info.status) {
+                ViewThatFits(in: .horizontal) {
+                    HStack { controls }
+                    VStack(alignment: .leading) { controls }
+                }
+            }
+        }
+        .onChange(of: state.syncLogin) { _, value in
+            failed = false
+            if openRequested, let value, !value.isEmpty {
+                openRequested = false
+                openSignIn(value)
+            }
+        }
+        .onChange(of: info.status) { _, _ in remove = false }
+        .alert(state.t("移除本机登录记录？", "Remove the local sign-in?"), isPresented: $remove) {
+            Button(state.t("取消", "Cancel"), role: .cancel) {}
+            Button(state.t("移除", "Remove"), role: .destructive) { action("remove_account") }
+        } message: {
+            Text(state.t("无法读取凭据，服务器上的登录可能继续有效。移除后需要重新登录，不影响手机配对。",
+                         "The credential could not be read. Its server session may remain active. You’ll need to sign in again. Pairing is unchanged."))
+        }
+    }
+
+    @ViewBuilder private var controls: some View {
+        if info.canRetry {
+            Button(state.t("重试", "Retry")) { action("retry_account") }
+        } else if state.syncSignedIn == true && !info.busy {
+            Button(state.t("刷新账号", "Refresh account")) { action("refresh") }
+                .accessibilityIdentifier("account.refresh")
+        }
+        if info.canLogout {
+            Button(state.t("退出登录", "Sign out"), role: .destructive) { action("logout") }
+                .accessibilityIdentifier("account.logout")
+        }
+        if ["damaged", "locked"].contains(info.status) {
+            Button(state.t("移除本机记录", "Remove local sign-in"), role: .destructive) { remove = true }
+        }
+    }
+}
+
 private struct SyncSettings: View {
     @EnvironmentObject private var store: MobileStore
-    @Environment(\.openURL) private var openURL
     @State private var json = ""
     private var state: MobileState { store.state }
     private var version: UInt64 { state.syncVersion ?? 0 }
@@ -401,44 +509,47 @@ private struct SyncSettings: View {
         case "applied": state.t("设置已应用", "Settings applied")
         case "conflict": state.t("云端已更新，请下载后核对。", "Cloud copy changed. Download to review.")
         case "missing": state.t("云端暂无配置。", "No cloud copy yet.")
-        case "code": state.t("登录已过期，请重新登录。", "Sign in again.")
         case "invalid": state.t("配置无效或版本不兼容。", "Invalid or incompatible settings.")
         case "offline", "limited": state.t("同步服务暂时不可用，请稍后重试。", "Sync unavailable. Try again later.")
         default: ""
         }
     }
 
+    private func card(_ title: String, @ViewBuilder _ body: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: Spacing.controlGap) {
+            Text(title).stoatFont(13, .semibold).foregroundStyle(Ink.muted)
+            VStack(alignment: .leading, spacing: Spacing.controlGap, content: body)
+                .buttonStyle(.bordered)
+                .padding(Spacing.settingsInset).frame(maxWidth: .infinity, alignment: .leading)
+                .background(Ink.soft, in: .rect(cornerRadius: 12))
+        }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.itemGap) {
-            Text(state.t("Stoat 云同步", "Stoat Sync")).stoatFont(17, .semibold)
-            Text(state.t("在浏览器中登录。仅同步语言、外观、字体、终端显示和默认视图。配对与主机信息留在本机。",
-                         "Sign in with your browser. Sync language, appearance, fonts, terminal display and default view. Pairing and hosts stay local."))
-                .stoatFont(14).foregroundStyle(Ink.muted)
-            if let link = state.syncLogin, link.hasPrefix("https://api.stoatade.com/login?request="), let url = URL(string: link) {
-                Text(state.t("浏览器核对码  ", "Browser code  ") + (state.syncCheck ?? ""))
-                Link(state.t("打开登录页", "Open sign-in"), destination: url)
-                Button(state.t("取消", "Cancel")) { act("logout") }
-            } else if state.syncSignedIn != true && preview.isEmpty {
-                Button(state.t("登录或注册", "Sign in or register")) { act("login") }
-            } else if state.syncSignedIn == true {
-                Text(state.t("已登录 · v", "Signed in · v") + String(version))
-                if preview.isEmpty {
-                    Button(state.t("上传本机设置", "Upload local settings")) { act("upload") }.disabled(state.syncReady != true)
-                    Button(state.t("下载并预览", "Download and review")) { act("download") }
-                }
-                Button(state.t("退出登录", "Sign out")) { act("logout") }
+        if let info = state.account {
+            card(state.t("Stoat 账号", "Stoat account")) {
+                AccountCard(state: state, info: info) { act($0) }
             }
-            if !message.isEmpty { Text(message).stoatFont(14) }
-            Divider()
-            if status == "login" {
-                EmptyView()
-            } else if preview.isEmpty {
-                Button(state.t("导出 JSON", "Export JSON")) { act("export") }
-                TextField(state.t("粘贴设置 JSON", "Paste settings JSON"), text: $json, axis: .vertical)
-                    .lineLimit(1...4).textFieldStyle(.roundedBorder).autocorrectionDisabled()
-                Button(state.t("预览导入", "Review import")) { act("import", json); json = "" }
-                    .disabled(json.isEmpty || json.utf8.count > 16384)
-            } else {
+        }
+        if state.syncSignedIn == true {
+            card(state.t("云同步", "Cloud sync")) {
+                Text(state.t("同步语言、外观、终端显示和默认视图。配对与主机信息留在本机。",
+                             "Sync language, appearance, terminal display and default view. Pairing and hosts stay local."))
+                    .stoatFont(14).foregroundStyle(Ink.muted)
+                if version > 0 { Text(state.t("当前版本  ", "Current version  ") + String(version)).stoatFont() }
+                if preview.isEmpty {
+                    Button(state.t("下载并预览", "Download and review")) { act("download") }
+                        .buttonStyle(.borderedProminent).disabled(status == "busy")
+                    if state.syncReady == true {
+                        Button(state.t("上传本机设置", "Upload local settings")) { act("upload") }
+                            .disabled(status == "busy")
+                    }
+                }
+            }
+        }
+        if !message.isEmpty { Text(message).stoatFont(14) }
+        if !preview.isEmpty {
+            card(status == "export" ? state.t("本机设置", "Local settings") : state.t("待应用设置", "Review settings")) {
                 Text(preview).font(.system(size: 13, design: .monospaced)).textSelection(.enabled)
                 if status == "export" {
                     Button(state.t("复制 JSON", "Copy JSON")) { UIPasteboard.general.string = preview }
@@ -450,12 +561,14 @@ private struct SyncSettings: View {
                 }
                 Button(state.t("关闭", "Close")) { act("cancel") }
             }
+        } else if status != "busy" && (state.syncLogin ?? "").isEmpty {
+            card(state.t("本地配置", "Local settings")) {
+                Button(state.t("导出 JSON", "Export JSON")) { act("export") }
+                TextField(state.t("粘贴设置 JSON", "Paste settings JSON"), text: $json, axis: .vertical)
+                    .lineLimit(1...4).textFieldStyle(.roundedBorder).autocorrectionDisabled()
+                Button(state.t("预览导入", "Review import")) { act("import", json); json = "" }
+                    .disabled(json.isEmpty || json.utf8.count > 16384)
+            }
         }
-        .onChange(of: state.syncLogin) { _, link in
-            if let link, link.hasPrefix("https://api.stoatade.com/login?request="), let url = URL(string: link) { openURL(url) }
-        }
-        .buttonStyle(.bordered).disabled(status == "busy")
-        .padding(Spacing.settingsInset).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Ink.soft, in: .rect(cornerRadius: 12))
     }
 }

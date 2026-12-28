@@ -8,8 +8,6 @@ use zeroize::Zeroizing;
 
 #[derive(Default)]
 pub(super) struct Sync {
-    account: Option<std::sync::Arc<cloud::Account>>,
-    login: Option<cloud::Login>,
     remote_keys: stoat_link::preferences::Shortcuts,
     job: Option<Job>,
     preview: Option<(Shared, Option<u64>)>,
@@ -41,40 +39,53 @@ impl Preferences {
     }
 }
 impl Mobile {
-    pub(super) fn sync_command(&mut self, action: &str, value: Zeroizing<String>) {
-        if action == "logout" {
-            if let Some(account) = self.sync.account.take() {
-                account.logout();
+    // Dropping the receiver never replays a write. Ignore late results for
+    // the old account and invalidate its version before another login.
+    fn clear_cloud(&mut self) {
+        self.sync = Sync::default();
+        self.data.sync_ready = false;
+        self.data.sync_version = 0;
+        self.data.sync_preview.clear();
+        self.data.sync_status.clear();
+    }
+
+    pub(super) fn account_complete(&mut self, id: u64, ok: bool, bytes: &[u8]) {
+        if let Some(logged_in) = self.account.complete(id, ok, bytes) {
+            self.changed();
+            if logged_in
+                && self.sync.job.is_none()
+                && self.data.sync_preview.is_empty()
+                && !self.data.sync_ready
+            {
+                self.sync_command("download", Zeroizing::default());
             }
-            self.sync = Sync::default();
-            self.data.sync_login.clear();
-            self.data.sync_check.clear();
-            self.data.sync_signed_in = false;
-            self.data.sync_ready = false;
-            self.data.sync_version = 0;
-            self.data.sync_preview.clear();
-            self.data.sync_status.clear();
+        }
+    }
+
+    pub(super) fn sync_command(&mut self, action: &str, value: Zeroizing<String>) {
+        if self.account.account().is_some_and(|a| !a.is_active()) {
+            self.account.expire();
+            self.clear_cloud();
             self.changed();
             return;
         }
-        if self.sync.job.is_some() || self.sync.login.is_some() {
+        if self.account.command(action) {
+            if matches!(
+                action,
+                "logout" | "login" | "cancel_login" | "remove_account"
+            ) || self.account.account().is_none()
+            {
+                self.clear_cloud();
+            }
+            self.changed();
+            return;
+        }
+        if self.sync.job.is_some() || self.account.login().is_some() {
             return;
         }
         self.changed();
         let request = match action {
-            "login" if self.sync.account.is_none() => {
-                match cloud::Login::begin() {
-                    Ok(login) => {
-                        self.data.sync_login = login.url.clone();
-                        self.data.sync_check = login.check.clone();
-                        self.sync.login = Some(login);
-                        self.data.sync_status = "login".into();
-                    }
-                    Err(e) => self.data.sync_status = e.status().into(),
-                }
-                return;
-            }
-            "download" if self.sync.account.is_some() => Action::Download,
+            "download" if self.account.account().is_some() => Action::Download,
             "upload" if self.data.sync_ready && self.sync.preview.is_none() => {
                 let mut prefs = self.local.prefs.shared();
                 prefs.shortcuts = self.sync.remote_keys.clone();
@@ -121,7 +132,7 @@ impl Mobile {
         };
         self.data.sync_preview.clear();
         self.sync.preview = None;
-        let Some(account) = &self.sync.account else {
+        let Some(account) = self.account.account() else {
             return;
         };
         match start(account, request) {
@@ -129,23 +140,20 @@ impl Mobile {
                 self.sync.job = Some(job);
                 self.data.sync_status = "busy".into();
             }
+            Err(cloud::Error::Code) => {
+                self.account.expire();
+                self.clear_cloud();
+            }
             Err(e) => self.data.sync_status = e.status().into(),
         }
     }
     pub(super) fn sync_poll(&mut self) {
-        if let Some(reply) = self.sync.login.as_ref().and_then(cloud::Login::poll) {
-            self.sync.login = None;
-            self.data.sync_login.clear();
-            self.data.sync_check.clear();
-            self.changed();
-            match reply {
-                Ok(account) => {
-                    self.sync.account = Some(account);
-                    self.data.sync_signed_in = true;
-                    self.sync_command("download", Zeroizing::default());
-                }
-                Err(e) => self.data.sync_status = e.status().into(),
+        let was_signed_in = self.account.account().is_some();
+        if self.account.poll() {
+            if was_signed_in && self.account.account().is_none() {
+                self.clear_cloud();
             }
+            self.changed();
         }
         let Some(job) = &self.sync.job else { return };
         let status = match job.try_recv() {
@@ -168,11 +176,10 @@ impl Mobile {
                 "missing"
             }
             Ok(Err(cloud::Error::Code)) => {
-                self.sync.account = None;
-                self.data.sync_signed_in = false;
-                self.data.sync_ready = false;
-                self.data.sync_version = 0;
-                "code"
+                self.account.expire();
+                self.clear_cloud();
+                self.changed();
+                return;
             }
             Ok(Err(e)) => e.status(),
             Err(std::sync::mpsc::TryRecvError::Empty) => return,

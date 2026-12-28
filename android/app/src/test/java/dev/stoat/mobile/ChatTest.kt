@@ -105,4 +105,16 @@ class ChatTest {
         assertEquals("", w.newSessionHost(null))
         assertEquals("remote", w.copy(hosts = listOf(local)).newSessionHost("remote"))
     }
+
+    @Test
+    fun onlyTheOfficialSignInChallengeOpensInTheBrowser() {
+        val code = "a0".repeat(32)
+        val url = "https://api.stoatade.com/login?request=$code"
+        assertTrue(validSignInURL(url))
+        assertFalse(validSignInURL(url.dropLast(1)))
+        assertFalse(validSignInURL(url.replace("https://", "http://")))
+        assertFalse(validSignInURL(url.replace("/login", ".example.org/login")))
+        assertFalse(validSignInURL("$url&next=private"))
+        assertFalse(validSignInURL(url.replace(code, "1".repeat(63) + "X")))
+    }
 }

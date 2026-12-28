@@ -46,11 +46,15 @@ final class WorkspaceTests: XCTestCase {
         let settings = app.buttons["workspace.settings"]
         XCTAssertTrue(settings.waitForExistence(timeout: 8))
         settings.tap()
-        for section in ["general", "appearance", "terminal", "agents", "connection"] {
+        for section in ["general", "appearance", "terminal", "agents", "connection", "sync"] {
             let category = app.buttons["settings." + section]
             XCTAssertTrue(category.waitForExistence(timeout: 5))
             category.tap()
             XCTAssertTrue(app.staticTexts["settings.title." + section].waitForExistence(timeout: 5))
+            if section == "sync" {
+                XCTAssertTrue(app.buttons["account.login"].waitForExistence(timeout: 5))
+                XCTAssertTrue(app.buttons["Export JSON"].waitForExistence(timeout: 5))
+            }
             if section == "terminal" {
                 XCTAssertTrue(app.buttons["terminal.cursor"].waitForExistence(timeout: 4))
                 app.buttons["terminal.cursor"].tap()

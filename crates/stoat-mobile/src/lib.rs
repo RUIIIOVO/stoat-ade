@@ -1,6 +1,7 @@
 //! Native mobile shells exchange UTF-8 JSON with this shared Rust controller.
 //! Polling drives refresh only while a shell is in the foreground. All remote
 //! work, including initial authorization, runs outside the caller's thread.
+mod account;
 mod delivery;
 mod ffi;
 pub mod model;
@@ -76,6 +77,7 @@ fn as_entry(item: stoat_link::Entry) -> Entry {
 }
 
 pub struct Mobile {
+    account: account::Session,
     sync: sync::Sync,
     name: String,
     chinese: bool,
@@ -110,6 +112,7 @@ pub struct Mobile {
 
 impl Mobile {
     pub fn new(dir: PathBuf, name: &str) -> Self {
+        let account = account::Session::new(&dir);
         let (store, mut local) = Store::load(dir);
         local.recover_submissions();
         if !local.prefs.restore {
@@ -136,6 +139,7 @@ impl Mobile {
         Self {
             name,
             chinese: true,
+            account,
             sync: Default::default(),
             pending_relay: None,
             relay_config: None,
@@ -251,12 +255,19 @@ impl Mobile {
             self.changed();
         }
         if revision == Some(self.data.revision)
+            && self.account.request().is_none()
             && self.data.secret.is_empty()
             && !self.data.forget_secret
             && self.data.confirm_close.is_empty()
         {
             return r#"{"unchanged":true}"#.into();
         }
+        self.data.account = self.account.view(self.chinese_ui());
+        self.data.account_vault = self.account.request();
+        self.data.sync_signed_in = self.account.account().is_some();
+        let login = self.account.login();
+        self.data.sync_login = login.map(|l| l.url.clone()).unwrap_or_default();
+        self.data.sync_check = login.map(|l| l.check.clone()).unwrap_or_default();
         self.data.prefs = self.local.prefs.clone();
         self.data.sessions = self.filtered();
         self.data.delivery = self.review().cloned();
@@ -323,15 +334,11 @@ impl Mobile {
         self.store.changed(&self.local);
         self.changed();
     }
+    fn chinese_ui(&self) -> bool {
+        self.local.prefs.language == "zh" || self.local.prefs.language == "auto" && self.chinese
+    }
     fn error(&mut self, zh: &str, en: &str) {
-        self.data.error = if self.local.prefs.language == "en"
-            || (self.local.prefs.language == "auto" && !self.chinese)
-        {
-            en
-        } else {
-            zh
-        }
-        .to_owned();
+        self.data.error = if self.chinese_ui() { zh } else { en }.to_owned();
         self.changed();
     }
     fn queue(&mut self, tag: Task, req: Request) -> bool {
@@ -429,11 +436,8 @@ impl Mobile {
             connection: if revoked { "revoked" } else { "unpaired" }.into(),
             cursor: -1,
             forget_secret: true,
-            sync_signed_in: self.data.sync_signed_in,
             sync_status: std::mem::take(&mut self.data.sync_status),
             sync_preview: std::mem::take(&mut self.data.sync_preview),
-            sync_login: std::mem::take(&mut self.data.sync_login),
-            sync_check: std::mem::take(&mut self.data.sync_check),
             sync_version: self.data.sync_version,
             sync_ready: self.data.sync_ready,
             revision: self.data.revision,
