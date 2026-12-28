@@ -3,6 +3,7 @@
 use crate::preferences::Preferences;
 use ring::aead::{Aad, Nonce};
 use std::{sync::mpsc, time::Duration};
+pub mod history;
 mod linking;
 mod session;
 pub use linking::{LINK_URL, LinkEvent, ProviderLink};
