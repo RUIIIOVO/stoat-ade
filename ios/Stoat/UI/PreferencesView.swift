@@ -539,25 +539,10 @@ private struct AccountCard: View {
 private struct SyncSettings: View {
     @EnvironmentObject private var store: MobileStore
     private var state: MobileState { store.state }
-    private var version: UInt64 { state.syncVersion ?? 0 }
     private var status: String { state.syncStatus ?? "" }
-    private var preview: String { state.syncPreview ?? "" }
 
     private func act(_ action: String, _ value: String = "") {
         store.call("sync_settings", ["action": action, "value": value])
-    }
-
-    private var message: String {
-        switch status {
-        case "busy": state.t("正在同步…", "Syncing…")
-        case "uploaded": state.t("已上传加密配置", "Encrypted settings uploaded")
-        case "applied": state.t("设置已应用", "Settings applied")
-        case "conflict": state.t("云端已更新，请下载后核对。", "Cloud copy changed. Download to review.")
-        case "missing": state.t("云端暂无配置。", "No cloud copy yet.")
-        case "invalid": state.t("配置无效或版本不兼容。", "Invalid or incompatible settings.")
-        case "offline", "limited": state.t("同步服务暂时不可用，请稍后重试。", "Sync unavailable. Try again later.")
-        default: ""
-        }
     }
 
     private func card(_ title: String, @ViewBuilder _ body: () -> some View) -> some View {
@@ -576,34 +561,18 @@ private struct SyncSettings: View {
                 AccountCard(state: state, info: info) { act($0) }
             }
         }
-        if state.syncSignedIn == true {
-            card(state.t("云同步", "Cloud sync")) {
-                Text(state.t("同步语言、外观、终端显示和默认视图。配对与主机信息留在本机。",
-                             "Sync language, appearance, terminal display and default view. Pairing and hosts stay local."))
-                    .stoatFont(14).foregroundStyle(Ink.muted)
-                if version > 0 { Text(state.t("当前版本  ", "Current version  ") + String(version)).stoatFont() }
-                if preview.isEmpty {
-                    Button(state.t("下载并预览", "Download and review")) { act("download") }
-                        .buttonStyle(.borderedProminent).disabled(status == "busy")
-                    if state.syncReady == true {
-                        Button(state.t("上传本机设置", "Upload local settings")) { act("upload") }
-                            .disabled(status == "busy")
-                    }
-                }
-            }
+        card(state.t("云同步", "Cloud sync")) {
+            CloudSyncCard()
         }
-        if !message.isEmpty { Text(message).stoatFont(14) }
-        if status == "preview" && !preview.isEmpty {
-            card(state.t("待应用设置", "Review settings")) {
-                Text(preview).font(.system(size: 13, design: .monospaced)).textSelection(.enabled)
-                Button(state.t("替换本机偏好", "Replace local preferences")) { act("apply") }
-                Button(state.t("保留本机设置", "Keep local settings")) { act("keep") }
-                Button(state.t("关闭", "Close")) { act("cancel") }
+        card(state.t("本地备份", "Local backup")) {
+            if status == "invalid" {
+                Text(state.t("配置无效或版本不兼容。", "Invalid or incompatible settings."))
+                    .stoatFont(14).foregroundStyle(Ink.error)
+            } else if status == "applied" {
+                Text(state.t("本机设置已更新。", "Local settings updated."))
+                    .stoatFont(14).foregroundStyle(Ink.positive)
             }
-        } else if status != "busy" && (state.syncLogin ?? "").isEmpty {
-            card(state.t("本地配置", "Local settings")) {
-                SettingsFiles(state: state, act: act)
-            }
+            SettingsFiles(state: state, act: act).disabled(state.cloud?.blocksFile == true)
         }
     }
 }

@@ -1,39 +1,51 @@
 //! Local JSON operations never open a cloud session or replace a device's
 //! account, pairing or platform-specific shortcuts.
-use super::{Mobile, Shared};
+use super::{Device, Mobile, Shared, presentation};
 
 impl Mobile {
     pub(super) fn showing_local_file(&self) -> bool {
         matches!(
             self.data.sync_status.as_str(),
-            "import" | "export" | "save_failed"
+            "selecting" | "import" | "export" | "save_failed"
         )
     }
 
     pub(super) fn local_file_command(&mut self, action: &str, value: &str) -> bool {
         let local = self.showing_local_file();
         match action {
-            "import" | "export" => {
-                // The file picker can return after a background sync completed.
-                // Never replace a pending review with a different document.
-                if self.sync.job.is_some() || !self.data.sync_preview.is_empty() {
+            "cancel_selection" => {
+                if self.data.sync_status != "selecting" {
+                    return true;
+                }
+                self.data.sync_status.clear();
+            }
+            "select_file" | "import" | "export" => {
+                // Suspend sync before the system picker backgrounds us. Its
+                // returning foreground event can precede the file contents.
+                if self.sync.blocks_file() || !self.data.sync_preview.is_empty() {
                     self.error(
                         "请先完成当前设置操作，再选择文件。",
                         "Finish reviewing the current settings and choose the file again.",
                     );
                     return true;
                 }
-                if action == "export" {
+                if action == "select_file" {
+                    self.data.sync_status = "selecting".into();
+                } else if action == "export" {
                     self.data.sync_status = "export".into();
                     self.data.sync_preview = self.local.prefs.shared().json();
-                } else if let Some(prefs) = Shared::parse(value.as_bytes()).and_then(|file| {
-                    stoat_link::sync::Device::mobile()
-                        .import(&self.local.prefs.shared(), &file, false)?
-                        .candidate()
-                        .cloned()
-                }) {
-                    self.data.sync_preview = summary(&prefs, self.chinese_ui());
-                    self.sync.preview = Some((prefs, None));
+                } else if let Some((prefs, summary)) =
+                    Shared::parse(value.as_bytes()).and_then(|file| {
+                        let import =
+                            Device::mobile().import(&self.local.prefs.shared(), &file, false)?;
+                        Some((
+                            import.candidate()?.clone(),
+                            presentation::file_summary(&import.changes, self.chinese_ui()),
+                        ))
+                    })
+                {
+                    self.data.sync_preview = summary;
+                    self.sync.file = Some(prefs);
                     self.data.sync_status = "import".into();
                 } else {
                     self.data.sync_status = "invalid".into();
@@ -43,9 +55,23 @@ impl Mobile {
                 return true;
             }
             "apply_file" => {
-                let Some((prefs, None)) = &self.sync.preview else {
+                let Some(prefs) = &self.sync.file else {
                     return true;
                 };
+                let Some(review) =
+                    Device::mobile().import(&self.local.prefs.shared(), prefs, false)
+                else {
+                    return true;
+                };
+                let summary = presentation::file_summary(&review.changes, self.chinese_ui());
+                if summary != self.data.sync_preview {
+                    self.data.sync_preview = summary;
+                    self.error(
+                        "本机偏好已更改，请重新核对。",
+                        "Local settings changed. Review them again.",
+                    );
+                    return true;
+                }
                 let old = self.local.prefs.clone();
                 self.local.prefs.apply_shared(prefs.clone());
                 // Persist on the serial native worker before reporting success.
@@ -53,13 +79,13 @@ impl Mobile {
                     self.local.prefs = old;
                     self.data.sync_status = "save_failed".into();
                 } else {
-                    self.sync.preview = None;
+                    self.sync.file = None;
                     self.data.sync_preview.clear();
                     self.data.sync_status = "applied".into();
                 }
             }
             "cancel_file" => {
-                self.sync.preview = None;
+                self.sync.file = None;
                 self.data.sync_preview.clear();
                 self.data.sync_status.clear();
             }
@@ -71,50 +97,6 @@ impl Mobile {
         self.changed();
         true
     }
-}
-
-// Include every value that will change, in the current UI language, and no
-// untrusted filenames, raw JSON, shortcut identifiers or unknown fields.
-fn summary(p: &Shared, zh: bool) -> String {
-    let t = |ch, en| if zh { ch } else { en };
-    let automatic = t("跟随系统", "System");
-    let language = match p.language.as_str() {
-        "zh" => "简体中文",
-        "en" => "English",
-        _ => automatic,
-    };
-    let theme = match p.theme.as_str() {
-        "dark" => t("深色", "Dark"),
-        "light" => t("浅色", "Light"),
-        _ => automatic,
-    };
-    let cursor = match p.cursor.as_str() {
-        "bar" => t("竖线", "Bar"),
-        "underline" => t("下划线", "Underline"),
-        _ => t("方块", "Block"),
-    };
-    let ligatures = if p.ligatures {
-        t("开启", "On")
-    } else {
-        t("关闭", "Off")
-    };
-    let view = if p.start_terminal {
-        t("终端", "Terminal")
-    } else {
-        t("图形对话", "Chat")
-    };
-    [
-        (t("语言", "Language"), language.to_owned()),
-        (t("主题", "Theme"), theme.to_owned()),
-        (t("对话字号", "Chat size"), p.chat_size.to_string()),
-        (t("终端字号", "Terminal size"), p.terminal_size.to_string()),
-        (t("行高", "Line height"), p.line_height.to_string()),
-        (t("光标", "Cursor"), cursor.to_owned()),
-        (t("连字", "Ligatures"), ligatures.to_owned()),
-        (t("默认视图", "Default view"), view.to_owned()),
-    ]
-    .map(|(key, value)| format!("{key}  ·  {value}"))
-    .join("\n")
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -146,10 +128,6 @@ mod tests {
             .insert("not-exported-host".into(), "pi".into());
         app.local.prefs.confirm = false;
         app.local.panes.entry("local".into()).or_default().draft = "not-exported-draft".into();
-        app.sync
-            .remote_keys
-            .insert("windows".into(), Default::default());
-        app.data.sync_version = 9;
         let original = app.local.prefs.clone();
         let file = desktop_file().to_string();
         let response = command(&mut app, "import", &file);
@@ -167,8 +145,7 @@ mod tests {
         assert_eq!(app.local.prefs, original);
         let result = command(&mut app, "apply_file", review);
         assert_eq!(result["sync_status"], "applied");
-        assert_eq!(app.data.sync_version, 9);
-        assert!(app.sync.remote_keys.contains_key("windows"));
+        assert!(app.local.sync.is_none());
         let new = app.local.prefs.clone();
         assert!(!new.confirm);
         assert_eq!(new.default_agents, original.default_agents);
@@ -187,20 +164,24 @@ mod tests {
     }
 
     #[test]
-    fn a_late_file_selection_cannot_replace_or_apply_a_cloud_review() {
+    fn changing_settings_while_a_file_is_open_requires_fresh_consent() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = Mobile::new(dir.path().into(), "Mock");
-        let original = app.local.prefs.clone();
-        app.sync.preview = Some((original.shared(), Some(8)));
-        app.data.sync_status = "preview".into();
-        app.data.sync_preview = original.shared().json();
-        let incoming = desktop_file().to_string();
-        let result = command(&mut app, "import", &incoming);
-        assert_eq!(result["sync_preview"], original.shared().json());
-        assert!(!result["error"].as_str().unwrap().is_empty());
-        command(&mut app, "apply_file", &incoming);
-        assert_eq!(app.local.prefs, original);
-        assert_eq!(app.sync.preview.as_ref().unwrap().1, Some(8));
+        let file = desktop_file().to_string();
+        let first = command(&mut app, "import", &file)["sync_preview"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(first.contains("→"));
+        app.local.prefs.chat_size = 23;
+        let stale = command(&mut app, "apply_file", &first);
+        assert_eq!(app.local.prefs.chat_size, 23);
+        assert_ne!(stale["sync_preview"], first);
+        assert_eq!(stale["sync_status"], "import");
+        let latest = stale["sync_preview"].as_str().unwrap();
+        assert!(latest.contains("23"));
+        command(&mut app, "apply_file", latest);
+        assert_eq!(app.local.prefs.chat_size, 18);
     }
 
     #[test]
@@ -231,7 +212,25 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"corrupt");
     }
     #[test]
-    fn a_late_cloud_action_or_reply_cannot_apply_or_replace_a_local_preview() {
+    fn returning_from_the_file_picker_keeps_cloud_paused_until_a_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = Mobile::new(dir.path().into(), "Mock");
+        command(&mut app, "select_file", "");
+        assert!(app.showing_local_file());
+        app.sync_foreground(false);
+        app.sync_foreground(true);
+        assert!(app.showing_local_file());
+        command(&mut app, "cancel_selection", "");
+        assert!(!app.showing_local_file());
+        command(&mut app, "select_file", "");
+        command(&mut app, "import", &desktop_file().to_string());
+        command(&mut app, "cancel_selection", "");
+        assert_eq!(app.data.sync_status, "import");
+        assert!(app.sync.file.is_some());
+    }
+
+    #[test]
+    fn a_late_cloud_action_cannot_apply_or_replace_a_local_preview() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = Mobile::new(dir.path().into(), "Mock");
         let original = app.local.prefs.clone();
@@ -243,14 +242,9 @@ mod tests {
             assert_eq!(app.data.sync_preview, review);
             assert_eq!(app.local.prefs, original);
         }
-        let (reply, receiver) = std::sync::mpsc::channel();
-        app.sync.job = Some(receiver);
-        reply
-            .send(Ok(stoat_link::cloud::Reply {
-                revision: 12,
-                preferences: Some(original.shared()),
-            }))
-            .unwrap();
+        command(&mut app, "cancel_file", "stale");
+        app.sync_foreground(false);
+        app.sync_foreground(true);
         app.sync_poll();
         assert_eq!(app.data.sync_status, "import");
         assert_eq!(app.data.sync_preview, review);

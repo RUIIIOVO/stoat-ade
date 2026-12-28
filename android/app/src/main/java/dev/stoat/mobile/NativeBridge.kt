@@ -148,6 +148,7 @@ internal data class AccountInfo(
     val status: String = "guest",
     val message: String = "",
     val busy: Boolean = false,
+    val retry: Boolean = false,
     val canLogin: Boolean = false,
     val canRetry: Boolean = false,
     val canLogout: Boolean = false,
@@ -168,6 +169,7 @@ internal data class AccountInfo(
                 status = json.optString("status", "guest"),
                 message = json.optString("message"),
                 busy = json.optBoolean("busy"),
+                retry = json.optBoolean("retry"),
                 canLogin = json.optBoolean("can_login"),
                 canRetry = json.optBoolean("can_retry"),
                 canLogout = json.optBoolean("can_logout"),
@@ -212,11 +214,10 @@ internal data class Workspace(
     val hosts: List<Host> = emptyList(),
     val prefs: Preferences = Preferences(),
     val account: AccountInfo = AccountInfo(),
-    val syncVersion: Long = 0,
+    val cloud: SyncState? = null,
     val syncCheck: String = "",
     val syncLogin: String = "",
     val syncSignedIn: Boolean = false,
-    val syncReady: Boolean = false,
     val syncStatus: String = "",
     val syncPreview: String = "",
     val revision: Long = 0,
@@ -373,11 +374,10 @@ internal data class Workspace(
                             .orEmpty(),
                     ),
                 account = AccountInfo.read(json.optJSONObject("account")),
-                syncVersion = json.optLong("sync_version"),
+                cloud = json.optJSONObject("cloud")?.let { SyncState.read(it) },
                 syncCheck = json.optString("sync_check"),
                 syncLogin = json.optString("sync_login"),
                 syncSignedIn = json.optBoolean("sync_signed_in"),
-                syncReady = json.optBoolean("sync_ready"),
                 syncStatus = json.optString("sync_status"),
                 syncPreview = json.optString("sync_preview"),
                 revision = json.getLong("revision"),
@@ -386,7 +386,7 @@ internal data class Workspace(
     }
 }
 
-private inline fun <T> JSONArray.objects(read: (JSONObject) -> T): List<T> =
+internal inline fun <T> JSONArray.objects(read: (JSONObject) -> T): List<T> =
     List(length()) { read(getJSONObject(it)) }
 
 internal fun program(kind: String): String =

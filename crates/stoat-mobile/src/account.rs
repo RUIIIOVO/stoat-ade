@@ -84,6 +84,20 @@ impl Session {
         }
     }
 
+    // Keep the saved baseline when offline or when a locked vault prevents
+    // restoring this login. It is only usable after the server checks it.
+    pub fn discard_sync_record(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Guest(_)
+                | Phase::Replace(..)
+                | Phase::Revoke(..)
+                | Phase::Pending(..)
+                | Phase::Clear(_)
+                | Phase::ClearFailed(_)
+        )
+    }
+
     pub fn login(&self) -> Option<&Login> {
         match &self.phase {
             Phase::Browser(login) => Some(login),

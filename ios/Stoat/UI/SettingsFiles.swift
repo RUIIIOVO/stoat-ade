@@ -113,22 +113,25 @@ struct SettingsFiles: View {
             }
             if !notice.isEmpty { Text(notice).stoatFont(14).foregroundStyle(failed ? Ink.error : Ink.positive) }
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.json], allowsMultipleSelection: false) { result in
             reading = Task { @MainActor in
                 defer { reading = nil }
                 do {
-                    let url = try result.get()
+                    guard let url = try result.get().first else { throw SettingsFile.Failure.invalid }
                     let value = try await Task.detached(priority: .userInitiated) {
                         try SettingsFile.read(url)
                     }.value
                     guard !Task.isCancelled else { return }
                     review(value)
                 } catch {
+                    act("cancel_selection", "")
                     guard !Task.isCancelled, (error as NSError).code != NSUserCancelledError else { return }
                     report(state.t("无法读取。请选择不超过 16 KiB 的 UTF-8 JSON 文件。",
                                    "Choose a readable UTF-8 JSON file up to 16 KiB."), error: true)
                 }
             }
+        } onCancellation: {
+            act("cancel_selection", "")
         }
         .fileExporter(isPresented: $exporting, item: export, contentTypes: [.json], defaultFilename: "stoat-settings") { result in
             switch result {
@@ -140,7 +143,10 @@ struct SettingsFiles: View {
                 }
             }
         }
-        .onDisappear { reading?.cancel(); pasted = "" }
+        .onDisappear {
+            if reading != nil { reading?.cancel(); act("cancel_selection", "") }
+            pasted = ""
+        }
     }
 
     private var note: some View {
@@ -150,7 +156,7 @@ struct SettingsFiles: View {
     }
 
     @ViewBuilder private var chooseActions: some View {
-        Button(state.t("导入文件", "Import file")) { report(""); importing = true }
+        Button(state.t("导入文件", "Import file")) { report(""); act("select_file", ""); importing = true }
             .accessibilityIdentifier("settings.file.import")
         Button(state.t("导出 JSON", "Export JSON")) { report(""); pasted = ""; act("export", "") }
     }

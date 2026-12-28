@@ -28,6 +28,7 @@
 		747E5441D327FF680FC16ECE /* LICENSE-JetBrainsMono.txt in Resources */ = {isa = PBXBuildFile; fileRef = A4404022968F79D08C469A59 /* LICENSE-JetBrainsMono.txt */; };
 		7576E531E224D2CEE244B6DA /* LICENSE-Kubai.txt in Resources */ = {isa = PBXBuildFile; fileRef = 22CF8ADFB8C710CE64EC58F4 /* LICENSE-Kubai.txt */; };
 		7D3E11B8E33F2EB39740F72F /* SettingsFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2638646732CC8B8D75230D04 /* SettingsFiles.swift */; };
+		83653D11C567A8AA96E41875 /* CloudSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC464E443B9AF93E022CA921 /* CloudSync.swift */; };
 		9C4F4637875F263AFCAC463B /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = F4D6401A062FD18A738381BD /* InfoPlist.strings */; };
 		9DE7FFFA8B89B944DAE274AB /* Spacing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02BE672B6580FB9405AEDED8 /* Spacing.swift */; };
 		9E4CF67704C51C1C3E4208D1 /* TerminalKeyboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AD2DB80D9D1AE1AE024A95E /* TerminalKeyboard.swift */; };
@@ -37,6 +38,7 @@
 		C0DE9D2A645E6F980A11EC94 /* LICENSE-Pi.txt in Resources */ = {isa = PBXBuildFile; fileRef = 4BE2A57C6CD4CECC41732A11 /* LICENSE-Pi.txt */; };
 		C169407586DDDABB39C33D22 /* ConnectComputer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3CA4283B89E788B75D3E1005 /* ConnectComputer.swift */; };
 		C37E87E3A8A45BEA8EF0989F /* Sessions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37C9041971D6F8C059B5ED2C /* Sessions.swift */; };
+		CA4F92F17A9393D41DE246FA /* SyncState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4BD847ED25B4EBBA4E02F1C3 /* SyncState.swift */; };
 		F236B3A8638D0786307F6FC2 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = 44AED76F96DA71D3EBC7CDC2 /* Localizable.strings */; };
 		F27F0EE6B487C227D913BF7D /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5C79FE9E9CF2DF5B1082ACD /* Theme.swift */; };
 		FBA5CDD6286FDF033C1BB70E /* PlatformTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD81669B36AFF8571F2AFF88 /* PlatformTests.swift */; };
@@ -74,6 +76,7 @@
 		3CA4283B89E788B75D3E1005 /* ConnectComputer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectComputer.swift; sourceTree = "<group>"; };
 		44AED76F96DA71D3EBC7CDC2 /* Localizable.strings */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = Localizable.strings; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		481F113BC66CFBB987A8EFD4 /* LICENSE-AgentsMD.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "LICENSE-AgentsMD.txt"; sourceTree = "<group>"; };
+		4BD847ED25B4EBBA4E02F1C3 /* SyncState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncState.swift; sourceTree = "<group>"; };
 		4BE2A57C6CD4CECC41732A11 /* LICENSE-Pi.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "LICENSE-Pi.txt"; sourceTree = "<group>"; };
 		521FAC66AAE92D0CD1A71E99 /* ChatMarkdown.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatMarkdown.swift; sourceTree = "<group>"; };
 		5F71BDF111002D9FB8AF395B /* LinkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkTests.swift; sourceTree = "<group>"; };
@@ -93,6 +96,7 @@
 		CD81669B36AFF8571F2AFF88 /* PlatformTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlatformTests.swift; sourceTree = "<group>"; };
 		D97EBABC896C5184C88FC374 /* RelayControl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayControl.swift; sourceTree = "<group>"; };
 		DA91B351A43C5FAE068CA703 /* ScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScannerView.swift; sourceTree = "<group>"; };
+		DC464E443B9AF93E022CA921 /* CloudSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudSync.swift; sourceTree = "<group>"; };
 		E121A4FCF779762010B30E81 /* Stoat.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Stoat.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		EA35BB39DCFDC8F1CA44C6D5 /* PreferencesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreferencesView.swift; sourceTree = "<group>"; };
 		ED2E75C2B708E90F3EA3AB5A /* StoatUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = StoatUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -108,6 +112,7 @@
 				8ED18BD8F98298B05D419D12 /* PairingKey.swift */,
 				D97EBABC896C5184C88FC374 /* RelayControl.swift */,
 				DA91B351A43C5FAE068CA703 /* ScannerView.swift */,
+				4BD847ED25B4EBBA4E02F1C3 /* SyncState.swift */,
 				8AD2DB80D9D1AE1AE024A95E /* TerminalKeyboard.swift */,
 				A56BFFFEFF40F4B8A6D46CE9 /* TerminalText.swift */,
 			);
@@ -189,6 +194,7 @@
 			children = (
 				521FAC66AAE92D0CD1A71E99 /* ChatMarkdown.swift */,
 				CA4F1137348EA25A1EF782DE /* ChatView.swift */,
+				DC464E443B9AF93E022CA921 /* CloudSync.swift */,
 				3CA4283B89E788B75D3E1005 /* ConnectComputer.swift */,
 				AD1C66074599706A17C960C1 /* OpenWorkspace.swift */,
 				6C1B11169A7112845C915D9B /* PaneMenu.swift */,
@@ -386,6 +392,7 @@
 				1B8E02D89C9D4B527D652E63 /* ChatDocument.swift in Sources */,
 				01E845E42F9F96F4FC3675F9 /* ChatMarkdown.swift in Sources */,
 				3B2857E717A3E6F5C14A3CEF /* ChatView.swift in Sources */,
+				83653D11C567A8AA96E41875 /* CloudSync.swift in Sources */,
 				C169407586DDDABB39C33D22 /* ConnectComputer.swift in Sources */,
 				BA8F39C0D4D5605431A6B482 /* MobileStore.swift in Sources */,
 				9F6E23FD91F72615CE5011B6 /* OpenWorkspace.swift in Sources */,
@@ -398,6 +405,7 @@
 				7D3E11B8E33F2EB39740F72F /* SettingsFiles.swift in Sources */,
 				9DE7FFFA8B89B944DAE274AB /* Spacing.swift in Sources */,
 				3A278E6BECC302DCA4E69877 /* StoatApp.swift in Sources */,
+				CA4F92F17A9393D41DE246FA /* SyncState.swift in Sources */,
 				9E4CF67704C51C1C3E4208D1 /* TerminalKeyboard.swift in Sources */,
 				2581A66EBA1ABA989AD2D9A9 /* TerminalText.swift in Sources */,
 				6505E1AA54E8EB9061EFB9B9 /* TerminalView.swift in Sources */,

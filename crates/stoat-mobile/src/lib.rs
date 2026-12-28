@@ -140,7 +140,7 @@ impl Mobile {
             name,
             chinese: true,
             account,
-            sync: Default::default(),
+            sync: sync::Sync::new(local.sync.clone()),
             pending_relay: None,
             relay_config: None,
             worker: None,
@@ -265,6 +265,10 @@ impl Mobile {
         self.data.account = self.account.view(self.chinese_ui());
         self.data.account_vault = self.account.request();
         self.data.sync_signed_in = self.account.account().is_some();
+        self.data.cloud = self
+            .data
+            .sync_signed_in
+            .then(|| self.sync.view(self.chinese_ui()));
         let login = self.account.login();
         self.data.sync_login = login.map(|l| l.url.clone()).unwrap_or_default();
         self.data.sync_check = login.map(|l| l.check.clone()).unwrap_or_default();
@@ -438,8 +442,6 @@ impl Mobile {
             forget_secret: true,
             sync_status: std::mem::take(&mut self.data.sync_status),
             sync_preview: std::mem::take(&mut self.data.sync_preview),
-            sync_version: self.data.sync_version,
-            sync_ready: self.data.sync_ready,
             revision: self.data.revision,
             ..Default::default()
         };
@@ -1081,6 +1083,8 @@ impl Mobile {
         match cmd {
             Poll => (),
             ReviewDraft { id, discard } => self.review_draft(id, discard),
+            SyncForeground { active } => self.sync_foreground(active),
+            SyncCloud { epoch, request } => self.cloud_command(epoch, request),
             SyncSettings { action, value } => self.sync_command(&action, Zeroizing::new(value)),
             Locale { language } => {
                 self.chinese = language.to_lowercase().starts_with("zh");

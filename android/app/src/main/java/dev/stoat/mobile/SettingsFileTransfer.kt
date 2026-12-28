@@ -107,13 +107,18 @@ internal class SettingsFileTransfer(
         }
     }
 
-    fun read(uri: Uri) = transfer(Status.ReadError) {
-        val json = withContext(Dispatchers.IO) {
-            require(uri.scheme == ContentResolver.SCHEME_CONTENT)
-            checkNotNull(context.contentResolver.openInputStream(uri)).use(SettingsDocument::read)
+    fun read(uri: Uri, onFailure: () -> Unit) = transfer(Status.ReadError) {
+        try {
+            val json = withContext(Dispatchers.IO) {
+                require(uri.scheme == ContentResolver.SCHEME_CONTENT)
+                checkNotNull(context.contentResolver.openInputStream(uri)).use(SettingsDocument::read)
+            }
+            review(json)
+            Status.Idle
+        } catch (error: Exception) {
+            onFailure()
+            throw error
         }
-        review(json)
-        Status.Idle
     }
 
     fun save(uri: Uri, json: String) = transfer(Status.WriteError) {
