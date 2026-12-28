@@ -52,6 +52,12 @@ val rust by tasks.registering(Exec::class) {
     inputs.files(fileTree(workspace.resolve("crates")) {
         include("**/*.rs", "**/Cargo.toml", "**/*.proto")
     }, "build.gradle.kts", "../rust.py", workspace.resolve("Cargo.lock"), workspace.resolve("Cargo.toml"))
+    inputs.file(workspace.resolve("scripts/release_cargo.py"))
+    listOf("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS",
+        "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS", "CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS"
+    ).forEach { key ->
+        inputs.property(key, providers.environmentVariable(key).map { "set:$it" }.orElse("unset"))
+    }
     inputs.property("abis", abis)
     inputs.property("relayUrl", providers.environmentVariable("STOAT_RELAY_URL")
         .map { "set:$it" }.orElse("unset"))

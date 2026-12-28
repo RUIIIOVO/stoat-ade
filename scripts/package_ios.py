@@ -37,8 +37,10 @@ def build(sdk):
     simulator = sdk == "iphonesimulator"
     device = "iOS Simulator" if simulator else "iOS"
     sign = [] if simulator else ["CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO"]
+    # Keep Xcode's local object paths (OSO debug records) out of the app.
     run(*BASE, "-configuration", "Release", "-destination", "generic/platform=" + device,
-        "-sdk", sdk, *sign, "build")
+        "-sdk", sdk, *sign, "OTHER_LDFLAGS=$(inherited) -Wl,-S",
+        "DEBUG_INFORMATION_FORMAT=", "GCC_GENERATE_DEBUGGING_SYMBOLS=NO", "build")
     app = XCODE / "Build/Products" / ("Release-" + sdk) / "Stoat.app"
     run("plutil", "-lint", app / "Info.plist")
     run("xcrun", "lipo", "-verify_arch", "arm64", app / "Stoat")
@@ -60,10 +62,10 @@ def build(sdk):
         shutil.copytree(app, bundle, symlinks=True)
         if simulator:
             archive = staging / "Stoat-iOS-simulator-arm64.zip"
-            run("ditto", "-c", "-k", "--keepParent", bundle, archive)
+            run("ditto", "-c", "-k", "--norsrc", "--keepParent", bundle, archive)
         else:
             archive = staging / "Stoat-iOS-arm64-unsigned.ipa"
-            run("ditto", "-c", "-k", "--keepParent", container, archive)
+            run("ditto", "-c", "-k", "--norsrc", "--keepParent", container, archive)
         if (folder / bundle.name).exists():
             (folder / bundle.name).rename(staging / "previous.app")
         bundle.rename(folder / bundle.name)

@@ -15,4 +15,8 @@ else
 fi
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
 export CARGO_TARGET_DIR="$PWD/target"
-cargo build --locked -p stoat-mobile --lib --target "$rust_target" --profile "$profile"
+set -- build --locked -p stoat-mobile --lib --target "$rust_target" --profile "$profile"
+if [ "$profile" = "release" ]; then
+    exec python3 scripts/release_cargo.py "$rust_target" "$@"
+fi
+exec cargo "$@"

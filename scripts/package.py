@@ -121,7 +121,7 @@ def macos(staging, dist, target):
     run("codesign", "--force", "--sign", identity, app)
     run("codesign", "--verify", "--deep", "--strict", app)
     name = "Stoat-macOS-" + ("arm64" if arm else "x64") + ".zip"
-    run("ditto", "-c", "-k", "--keepParent", app, staging / name)
+    run("ditto", "-c", "-k", "--norsrc", "--keepParent", app, staging / name)
     if (dist / app.name).exists():
         (dist / app.name).rename(staging / "previous.app")
     app.rename(dist / app.name)
@@ -157,7 +157,7 @@ def main():
         if platform.system() != "Darwin":
             parser.error("macOS packaging requires a Mac")
         target = subprocess.check_output(["rustc", "-vV"], text=True).split("host: ")[1].splitlines()[0]
-        run("cargo", "build", "--release", "--locked")
+        run(sys.executable, ROOT / "scripts/release_cargo.py", target, "build", "--release", "--locked")
         pack = macos
     else:
         if sys.platform == "win32":
@@ -168,7 +168,8 @@ def main():
             os.environ.setdefault("WINDRES", "x86_64-w64-mingw32-windres")
         # Include the unwinder in the portable executable. LLVM-MinGW normally
         # imports libunwind.dll, which a clean Windows installation lacks.
-        run("cargo", "rustc", "--release", "--locked", "--target", target,
+        run(sys.executable, ROOT / "scripts/release_cargo.py", target,
+            "rustc", "--release", "--locked", "--target", target,
             "--bin", "stoat", "--", "-C", "target-feature=+crt-static")
         pack = windows
     with tempfile.TemporaryDirectory(dir=dist) as temp:

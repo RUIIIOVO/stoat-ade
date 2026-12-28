@@ -29,8 +29,8 @@ def build(ndk: Path, output: Path, abis: list[str]):
         env["CXX_" + key] = cc.replace("26-clang", "26-clang++")
         env["AR_" + key] = str(tools / "llvm-ar")
         env["CARGO_TARGET_" + key.upper() + "_LINKER"] = cc
-        env["CARGO_TARGET_" + key.upper() + "_RUSTFLAGS"] = "-C link-arg=-Wl,-z,max-page-size=16384"
-        subprocess.run(["cargo", "build", "-p", "stoat-mobile", "--lib", "--locked", "--release",
+        subprocess.run([sys.executable, ROOT / "scripts/release_cargo.py", triple,
+                        "build", "-p", "stoat-mobile", "--lib", "--locked", "--release",
                         "--jobs", "1", "--target", triple, "--target-dir", ROOT / "target"], cwd=ROOT, env=env, check=True)
         dest.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / "target" / triple / "release" / "libstoat_mobile.so", dest)
