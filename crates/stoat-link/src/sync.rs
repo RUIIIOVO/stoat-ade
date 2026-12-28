@@ -122,7 +122,7 @@ enum Request {
     Store {
         revision: u64,
         result: Preferences,
-        skip_keys: bool,
+        unresolved_keys: bool,
         stale: bool,
         restoring: bool,
     },
@@ -615,12 +615,12 @@ impl Engine {
                         Request::Store {
                             revision,
                             result,
-                            skip_keys,
+                            unresolved_keys,
                             ..
                         },
                         Ok(response),
                     ) if response.revision == revision && response.preferences.is_none() => {
-                        self.complete(&local, result, revision, skip_keys, apply);
+                        self.complete(&local, result, revision, unresolved_keys, apply);
                     }
                     (request, Err(e)) if request.restoring() => {
                         // Never turn a rejected restore into an ordinary write.
@@ -763,7 +763,7 @@ impl Engine {
                 Request::Store {
                     revision: version + 1,
                     result: prefs,
-                    skip_keys: plan.preserves_keys(),
+                    unresolved_keys: plan.unresolved_keys(),
                     stale: false,
                     restoring: plan.history.is_some(),
                 },
@@ -771,7 +771,7 @@ impl Engine {
                 now,
             );
         } else {
-            self.complete(&plan.local, prefs, version, plan.preserves_keys(), apply)
+            self.complete(&plan.local, prefs, version, plan.unresolved_keys(), apply)
         }
     }
 
@@ -780,17 +780,25 @@ impl Engine {
         before: &Preferences,
         prefs: Preferences,
         revision: u64,
-        skip_keys: bool,
+        unresolved_keys: bool,
         apply: impl FnOnce(&Preferences) -> bool,
     ) {
-        let mut agreed = prefs.clone();
-        if skip_keys {
-            agreed.shortcuts.clear();
+        if &prefs != before {
+            // Unchanged keys are never part of the local write, including
+            // when an archive omitted this device's platform entirely.
+            let mut updates = prefs.clone();
+            if updates.shortcuts == before.shortcuts {
+                updates.shortcuts.clear();
+            }
+            if !apply(&updates) {
+                self.recheck = true;
+                self.stage = Stage::Rest(Status::ApplyFailed);
+                return;
+            }
         }
-        if &prefs != before && !apply(&agreed) {
-            self.recheck = true;
-            self.stage = Stage::Rest(Status::ApplyFailed);
-            return;
+        let mut agreed = prefs.clone();
+        if unresolved_keys {
+            agreed.shortcuts.clear();
         }
         self.local = Some(prefs);
         let synced_at = SystemTime::now()
@@ -802,7 +810,7 @@ impl Engine {
             revision,
             synced_at,
         });
-        self.stage = Stage::Rest(if skip_keys {
+        self.stage = Stage::Rest(if unresolved_keys {
             Status::Changed
         } else {
             Status::Synced

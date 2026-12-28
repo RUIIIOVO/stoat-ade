@@ -685,3 +685,40 @@ fn stale_restore_never_becomes_a_regular_upload() {
     assert_eq!(app.prefs.language, "auto");
     assert_eq!(app.engine.view().revision, Some(1));
 }
+
+#[test]
+fn restore_without_keys_preserves_an_equal_live_platform_baseline() {
+    let mut app = Local::new(desktop());
+    change(&mut app.prefs, OS, "close", key("A"));
+    app.checkpoint();
+    let mut head = app.prefs.clone();
+    let other = if OS == "linux" { "windows" } else { "linux" };
+    change(&mut head, other, "new", key("P"));
+    let mut history = defaults();
+    history.theme = "dark".into();
+    assert!(app.engine.queue_restore(history, 2, 4));
+    app.pump();
+    app.get(4, head.clone());
+    app.confirm();
+    let Some(Action::Restore { preferences, .. }) = app.get(4, head.clone()) else {
+        panic!("missing restore");
+    };
+    assert_eq!(preferences.shortcuts, head.shortcuts);
+    app.ack(5);
+    assert_eq!(app.status(), Status::Synced);
+    assert!(!app.engine.view().pending_local);
+    assert_eq!(
+        app.engine.baseline().unwrap().prefs.shortcuts,
+        app.prefs.shortcuts
+    );
+    assert_eq!(app.prefs.theme, "dark");
+
+    // The next edit must compare against the preserved, agreed key group.
+    change(&mut app.prefs, OS, "close", key("B"));
+    app.request();
+    let Some(Action::Upload(next, 5)) = app.get(5, preferences) else {
+        panic!("the agreed shortcuts lost their baseline");
+    };
+    assert_eq!(next.shortcuts[OS]["close"], key("B"));
+    assert_eq!(next.shortcuts[other]["new"], key("P"));
+}
