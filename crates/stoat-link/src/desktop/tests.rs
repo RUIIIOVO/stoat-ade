@@ -118,6 +118,8 @@ fn device_identity_survives_restart_and_revocation_closes_live_links() {
     server.start(false).unwrap();
     let (id, c) = approve(&server);
     let secret = c.credentials();
+    let scope = c.pairing_scope();
+    assert!(!scope.contains(&id));
     assert!(
         matches!(Client::restore_cancellable(&secret,||true),Err(reason) if reason=="cancelled")
     );
@@ -133,12 +135,20 @@ fn device_identity_survives_restart_and_revocation_closes_live_links() {
     assert_eq!(observer.status(), Default::default());
     observer.network_change();
     server.start(false).unwrap();
-    let restored = Client::restore(&secret).unwrap();
+    // The same authenticated endpoints with a differently encoded v1 route
+    // must retain local data. A second pairing must never inherit it.
+    let mut legacy: serde_json::Value = decode(&secret).unwrap();
+    legacy["route"]["custom"] = serde_json::Value::Null;
+    let legacy = encode(&legacy);
+    assert!(legacy != secret);
+    let restored = Client::restore(&legacy).unwrap();
+    assert_eq!(restored.pairing_scope(), scope);
     server.revoke(&id).unwrap();
     assert!(server.view().devices.is_empty());
     assert!(restored.request(Request::List).is_err());
     assert!(matches!(Client::restore(&secret),Err(e) if e=="revoked"));
     let (_, c2) = approve(&server);
+    assert_ne!(c2.pairing_scope(), scope);
     assert!(matches!(c2.request(Request::Disconnect), Ok(Response::Ok)));
     assert!(server.view().devices.is_empty());
 }

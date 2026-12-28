@@ -126,6 +126,9 @@ pub struct View {
     /// manually disconnected or background link, independent of account sync.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link_wake_ms: Option<u64>,
+    /// Selected end-to-end path and home relay availability are independent.
+    pub link: stoat_link::LinkStatus,
+    pub relay_status: stoat_link::RelayStatus,
     pub account: AccountView,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_vault: Option<VaultRequest>,
@@ -198,6 +201,7 @@ pub enum Command {
         value: String,
     },
     Poll,
+    NetworkChange,
     ReviewDraft {
         id: String,
         #[serde(default)]

@@ -258,6 +258,18 @@ impl Client {
             profile: self.0.profile.clone(),
         })
     }
+    /// Local draft ownership follows both authenticated endpoints, not a
+    /// mutable address list, relay token, or the serialized credentials.
+    /// Never send this fingerprint to peers, cloud sync, or the UI.
+    pub fn pairing_scope(&self) -> String {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        use ring::digest::{Context, SHA256};
+        let mut digest = Context::new(&SHA256);
+        digest.update(b"stoat/mobile/pair/v1");
+        digest.update(self.0.route.id.as_bytes());
+        digest.update(self.0.endpoint.id().as_bytes());
+        URL_SAFE_NO_PAD.encode(digest.finish())
+    }
     pub fn monitor(&self) -> LinkMonitor {
         LinkMonitor(Arc::downgrade(&self.0))
     }

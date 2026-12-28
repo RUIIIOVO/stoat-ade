@@ -55,6 +55,8 @@ pub enum Reply {
     Open {
         computer: String,
         relay_url: String,
+        scope: String,
+        monitor: stoat_link::LinkMonitor,
         secret: Zeroizing<String>,
     },
     Error(String),
@@ -200,6 +202,8 @@ impl Worker {
                 .send(Reply::Open {
                     computer: client.computer(),
                     relay_url: client.relay_url().unwrap_or_default(),
+                    scope: client.pairing_scope(),
+                    monitor: client.monitor(),
                     secret: Zeroizing::new(client.credentials()),
                 })
                 .is_ok();

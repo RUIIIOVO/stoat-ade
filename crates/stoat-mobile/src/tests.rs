@@ -302,7 +302,7 @@ fn offline_multiple_model_changes_keep_draft_selection_recipients_and_unread() {
     let a = make("codex", "t1", 1, None, log);
     let b = make("claude", "t2", 2, None, other);
     let mut app = Mobile::new(dir.path().into(), "Phone");
-    app.local.bind("same-pair");
+    app.local.bind("same-pair", &[]);
     app.reconcile(vec![a.clone(), b.clone()], vec![]);
     app.command(Command::Select { id: key(&a) });
     app.command(Command::Draft {
@@ -314,7 +314,7 @@ fn offline_multiple_model_changes_keep_draft_selection_recipients_and_unread() {
     app.save();
     drop(app);
     let mut app = Mobile::new(dir.path().into(), "Phone");
-    app.local.bind("same-pair");
+    app.local.bind("same-pair", &[]);
     let x = make("codex", "t9", 9, Some(("t3", 3)), log);
     let y = make("claude", "t8", 8, Some(("t4", 4)), other);
     app.reconcile(vec![x.clone(), y.clone()], vec![]);
@@ -329,7 +329,7 @@ fn offline_multiple_model_changes_keep_draft_selection_recipients_and_unread() {
         json!({"op":"send","expected":key(&a),"text":"unsafe"}),
     );
     assert!(!stale["error"].as_str().unwrap().is_empty());
-    app.local.bind("second-pair");
+    app.local.bind("second-pair", &[]);
     assert!(app.local.panes.is_empty());
 }
 
@@ -339,7 +339,7 @@ fn missing_local_pane_draft_is_recoverable_but_not_actionable() {
     let mut app = Mobile::new(dir.path().into(), "Phone");
     let mut p = session("codex");
     p.id.address = "t1".into();
-    app.local.bind("one-pair");
+    app.local.bind("one-pair", &[]);
     app.reconcile(vec![p.clone()], Vec::new());
     app.command(Command::Draft {
         text: "not delivered".into(),
@@ -359,7 +359,7 @@ fn missing_local_pane_draft_is_recoverable_but_not_actionable() {
     app.stop_worker();
     assert!(app.data.preview.is_none());
     assert!(app.data.recoverable.is_empty());
-    app.local.bind("another-pair");
+    app.local.bind("another-pair", &[]);
     assert!(app.local.panes.is_empty());
 }
 

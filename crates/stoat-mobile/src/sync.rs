@@ -280,7 +280,7 @@ mod tests {
         std::fs::write(&path, json!({"sync":recorded}).to_string()).unwrap();
         let mut app = Mobile::new(temp.path().into(), "Phone");
         assert!(app.local.sync.is_some());
-        app.local.bind("pair");
+        app.local.bind("pair", &[]);
         app.local.clear();
         assert!(app.local.sync.is_some());
         let view = call(&mut app, json!({"op":"sync_settings","action":"export"}));

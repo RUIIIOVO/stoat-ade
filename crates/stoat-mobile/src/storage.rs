@@ -57,15 +57,21 @@ fn read_sync<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Local {
-    pub fn bind(&mut self, secret: &str) -> bool {
-        let owner = blake3::hash(secret.as_bytes()).to_hex().to_string();
-        if self.owner != owner {
-            self.clear();
-            self.owner = owner;
-            true
-        } else {
-            false
+    /// Only called after an authenticated welcome. Older archives used the
+    /// hash of the complete credential. Recognize both the bytes we restored
+    /// and their normalized encoding, then store an endpoint-pair fingerprint.
+    pub fn bind(&mut self, scope: &str, credentials: &[&str]) -> bool {
+        if self.owner == scope {
+            return false;
         }
+        let same_pair = credentials.iter().any(|value| {
+            !value.is_empty() && blake3::hash(value.as_bytes()).to_hex().as_str() == self.owner
+        });
+        if !same_pair {
+            self.clear();
+        }
+        self.owner = scope.to_owned();
+        true
     }
     pub fn clear(&mut self) {
         self.owner.clear();
@@ -241,7 +247,7 @@ mod tests {
     fn owner_changes_isolate_drafts_and_corrupt_data_is_preserved() {
         let dir = tempfile::tempdir().unwrap();
         let (store, mut local) = Store::load(dir.path().into());
-        local.bind("first-secret");
+        local.bind("first-scope", &["first-secret"]);
         local.panes.entry("t1".into()).or_default().draft = "未发送内容".into();
         local.active = "t1".into();
         local.prefs.language = "en".into();
@@ -250,9 +256,9 @@ mod tests {
         let path = dir.path().join("mobile-v1.json");
         assert!(!fs::read_to_string(&path).unwrap().contains("first-secret"));
         let (store, mut local) = Store::load(dir.path().into());
-        local.bind("first-secret");
+        local.bind("first-scope", &[]);
         assert_eq!(local.panes["t1"].draft, "未发送内容");
-        local.bind("second-secret");
+        local.bind("second-scope", &[]);
         assert!(local.panes.is_empty() && local.active.is_empty());
         assert_eq!(local.prefs.language, "en");
         drop(store);
@@ -262,6 +268,40 @@ mod tests {
         store.changed(&local);
         drop(store);
         assert_eq!(fs::read(path).unwrap(), b"{corrupt");
+    }
+
+    #[test]
+    fn v1_drafts_follow_the_authenticated_pair_across_credential_reencoding() {
+        let original = "older-v1-credential";
+        let normalized = "normalized-v1-credential";
+        for credential in [original, normalized] {
+            let mut local = Local {
+                owner: blake3::hash(credential.as_bytes()).to_hex().to_string(),
+                ..Default::default()
+            };
+            local.panes.entry("pane".into()).or_default().draft = "private".into();
+            local.active = "pane".into();
+            assert!(local.bind("first-pair", &[original, normalized]));
+            let saved = serde_json::to_string(&local).unwrap();
+            assert!(!saved.contains(original) && !saved.contains(normalized));
+            let mut restored: Local = serde_json::from_str(&saved).unwrap();
+            assert!(!restored.bind("first-pair", &["different-route"]));
+            assert_eq!(restored.panes["pane"].draft, "private");
+            assert_eq!(restored.active, "pane");
+            assert!(restored.bind("other-pair", &["other-secret"]));
+            assert!(restored.panes.is_empty() && restored.active.is_empty());
+        }
+    }
+
+    #[test]
+    fn foreign_legacy_owner_never_migrates() {
+        let mut local = Local {
+            owner: blake3::hash(b"unrelated").to_hex().to_string(),
+            ..Default::default()
+        };
+        local.panes.entry("pane".into()).or_default().draft = "private".into();
+        assert!(local.bind("verified-pair", &["restored", "normalized"]));
+        assert!(local.panes.is_empty());
     }
 
     #[test]

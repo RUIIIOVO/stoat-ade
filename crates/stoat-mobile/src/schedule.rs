@@ -1,7 +1,7 @@
 //! Drive the native timer from actual RPC work and deadlines. The wake hint
 //! is not view state: even unchanged replies can move the next deadline.
 use super::{Mobile, Worker};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 impl Mobile {
     pub(super) fn link_wake(&self) -> Option<u64> {
@@ -53,5 +53,51 @@ impl Mobile {
         } else {
             list
         }))
+    }
+
+    /// Observe using existing UI wakes only. Reading QUIC statistics on every
+    /// keystroke or changing a large terminal snapshot on every ACK is wasteful.
+    pub(super) fn observe_link(&mut self) {
+        let now = Instant::now();
+        let (link, relay) = if self.suspended {
+            Default::default()
+        } else if self.data.connection == "connected" {
+            if now < self.next_observation {
+                return;
+            }
+            self.next_observation = now + Duration::from_secs(2);
+            self.monitor.status()
+        } else if self.data.connection == "connecting" {
+            (
+                stoat_link::LinkStatus {
+                    path: stoat_link::LinkPath::Reconnecting,
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+        } else {
+            Default::default()
+        };
+        if link != self.data.link || relay != self.data.relay_status {
+            self.data.link = link;
+            self.data.relay_status = relay;
+            self.changed();
+        }
+    }
+
+    /// OS network notifications are hints, never an instruction to reconnect
+    /// a manually disconnected device, re-pair or repeat the last request.
+    pub(super) fn network_change(&mut self) {
+        if self.suspended {
+            return;
+        }
+        let now = Instant::now();
+        if self.data.connection == "connected" {
+            self.monitor.network_change();
+            self.next_observation = now;
+        } else if let Some(at) = self.reconnect_at.as_mut() {
+            // Coalesce bursts without bypassing the relay's own permit limits.
+            *at = (*at).min(now + Duration::from_secs(1));
+        }
     }
 }

@@ -80,6 +80,12 @@ fn paired_phone_lifecycle() {
     let paired = wait(&mut mobile, "authorization", |s| {
         s["connection"] == "connected"
     });
+    assert_eq!(paired["link"]["path"], "direct");
+    assert!(paired["link"]["node"].is_null());
+    assert_eq!(paired["relay_status"]["state"], "disabled");
+    let observed = command(&mut mobile, json!({"op":"network_change"}));
+    assert!(observed["error"].as_str().unwrap().is_empty());
+    assert_eq!(observed["link"]["path"], "direct");
     let secret = paired["secret"].as_str().unwrap().to_string();
     assert!(!secret.is_empty());
     assert_eq!(poll(&mut mobile)["secret"], "");
@@ -172,11 +178,25 @@ fn paired_phone_lifecycle() {
     assert_eq!(selected["sessions"].as_array().unwrap().len(), 2);
     let disconnected = command(&mut mobile, json!({"op":"disconnect"}));
     assert_eq!(disconnected["connection"], "offline");
+    assert_eq!(disconnected["link"]["path"], "offline");
+    assert!(disconnected["link"]["rtt_ms"].is_null());
+    let manual = command(&mut mobile, json!({"op":"network_change"}));
+    assert_eq!(manual["connection"], "offline");
+    assert_eq!(manual["link_wake_ms"], 0);
     assert_eq!(core.list().unwrap().terminals.len(), 2);
     drop(mobile);
     std::thread::sleep(std::time::Duration::from_millis(400));
-    let saved = std::fs::read_to_string(Path::new(&dir).join("mobile-v1.json")).unwrap();
+    let archive = Path::new(&dir).join("mobile-v1.json");
+    let saved = std::fs::read_to_string(&archive).unwrap();
     assert!(!saved.contains(&secret) && !saved.contains("paired-427"));
+    // Simulate upgrading an existing phone whose private store is still
+    // keyed by the exact v1 credential string.
+    let mut legacy: Value = serde_json::from_str(&saved).unwrap();
+    let scope = legacy["owner"].take();
+    assert!(scope.as_str().is_some_and(|s| !s.is_empty()));
+    legacy["owner"] = blake3::hash(secret.as_bytes()).to_hex().to_string().into();
+    assert!(legacy["owner"] != scope);
+    std::fs::write(&archive, serde_json::to_vec(&legacy).unwrap()).unwrap();
     let mut resumed = Mobile::new(dir.into(), "phone");
     command(&mut resumed, json!({"op":"restore","secret":secret}));
     let restored = wait(&mut resumed, "restore", |s| {
@@ -203,11 +223,14 @@ fn paired_phone_lifecycle() {
         v["connection"] == "offline" && !server.view().devices.iter().any(|d| d.online)
     });
     assert_eq!(paused["link_wake_ms"], 0);
+    let migrated: Value = serde_json::from_slice(&std::fs::read(&archive).unwrap()).unwrap();
+    assert!(migrated["owner"] == scope);
     command(&mut resumed, json!({"op":"sync_foreground","active":true}));
     let again = wait(&mut resumed, "foreground after write", |v| {
         v["terminal_ready"] == true && v["screen"].as_str().unwrap().contains("suspend-935")
     });
     assert_eq!(again["active"], first);
+    assert_eq!(again["link"]["path"], "direct");
     assert_eq!(again["draft"], "隔离的草稿");
     assert_eq!(
         core.read(&address, 256)

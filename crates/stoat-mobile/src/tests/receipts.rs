@@ -8,7 +8,7 @@ fn connected(
 ) {
     let (worker, events, tasks) = Worker::test_channels();
     app.worker = Some(worker);
-    app.local.bind("temporary");
+    app.local.bind("temporary", &[]);
     app.secret = Zeroizing::new("temporary".into());
     app.data.connection = "connected".into();
     let source = session("codex");
@@ -519,6 +519,8 @@ fn offline_backoff_is_bounded_even_if_only_the_initial_welcome_succeeds() {
             .send(Reply::Open {
                 computer: "local".into(),
                 relay_url: String::new(),
+                scope: "temporary".into(),
+                monitor: Default::default(),
                 secret: "temporary".to_string().into(),
             })
             .unwrap();
@@ -531,4 +533,53 @@ fn offline_backoff_is_bounded_even_if_only_the_initial_welcome_succeeds() {
             "unexpected delay {delay}"
         );
     }
+}
+
+#[test]
+fn network_hints_never_send_commands_or_restart_a_manual_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let (_events, tasks) = connected(&mut app);
+    let revision = app.data.revision;
+    let hint = invoke(
+        &mut app,
+        json!({"op":"network_change","if_revision":revision}),
+    );
+    assert_eq!(hint["unchanged"], true);
+    assert!(hint["link_wake_ms"].as_u64().unwrap() > 0);
+    assert!(tasks.try_recv().is_err());
+    app.command(Command::Disconnect);
+    let offline = invoke(&mut app, json!({"op":"network_change"}));
+    assert_eq!(offline["link"]["path"], "offline");
+    assert_eq!(offline["relay_status"]["state"], "disabled");
+    assert_eq!(offline["link_wake_ms"], 0);
+    assert!(app.worker.is_none() && app.reconnect_at.is_none());
+    app.reconnect_at = Some(Instant::now() + Duration::from_secs(30));
+    let retry = invoke(&mut app, json!({"op":"network_change"}));
+    assert!((1..=1000).contains(&retry["link_wake_ms"].as_u64().unwrap()));
+    assert!(app.worker.is_none());
+}
+
+#[test]
+fn background_cancels_restore_before_it_connects_without_cancelling_pairing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let (_events, _tasks) = connected(&mut app);
+    app.data.connection = "connecting".into();
+    let paused = invoke(
+        &mut app,
+        json!({"op":"sync_foreground","active":false,"suspend":true}),
+    );
+    assert_eq!(paused["connection"], "offline");
+    assert_eq!(paused["link_wake_ms"], 0);
+    assert!(app.worker.is_none() && app.reconnect_at.is_some());
+    app.command(Command::Disconnect);
+    let (_events, _tasks) = connected(&mut app);
+    app.data.connection = "pairing".into();
+    let pairing = invoke(
+        &mut app,
+        json!({"op":"sync_foreground","active":false,"suspend":true}),
+    );
+    assert_eq!(pairing["connection"], "pairing");
+    assert!(!app.worker.as_ref().unwrap().draining());
 }

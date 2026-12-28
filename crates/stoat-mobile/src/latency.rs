@@ -87,7 +87,20 @@ fn measure(mode: Mode) {
     let peer = server.view().pending.unwrap().id;
     let approve = Instant::now();
     server.approve(&peer).unwrap();
-    until(&mut phone, |v| v["connection"] == "connected");
+    let authorized = until(&mut phone, |v| v["connection"] == "connected");
+    if private {
+        assert_eq!(authorized["link"]["path"], "relay");
+        assert_eq!(authorized["link"]["node"], "private");
+        // The dial can already be using a relay while home selection is
+        // still finishing its independent measurements.
+        assert!(matches!(
+            authorized["relay_status"]["state"].as_str(),
+            Some("connecting" | "ready")
+        ));
+    } else {
+        assert_eq!(authorized["link"]["path"], "direct");
+        assert_eq!(authorized["relay_status"]["state"], "disabled");
+    }
     let connected = approve.elapsed();
     until(&mut phone, |v| {
         v["connection"] == "connected" && !v["hosts"].as_array().unwrap().is_empty()
@@ -224,6 +237,12 @@ fn measure(mode: Mode) {
             samples[(n * 9).div_ceil(10) - 1],
             samples[n - 1]
         );
+    }
+    if private {
+        let connected = until(&mut phone, |v| v["relay_status"]["state"] == "ready");
+        assert_eq!(connected["relay_status"]["node"], "private");
+        assert_eq!(connected["link"]["node"], "private");
+        assert!(connected["link"]["rtt_ms"].as_u64().is_some());
     }
     if !private {
         // The command completes after the first-frame grace interval. An empty

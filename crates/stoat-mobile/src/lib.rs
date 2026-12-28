@@ -85,6 +85,8 @@ pub struct Mobile {
     pending_relay: Option<Zeroizing<String>>,
     relay_config: Option<Zeroizing<String>>,
     worker: Option<Worker>,
+    monitor: stoat_link::LinkMonitor,
+    next_observation: Instant,
     receipts: Receipts,
     secret: Zeroizing<String>,
     store: Store,
@@ -147,6 +149,8 @@ impl Mobile {
             pending_relay: None,
             relay_config: None,
             worker: None,
+            monitor: Default::default(),
+            next_observation: Instant::now(),
             receipts: Receipts::default(),
             secret: Zeroizing::default(),
             store,
@@ -188,7 +192,10 @@ impl Mobile {
         let revision = cmd.as_ref().and_then(|e| {
             if matches!(
                 e.command,
-                Command::Poll | Command::Write { .. } | Command::Resize { .. }
+                Command::Poll
+                    | Command::Write { .. }
+                    | Command::Resize { .. }
+                    | Command::NetworkChange
             ) {
                 e.if_revision
             } else {
@@ -263,6 +270,7 @@ impl Mobile {
             self.data.terminal_ready = ready;
             self.changed();
         }
+        self.observe_link();
         self.data.link_wake_ms = self.link_wake();
         if revision == Some(self.data.revision)
             && self.account.request().is_none()
@@ -423,6 +431,7 @@ impl Mobile {
         self.data.recoverable.clear();
         self.data.preview = None;
         self.worker = None;
+        self.monitor = Default::default();
         self.reconnect_at = None;
         self.attached.clear();
         self.refresh_pending = false;
@@ -574,11 +583,15 @@ impl Mobile {
                     computer,
                     secret,
                     relay_url,
+                    scope,
+                    monitor,
                 } => {
+                    self.monitor = monitor;
+                    self.next_observation = Instant::now();
                     self.data.relay_url = relay_url;
                     self.data.relay_target.clear();
                     self.relay_config = None;
-                    let new_owner = self.local.bind(&secret);
+                    let owner_changed = self.local.bind(&scope, &[&self.secret, &secret]);
                     if *self.secret != *secret {
                         self.data.secret.clone_from(&secret);
                     }
@@ -590,7 +603,7 @@ impl Mobile {
                     self.next_list = Instant::now();
                     self.next_read = Instant::now();
                     self.input_until = Instant::now();
-                    if new_owner {
+                    if owner_changed {
                         self.save()
                     } else {
                         self.changed()
@@ -1130,6 +1143,7 @@ impl Mobile {
         let id = self.data.active.clone();
         match cmd {
             Poll => (),
+            NetworkChange => self.network_change(),
             ReviewDraft { id, discard } => self.review_draft(id, discard),
             SyncForeground { active, suspend } => {
                 self.sync_foreground(active);
@@ -1143,7 +1157,14 @@ impl Mobile {
                     self.receive();
                     // An in-flight pair still belongs to the approval dialog.
                     // Do not revoke it merely because a camera or picker hid us.
-                    if matches!(self.data.connection.as_str(), "connected" | "connecting")
+                    if self.data.connection == "connecting" {
+                        // No input can be queued before welcome. Drop to cancel
+                        // this dial now, rather than waiting for its timeout.
+                        self.stop_worker();
+                        self.reconnect_at = (!self.secret.is_empty()).then(Instant::now);
+                        self.data.connection = "offline".into();
+                        self.changed();
+                    } else if self.data.connection == "connected"
                         && let Some(worker) = &mut self.worker
                     {
                         worker.drain();
