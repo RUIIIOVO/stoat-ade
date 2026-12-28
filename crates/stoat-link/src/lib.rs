@@ -186,6 +186,7 @@ pub mod desktop;
 pub mod cloud;
 pub mod diff;
 pub mod preferences;
+pub mod sync;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choices {

@@ -170,6 +170,12 @@ pub struct Account {
     active: Arc<AtomicBool>,
 }
 impl Account {
+    // Refreshing the profile preserves this guard. Signing in again does
+    // not, even if the next account happens to have the same ID.
+    pub(crate) fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.active, &other.active)
+    }
+
     pub fn profile(&self) -> &AccountProfile {
         &self.profile
     }
@@ -516,6 +522,36 @@ mod tests {
         ));
         assert!(matches!(restored.refresh(), Err(Error::Code)));
         assert!(matches!(restore(&response, ticket), Err(Error::Code)));
+    }
+
+    #[test]
+    fn sync_routing_never_accepts_a_late_response_from_a_different_session() {
+        use crate::sync::{Device, Engine, Status};
+        let user = account(&wire());
+        let replacement = account(&wire());
+        assert_eq!(user.profile().id, replacement.profile().id);
+        let local = Preferences {
+            version: 1,
+            shortcuts: Default::default(),
+            language: "en".into(),
+            theme: "auto".into(),
+            chat_size: 16,
+            terminal_size: 14,
+            line_height: 1.5,
+            cursor: "bar".into(),
+            ligatures: false,
+            start_terminal: false,
+        };
+        let mut sync = Engine::new(Device::mobile(), None);
+        // No foreground means no dispatch to a live server.
+        assert!(sync.poll(Some(&user), &local, false, |_| panic!()));
+        assert!(sync.restore(&user, local.clone(), 1, 2));
+        assert!(sync.poll(Some(&replacement), &local, false, |_| panic!()));
+        assert_eq!(sync.status(), Status::Idle);
+        assert!(!sync.restore(&user, local.clone(), 1, 2));
+        replacement.deactivate();
+        assert!(sync.poll(Some(&replacement), &local, false, |_| panic!()));
+        assert!(sync.record().is_none());
     }
 
     #[test]

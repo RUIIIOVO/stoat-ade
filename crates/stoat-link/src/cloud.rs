@@ -87,12 +87,19 @@ pub struct Reply {
 }
 pub type Job = mpsc::Receiver<Result<Reply, Error>>;
 pub fn start(account: &std::sync::Arc<Account>, action: Action) -> Result<Job, Error> {
+    start_cancellable(account, action).map(|(job, _)| job)
+}
+
+pub(crate) fn start_cancellable(
+    account: &std::sync::Arc<Account>,
+    action: Action,
+) -> Result<(Job, tokio::task::AbortHandle), Error> {
     if !account.is_active() {
         return Err(Error::Code);
     }
     let account = account.clone();
     let (tx, rx) = mpsc::channel();
-    crate::transport::runtime()
+    let task = crate::transport::runtime()
         .map_err(|_| Error::Offline)?
         .spawn(async move {
             let result = exchange(&account, action).await;
@@ -102,7 +109,7 @@ pub fn start(account: &std::sync::Arc<Account>, action: Action) -> Result<Job, E
                 Err(Error::Code)
             });
         });
-    Ok(rx)
+    Ok((rx, task.abort_handle()))
 }
 async fn exchange(account: &Account, action: Action) -> Result<Reply, Error> {
     let http = http()?;
