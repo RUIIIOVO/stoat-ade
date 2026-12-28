@@ -206,7 +206,20 @@ pub(super) fn agents(ui: &mut Ui, app: &mut App) {
                 rect.min,
                 rect.max - vec2(sp::AGENT_FIELD + sp::ITEM_GAP, 0.),
             );
-            title_detail(ui, label, host.label(s), &host.address);
+            let detail = if online {
+                app.discovery_hint(id).unwrap_or(&host.address)
+            } else {
+                &host.address
+            };
+            title_detail(ui, label, host.label(s), detail);
+            if let Some(error) = app.discovery_error(id) {
+                ui.interact(
+                    label,
+                    ui.id().with(("probe-error", id)),
+                    egui::Sense::hover(),
+                )
+                .on_hover_text(error);
+            }
             if !online || kinds.is_empty() {
                 let retry = s.t("重新检测", "Retry");
                 let term = s.t("终端", "Terminal");
@@ -226,14 +239,15 @@ pub(super) fn agents(ui: &mut Ui, app: &mut App) {
                 {
                     app.close_settings();
                     app.workspace_ui.open_kind(id, Kind::Terminal);
-                } else if button(
-                    ui,
-                    right_box(rect, 76.).translate(vec2(-76., 0.)),
-                    ("retry", id),
-                    retry,
-                    false,
-                )
-                .clicked()
+                } else if !app.discovering(id)
+                    && button(
+                        ui,
+                        right_box(rect, 76.).translate(vec2(-76., 0.)),
+                        ("retry", id),
+                        retry,
+                        false,
+                    )
+                    .clicked()
                 {
                     app.reconnect(id);
                 }
@@ -242,7 +256,7 @@ pub(super) fn agents(ui: &mut Ui, app: &mut App) {
                 right_box(rect, sp::AGENT_FIELD),
                 ("default-agent", id),
                 app.default_kind(id),
-                &kinds,
+                kinds,
                 None,
             ) {
                 app.state.settings.hosts[index].agent = Some(choice);

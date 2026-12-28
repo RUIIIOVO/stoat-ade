@@ -23,6 +23,8 @@ use std::{
 };
 use storage::Storage;
 
+type AgentProbe = Result<Vec<Kind>, String>;
+
 pub struct App {
     pub state: State,
     pub settings_open: bool,
@@ -36,7 +38,7 @@ pub struct App {
     next_save: Instant,
     backend: Backend,
     connected: HashSet<u64>,
-    available: HashMap<u64, Vec<Kind>>,
+    available: HashMap<u64, AgentProbe>,
     attaching: HashSet<u64>,
     attached: HashSet<u64>,
     retry: HashMap<u64, Instant>,
@@ -701,7 +703,7 @@ impl App {
         self.state.settings.apply_theme(ctx);
         visual::apply(ctx);
         self.pump(ctx);
-        self.phone.sync(&self.state, &self.available);
+        self.phone.sync(&self.state, |id| self.agents(id));
         if !self.workspace_ui.modal_open()
             && !conversation::paste_pending(&self.conversation_ui)
             && self.close_pending.is_none()

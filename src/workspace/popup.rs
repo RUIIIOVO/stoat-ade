@@ -357,7 +357,11 @@ impl Menu {
                     app.notice(tr(app, "正在检测智能体…", "Detecting agents…"));
                     return false;
                 }
-                create(app, id, app.default_kind(s.host));
+                if app.discovery_error(s.host).is_some() {
+                    app.workspace_ui.open_space(s.host);
+                } else {
+                    create(app, id, app.default_kind(s.host));
+                }
             }
             return true;
         }
@@ -724,28 +728,26 @@ impl Dialog {
                     area,
                     ("space-kind", *host),
                     selected,
-                    &agents,
+                    agents,
                     Some(kind_label(app, Kind::Terminal)),
                 ) {
                     *kind = Some(chosen);
                 }
-                if detecting {
-                    ui.label(tr(app, "正在检测智能体…", "Detecting agents…"));
-                } else if !app.online(*host) || agents.is_empty() {
+                let ready = app.online(*host)
+                    && (!detecting || *kind == Some(Kind::Terminal))
+                    && (selected == Kind::Terminal || agents.contains(&selected));
+                if let Some(hint) = app.discovery_hint(*host) {
                     ui.horizontal(|ui| {
-                        ui.label(if app.online(*host) {
-                            tr(app, "未检测到智能体", "No agents detected")
-                        } else {
-                            tr(app, "主机已断开", "Host disconnected")
-                        });
-                        if ui.link(tr(app, "重试", "Retry")).clicked() {
+                        let label = ui.label(hint);
+                        if let Some(error) = app.discovery_error(*host) {
+                            label.on_hover_text(error);
+                        }
+                        if !detecting && ui.link(tr(app, "重试", "Retry")).clicked() {
                             app.reconnect(*host);
                         }
                     });
                 }
-                app.online(*host)
-                    && (!detecting || *kind == Some(Kind::Terminal))
-                    && (selected == Kind::Terminal || agents.contains(&selected))
+                ready
             }
         };
         ui.add_space(sp::GROUP_GAP);

@@ -107,7 +107,7 @@ pub enum Event {
     Delivery(u64, Result<Option<u64>, String>),
     Snapshot(Snapshot),
     Transcript(String, u64, Vec<crate::conversation::Entry>),
-    Agents(u64, Vec<Kind>),
+    Agents(u64, super::AgentProbe),
     Created(Launch, Box<Terminal>),
     Closed(u64),
     ConfirmClose(u64, bool),
@@ -408,6 +408,7 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
                     sink.emit(Event::Configured(id));
                     sink.emit(Event::Failed(reason));
                 }
+                Request::Discover(host, _) => sink.emit(Event::Agents(host, Err(reason))),
                 Request::Attach(id, ..) => sink.emit(Event::Detached(id)),
                 _ => sink.emit(Event::Failed(reason)),
             }
@@ -429,15 +430,14 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
             }
             Request::Discover(host, target) => {
                 invalidate = false;
-                client.agents(target.as_deref()).map(|list| {
-                    sink.emit(Event::Agents(
-                        host,
-                        list.iter()
-                            .filter_map(|s| Kind::parse(s))
-                            .filter(|k| *k != Kind::Terminal)
-                            .collect(),
-                    ))
-                })
+                let result = client.agents(target.as_deref()).map(|list| {
+                    list.iter()
+                        .filter_map(|s| Kind::parse(s))
+                        .filter(|k| *k != Kind::Terminal)
+                        .collect()
+                });
+                sink.emit(Event::Agents(host, result));
+                Ok(())
             }
             Request::Launch(spec) => {
                 if spec.host == 0 && !std::path::Path::new(&spec.path).is_dir() {

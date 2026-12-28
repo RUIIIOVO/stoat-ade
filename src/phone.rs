@@ -161,10 +161,10 @@ impl Phone {
             hosts: Mutex::default(),
         }
     }
-    pub fn sync(
+    pub fn sync<'a>(
         &self,
         state: &crate::app::State,
-        available: &std::collections::HashMap<u64, Vec<crate::app::Kind>>,
+        available: impl Fn(u64) -> &'a [crate::app::Kind],
     ) {
         let mut hosts = self.hosts.lock().unwrap();
         if hosts.len() == state.settings.hosts.len()
@@ -174,8 +174,7 @@ impl Phone {
                     && a.name == b.name
                     && a.address == b.address
                     && a.agent == b.agent
-                    && a.available.as_slice()
-                        == available.get(&b.id).map(Vec::as_slice).unwrap_or_default()
+                    && a.available.as_slice() == available(b.id)
             })
         {
             return;
@@ -190,7 +189,7 @@ impl Phone {
                 port: h.port,
                 name: h.name.clone(),
                 agent: h.agent,
-                available: available.get(&h.id).cloned().unwrap_or_default(),
+                available: available(h.id).to_vec(),
             })
             .collect();
         self.server.set_hosts(

@@ -61,6 +61,19 @@ fn pane_title(t: &Terminal, kind: Kind) -> String {
             }
         })
 }
+fn record_probe(available: &mut HashMap<u64, AgentProbe>, host: &mut Host, result: AgentProbe) {
+    // An empty PATH and a failed probe both leave the saved preference intact.
+    // Only positive evidence can change the default.
+    if let Ok(list) = &result {
+        if list.len() == 1 {
+            host.agent = Some(list[0]);
+        } else if !list.is_empty() && host.agent.is_some_and(|k| !list.contains(&k)) {
+            host.agent = None;
+        }
+    }
+    available.insert(host.id, result);
+}
+
 impl App {
     pub fn host(&self, id: u64) -> Option<&Host> {
         self.state.settings.hosts.iter().find(|h| h.id == id)
@@ -71,8 +84,30 @@ impl App {
     pub fn discovering(&self, host: u64) -> bool {
         self.online(host) && !self.available.contains_key(&host)
     }
-    pub fn agents(&self, host: u64) -> Vec<Kind> {
-        self.available.get(&host).cloned().unwrap_or_default()
+    pub fn agents(&self, host: u64) -> &[Kind] {
+        self.available
+            .get(&host)
+            .and_then(|result| result.as_deref().ok())
+            .unwrap_or_default()
+    }
+    pub fn discovery_error(&self, host: u64) -> Option<&str> {
+        self.available
+            .get(&host)?
+            .as_ref()
+            .err()
+            .map(String::as_str)
+    }
+    pub fn discovery_hint(&self, host: u64) -> Option<&'static str> {
+        let s = &self.state.settings;
+        if !self.online(host) {
+            return Some(s.t("主机已断开", "Host disconnected"));
+        }
+        match self.available.get(&host) {
+            None => Some(s.t("正在检测智能体…", "Detecting agents…")),
+            Some(Err(_)) => Some(s.t("智能体检测失败", "Agent detection failed")),
+            Some(Ok(list)) if list.is_empty() => Some(s.t("未检测到智能体", "No agents detected")),
+            Some(Ok(_)) => None,
+        }
     }
     pub fn reconnect(&mut self, id: u64) {
         if self.online(id) {
@@ -98,6 +133,7 @@ impl App {
         self.detach_host(id);
     }
     fn detach_host(&mut self, id: u64) {
+        self.available.remove(&id);
         for p in self.state.panes.values().filter(|p| p.host == id) {
             self.backend.input(Input::Detach(p.id));
             self.attached.remove(&p.id);
@@ -125,7 +161,6 @@ impl App {
             self.forget(id);
         }
         self.state.settings.hosts.retain(|h| h.id != id);
-        self.available.remove(&id);
         self.save_workspace();
     }
     fn forget(&mut self, id: u64) {
@@ -425,19 +460,17 @@ impl App {
                         self.close_pending = Some((id, draft));
                     }
                 }
-                Event::Agents(host, list) => {
-                    if let Some(h) = self.state.settings.hosts.iter_mut().find(|h| h.id == host) {
-                        if list.len() == 1 {
-                            h.agent = Some(list[0]);
-                        } else if h.agent.is_some_and(|k| !list.contains(&k)) {
-                            h.agent = None;
-                        }
-                        self.available.insert(host, list);
+                Event::Agents(host, result) => {
+                    if self.online(host)
+                        && let Some(h) = self.state.settings.hosts.iter_mut().find(|h| h.id == host)
+                    {
+                        record_probe(&mut self.available, h, result);
                     }
                 }
                 Event::Offline(e) => {
                     self.offline = Some(e);
                     self.connected.clear();
+                    self.available.clear();
                     for id in self.attached.drain() {
                         conversation::detach(&mut self.conversation_ui, id);
                     }
@@ -540,5 +573,41 @@ impl App {
             self.last_focus = focus;
             self.backend.input(Input::Focus(focus));
         }
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    #[test]
+    fn empty_probe_preserves_saved_agent_for_retry() {
+        let mut host = crate::settings::Settings::default().hosts.remove(0);
+        host.agent = Some(Kind::Pi);
+        let mut available = HashMap::new();
+        record_probe(&mut available, &mut host, Ok(vec![]));
+        assert_eq!(host.agent, Some(Kind::Pi));
+    }
+
+    #[test]
+    fn failed_probe_finishes_without_losing_default_and_can_retry() {
+        let mut host = crate::settings::Settings::default().hosts.remove(0);
+        host.agent = Some(Kind::Claude);
+        let mut available = HashMap::new();
+        record_probe(&mut available, &mut host, Err("unavailable".into()));
+        assert!(available[&host.id].is_err());
+        assert_eq!(host.agent, Some(Kind::Claude));
+        available.remove(&host.id);
+        record_probe(
+            &mut available,
+            &mut host,
+            Ok(vec![Kind::Codex, Kind::Claude]),
+        );
+        assert_eq!(
+            available[&host.id].as_deref().unwrap(),
+            [Kind::Codex, Kind::Claude]
+        );
+        assert_eq!(host.agent, Some(Kind::Claude));
+        record_probe(&mut available, &mut host, Ok(vec![Kind::Pi]));
+        assert_eq!(host.agent, Some(Kind::Pi));
     }
 }
