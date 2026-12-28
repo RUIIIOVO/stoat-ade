@@ -1,6 +1,7 @@
 """Exercise browser and native handoff with a disposable DB and local mail sink."""
 import concurrent.futures
 import http.client
+from http.cookies import SimpleCookie
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,7 @@ class SigninTests(unittest.TestCase):
         self.mail = self.enterContext(patch.object(accounts.auth, "send_otp", return_value="010234"))
         self.profile = self.enterContext(patch.object(accounts.auth, "profile"))
         self.enterContext(patch.object(accounts, "FLOWS", {}))
+        self.enterContext(patch.object(accounts.auth, "_APPROVALS", {}))
         self.enterContext(patch.object(accounts.linking, "PENDING", {}))
         accounts.auth.initialize()
         self.server = self.enterContext(accounts.ThreadingHTTPServer(("127.0.0.1", 0), accounts.Login))
@@ -45,8 +47,14 @@ class SigninTests(unittest.TestCase):
             result = client.getresponse()
             self.headers = result.headers
             if result.getheader("Set-Cookie"):
-                self.cookie["Cookie"] = result.getheader("Set-Cookie").split(";")[0]
-            return result.status, result.read()
+                jar = SimpleCookie(self.cookie.get("Cookie", ""))
+                jar.load(result.getheader("Set-Cookie").split(";")[0])
+                self.cookie["Cookie"] = jar.output(header="", sep="; ").strip()
+            page = result.read()
+            if result.status == 303 and result.getheader("Location", "").startswith("/"):
+                self.location = result.getheader("Location")
+                return self.request("GET", self.location, headers=self.cookie)
+            return result.status, page
         finally:
             client.close()
 
@@ -88,9 +96,149 @@ class SigninTests(unittest.TestCase):
         self.assertEqual(self.headers["Content-Type"],"application/json")
         return json.loads(response)
 
+    def counts(self):
+        with accounts.auth.transaction() as db:
+            return tuple(db.execute("SELECT COUNT(*) FROM " + name).fetchone()[0]
+                         for name in ("accounts","identities","sessions"))
+
+    def reopen(self):
+        return self.request("GET", "/login?request=" + self.challenge, headers=self.cookie)[1].decode()
+
+    def test_login_reopen_preserves_otp_and_never_sends_on_refresh(self):
+        self.submit("/email", email="person@example.org")
+        flow = next(iter(accounts.FLOWS.values()))
+        original_deadline = (flow.expires, flow.deadline)
+        self.submit("/verify", code="000000")
+        self.assertIn("查看邮箱", self.reopen())
+        self.assertEqual((flow.expires,flow.deadline,flow.attempts), (*original_deadline,4))
+        self.assertEqual(len(accounts.FLOWS),1)
+        self.assertEqual(self.submit("/email", email="person@example.org")[0],403)
+        self.mail.assert_called_once()
+        self.submit("/verify", code="010234")
+        self.assertIn("核对登录设备", self.reopen())
+        self.assertEqual(self.finish()["profile"]["email_hint"], "p***@example.org")
+
+    def test_reopen_link_and_login_in_same_browser(self):
+        owner = self.device_login()
+        first_csrf = self.csrf
+        self.submit("/email", email="new@example.org")
+        self.mail.reset_mock()
+        self.link_start(owner)
+        self.submit("/email")
+        self.assertIn("查看邮箱", self.request("GET","/link",headers=self.cookie)[1].decode())
+        self.assertIn("new@example.org", self.reopen())
+        self.mail.assert_called_once()
+        self.assertIn("确认绑定", self.submit("/verify", code="010234")[1].decode())
+        self.submit("/approve")
+        self.assertEqual(self.device(owner, "POST")[0], 200)
+        self.csrf = first_csrf
+        self.submit("/verify", code="010234")
+        self.assertNotEqual(self.finish()["profile"]["id"],owner["profile"]["id"])
+
+    def test_cancel_before_approval_invalidates_browser_request(self):
+        self.submit("/email", email="person@example.org")
+        self.submit("/verify",code="010234")
+        for _ in range(2):
+            self.assertEqual(self.request("DELETE","/v1/session",
+                                          headers={"Authorization":"Cancel "+self.proof})[0],204)
+        self.assertNotIn("已确认登录",self.submit("/approve")[1].decode())
+        self.assertEqual(self.exchange()[0],410)
+        self.assertEqual(self.counts(),(0,0,0))
+
+    def test_no_account_or_binding_until_device_exchange_and_cancellation(self):
+        self.profile.return_value = ("google-id","owner@gmail.com",True)
+        self.callback("google", self.oauth("google")["state"])
+        self.assertIn("已确认登录",self.submit("/approve")[1].decode())
+        self.assertEqual(self.counts(),(0,0,0))
+        self.assertEqual(self.request("DELETE","/v1/session",
+                                      headers={"Authorization":"Cancel "+self.proof})[0],204)
+        self.assertEqual(self.exchange()[0],410)
+        self.assertEqual(self.counts(),(0,0,0))
+
+        owner = self.device_login("owner@gmail.com")
+        self.begin()
+        self.callback("google",self.oauth("google")["state"])
+        self.submit("/email")
+        self.submit("/verify",code="010234")
+        self.assertIn("已确认登录",self.submit("/approve")[1].decode())
+        self.assertEqual(self.counts(),(1,0,1))
+        self.assertEqual(self.exchange()[0],200)
+        self.assertEqual(self.counts(),(1,1,2))
+        self.assertEqual(accounts.auth.restore(owner["token"])["profile"]["providers"],["google"])
+
+    def test_multiple_logins_route_callback_by_browser_and_one_time_state(self):
+        original = self.proof, self.challenge, self.csrf
+        query = self.oauth("google")
+        self.assertIn("使用 Google 继续",self.reopen())
+        self.begin()
+        second = self.proof,self.challenge,self.csrf
+        other = self.oauth("google")
+        self.assertNotEqual(query["state"],other["state"])
+        self.profile.return_value = ("one","one@gmail.com",True)
+        self.assertIn("one@gmail.com",self.callback("google",query["state"]).decode())
+        self.callback("google",query["state"])
+        self.profile.assert_called_once()
+        self.profile.return_value = ("two","two@gmail.com",True)
+        self.assertIn("two@gmail.com",self.callback("google",other["state"]).decode())
+        for info,address in [(original,"o***@gmail.com"),(second,"t***@gmail.com")]:
+            self.proof,self.challenge,self.csrf = info
+            self.assertEqual(self.finish()["profile"]["email_hint"],address)
+        self.assertEqual(self.counts(),(2,2,2))
+        self.mail.assert_not_called()
+
+    def test_redirects_contain_no_device_or_browser_credentials(self):
+        page=self.submit("/email",email="example@example.com")[1]
+        location=self.location
+        self.assertRegex(location,r"^/login[?]view=[0-9a-f]{20}$")
+        self.assertNotIn(self.csrf,location)
+        self.assertEqual(self.request("GET",location)[0],403)
+        self.assertEqual(self.request("GET","/login?request="+self.challenge)[0],403)
+        self.assertEqual(self.request("GET",location,headers=self.cookie)[1],page)
+        self.mail.assert_called_once()
+        self.assertEqual(self.submit("/verify",code="010234")[0],200)
+        flow=next(iter(accounts.FLOWS.values()))
+        flow.deadline=0
+        self.assertEqual(self.submit("/approve")[0],403)
+        self.assertEqual(self.exchange()[0],202)
+        self.assertEqual(self.counts(),(0,0,0))
+
+    def test_resuming_two_bound_flows_never_changes_the_mail_recipient(self):
+        owner=self.device_login("owner@example.org")
+        second=self.device_login("two@example.org")
+        self.link_start(owner)
+        self.submit("/email")
+        old_location,old_csrf=self.location,self.csrf
+        self.assertEqual(self.device(second,"PUT","ABCDE-FG235")[0],201)
+        page=self.request("GET","/link?new=1",headers=self.cookie)[1]
+        self.csrf=re.search(rb'name="csrf" value="([^"]+)"',page)[1].decode()
+        self.submit("/link",device="ABCDE-FG235")
+        new_location=self.location
+        menu=self.request("GET","/link",headers=self.cookie)[1].decode()
+        self.assertIn(old_location,menu)
+        self.assertIn(new_location,menu)
+        self.assertIn("o***@example.org",self.request("GET",old_location,headers=self.cookie)[1].decode())
+        self.assertIn("t***@example.org",self.request("GET",new_location,headers=self.cookie)[1].decode())
+        self.mail.assert_called_once_with("owner@example.org")
+        self.csrf=old_csrf
+        self.submit("/verify",code="010234")
+        self.submit("/approve")
+        self.assertEqual(self.device(owner,"POST")[0],200)
+        self.assertEqual(self.device(second,"POST","ABCDE-FG235")[0],202)
+
+    def test_only_real_proof_can_cancel_and_cancel_prevents_further_mail(self):
+        self.assertEqual(self.request("DELETE","/v1/session",
+                                      headers={"Authorization":"Cancel "+self.challenge})[0],401)
+        self.assertEqual(self.exchange()[0],202)
+        self.assertEqual(self.request("DELETE","/v1/session",
+                                      headers={"Authorization":"Cancel "+self.proof})[0],204)
+        self.assertEqual(self.submit("/email",email="person@example.org")[0],403)
+        self.assertNotIn("登录 Stoat", self.reopen())
+        self.mail.assert_not_called()
+        self.assertEqual(self.exchange()[0],410)
+
     def test_bilingual_login_status_and_no_third_party_page_requests(self):
         for locale, notice in (("zh-CN", "Google 登录处于测试阶段"), ("en", "Google sign-in is in testing")):
-            status, page = self.request("GET", "/login?request=" + self.challenge, headers={"Accept-Language":locale})
+            status, page = self.request("GET", "/login?request=" + self.challenge, headers={**self.cookie, "Accept-Language":locale})
             self.assertEqual(status, 200)
             self.assertIn(notice, page.decode())
             self.assertEqual(self.headers["Content-Language"], locale)
@@ -151,7 +299,8 @@ class SigninTests(unittest.TestCase):
         self.assertNotIn(self.challenge[:8].upper().encode(),self.submit("/verify",code="010234")[1])
         self.assertEqual(self.submit("/approve")[0],403)
         self.mail.return_value = "012345"
-        self.submit("/email",resend="1",email="changed@example.org")
+        button = re.search(r'name="resend" value="([^"]+)"', self.reopen())[1]
+        self.submit("/email",resend=button,email="changed@example.org")
         self.mail.assert_called_with("person@example.org")
         self.assertNotIn(self.challenge[:8].upper().encode(),self.submit("/verify",code="010234")[1])
         self.submit("/verify",code="012345")

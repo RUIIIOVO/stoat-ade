@@ -36,6 +36,7 @@ def address_line(caption, email):
 class View:
     def __init__(self, header):
         self.lang = language(header)
+        self.can_switch_link = False
 
     def t(self, zh, en):
         return zh if self.lang == "zh" else en
@@ -50,11 +51,20 @@ class View:
                 <path d="{path}" stroke="currentColor" stroke-width="1.6" fill="none"
                       stroke-linecap="round" stroke-linejoin="round"/></svg>'''
         scope = self.t("登录不会授予终端访问权限。", "Sign-in grants no terminal access.")
+        if self.can_switch_link:
+            body += '<a href="/link?new=1">' + self.t("输入其他绑定码", "Enter a different device code") + '</a>'
         page_title = title if "Stoat" in title else f"{title} · Stoat"
         return (TEMPLATE.replace("{{lang}}", self.t("zh-CN", "en"))
                 .replace("{{page_title}}", escape(page_title))
                 .replace("{{title}}", escape(title)).replace("{{scope}}", scope)
                 .replace("{{status}}", icon).replace("{{body}}", body).encode())
+
+    def link_list(self, links):
+        title = self.t("继续绑定登录方式", "Resume account linking")
+        self.can_switch_link = True
+        choices = [f'<a href="{escape(url)}">{PROVIDERS[provider]} · {escape(hint)}</a>'
+                   for url, provider, hint in links]
+        return self.render(title, "".join(choices))
 
     def link_device(self, csrf):
         title = self.t("核对设备", "Check your device")

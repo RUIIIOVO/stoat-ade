@@ -14,6 +14,7 @@ import smtplib
 import sqlite3
 import ssl
 import time
+import threading
 from urllib.parse import urlencode
 
 import tencent_mail
@@ -96,7 +97,7 @@ def linked(db, provider, subject):
                       "WHERE provider=? AND subject=?", (provider, subject)).fetchone()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class Claim:
     """Only the provider callback or the verified mailbox can propose a login."""
     email: str
@@ -131,7 +132,8 @@ def propose(provider, subject, address, authoritative):
         return Claim(email, provider, subject, authoritative, existing=bool(existing))
 
 
-def _user(db, claim, verified):
+def _resolve(db, claim, verified):
+    """Read-only validation. Run again under the final device transaction."""
     if claim.needs_code and not verified:
         raise Denied("请先完成邮箱验证。")
     if claim.provider:
@@ -139,7 +141,7 @@ def _user(db, claim, verified):
         if current:
             if current[1] != claim.email or claim.linked_account not in ("", current[0]):
                 raise Denied("此登录方式已绑定其他账号。请使用原登录方式。")
-            return current[0]
+            return current[0], False
         if claim.linked_account:
             raise Denied("账号的登录方式已变更，请重新登录。")
 
@@ -150,33 +152,79 @@ def _user(db, claim, verified):
     if row:
         if not verified:
             raise Denied("此邮箱已有账号。请重新登录并验证邮箱后再绑定。")
-        user = row[0]
-    else:
+        if claim.provider and db.execute("SELECT 1 FROM identities WHERE user_id=? AND provider=?",
+                                         (row[0], claim.provider)).fetchone():
+            raise Denied("此账号已绑定另一身份，请使用原登录方式。两个账号不会自动合并。")
+    return row[0] if row else None, bool(claim.provider)
+
+
+def _user(db, claim, verified):
+    user, link = _resolve(db, claim, verified)
+    if not user:
         user = secrets.token_hex(16)
-        db.execute("INSERT INTO accounts VALUES (?,?)", (user, email))
-    if claim.provider:
-        try:
-            db.execute("INSERT INTO identities VALUES (?,?,?)", (claim.provider, claim.subject, user))
-        except sqlite3.IntegrityError:
-            raise Denied("此账号已绑定另一身份，请使用原登录方式。两个账号不会自动合并。") from None
+        db.execute("INSERT INTO accounts VALUES (?,?)", (user, email_key(claim.email)))
+    if link:
+        db.execute("INSERT INTO identities VALUES (?,?,?)", (claim.provider, claim.subject, user))
     return user
 
 
-def approve(challenge, claim, mailbox_verified):
-    now = int(time.time())
+# Like browser flows and explicit links, pending approvals live only in this
+# process. A restart cancels them. Only a replay marker persists, not the
+# provider identity or address of a person who may have closed the native app.
+_APPROVAL_LOCK = threading.Lock()
+_APPROVALS = {}
+
+
+def _clean(db, now):
+    db.execute("DELETE FROM grants WHERE expires<=?", (now,))
+    db.execute("DELETE FROM finished_logins WHERE expires<=?", (now,))
+    for key, (_, _, expiry) in list(_APPROVALS.items()):
+        if expiry <= now:
+            del _APPROVALS[key]
+
+
+def _closed(db, challenge, now):
+    return db.execute(
+        "SELECT 1 FROM finished_logins WHERE challenge=? AND expires>? "
+        "UNION ALL SELECT 1 FROM grants WHERE challenge=? AND expires>?",
+        (challenge, now, challenge, now)).fetchone() is not None
+
+
+def check_login(challenge):
     with transaction() as db:
-        db.execute("DELETE FROM grants WHERE expires<=?", (now,))
-        db.execute("DELETE FROM sessions WHERE expires<=?", (now,))
-        db.execute("DELETE FROM finished_logins WHERE expires<=?", (now,))
-        if (db.execute("SELECT 1 FROM grants WHERE challenge=?", (challenge,)).fetchone()
-                or db.execute("SELECT 1 FROM finished_logins WHERE challenge=?", (challenge,)).fetchone()):
-            raise Denied("这次登录已经确认。请回到 Stoat，或重新发起登录。")
-        user = _user(db, claim, mailbox_verified)
-        db.execute("INSERT INTO grants VALUES (?,?,?)", (challenge, user, now + GRANT_TTL))
-        # Retain a short-lived marker even after redemption. Reopening the
-        # same browser link cannot bind another identity to a consumed grant.
-        db.execute("INSERT INTO finished_logins VALUES (?,?)", (challenge, now + LOGIN_TTL))
-        return user
+        if _closed(db, challenge, int(time.time())):
+            raise Denied("本次登录已结束，请返回 Stoat。")
+
+
+def approve(challenge, claim, mailbox_verified, *, remaining=GRANT_TTL):
+    """Record permission to redeem. The browser cannot create accounts."""
+    ttl = min(GRANT_TTL, int(remaining))
+    if ttl < 1:
+        raise Denied("本次登录已过期，请返回 Stoat 重新登录。")
+    with _APPROVAL_LOCK:
+        with transaction() as db:
+            now = int(time.time())
+            _clean(db, now)
+            db.execute("DELETE FROM sessions WHERE expires<=?", (now,))
+            if _closed(db, challenge, now):
+                raise Denied("这次登录已经确认。请回到 Stoat，或重新发起登录。")
+            _resolve(db, claim, mailbox_verified)
+            db.execute("INSERT INTO finished_logins VALUES (?,?)", (challenge, now + LOGIN_TTL))
+        _APPROVALS[challenge] = (claim, mailbox_verified, now + ttl)
+    return ttl
+
+
+def cancel_login(proof):
+    """Require the original app's proof, never its public browser challenge."""
+    if not TOKEN.fullmatch(proof):
+        raise Denied("登录请求无效。")
+    challenge = digest(proof)
+    with _APPROVAL_LOCK, transaction() as db:
+        now = int(time.time())
+        _clean(db, now)
+        _APPROVALS.pop(challenge, None)
+        db.execute("DELETE FROM grants WHERE challenge=?", (challenge,))
+        db.execute("INSERT OR REPLACE INTO finished_logins VALUES (?,?)", (challenge, now + LOGIN_TTL))
 
 
 def _session(db, token, now):
@@ -207,21 +255,31 @@ def _session(db, token, now):
 def redeem(proof):
     if not TOKEN.fullmatch(proof):
         raise Denied("登录请求无效。")
-    now = int(time.time())
     challenge = digest(proof)
-    with transaction() as db:
-        row = db.execute("DELETE FROM grants WHERE challenge=? AND expires>? RETURNING user_id",
-                         (challenge, now)).fetchone()
-        if not row:
-            if db.execute("SELECT 1 FROM finished_logins WHERE challenge=? AND expires>?",
-                          (challenge, now)).fetchone():
+    with _APPROVAL_LOCK, transaction() as db:
+        now = int(time.time())
+        approval = _APPROVALS.pop(challenge, None)
+        if approval:
+            claim, verified, expires = approval
+            if expires <= now:
                 raise Denied("此次登录已结束，请重新登录。")
-            return None
+            # Recheck ownership and create the account, identity and session
+            # together. A conflict consumes the grant and rolls back all writes.
+            user = _user(db, claim, verified)
+        else:
+            # An upgrade may leave a pre-existing, already-confirmed grant.
+            row = db.execute("DELETE FROM grants WHERE challenge=? AND expires>? RETURNING user_id",
+                             (challenge, now)).fetchone()
+            if not row:
+                if _closed(db, challenge, now):
+                    raise Denied("此次登录已结束，请重新登录。")
+                return None
+            user = row[0]
         token = secrets.token_urlsafe(32)
         # An offline sign-out can keep just this separate, delete-only ticket.
         # Neither it nor its digest grants permission to fetch the session key.
         ticket = secrets.token_urlsafe(32)
-        db.execute("INSERT INTO sessions VALUES (?,?,?)", (digest(token), row[0], now + SESSION_TTL))
+        db.execute("INSERT INTO sessions VALUES (?,?,?)", (digest(token), user, now + SESSION_TTL))
         db.execute("INSERT INTO revocations VALUES (?,?)", (digest(ticket), digest(token)))
         return dict(_session(db, token, now), token=token, ticket=ticket)
 

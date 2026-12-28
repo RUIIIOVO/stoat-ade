@@ -39,7 +39,31 @@ class Flow:
     verified: bool = False
     link: linking.Request | None = None
     provider_email: str = ""
-    resend: str = "1"
+    resend: str = ""
+    notice: str = ""
+    # Public selector only. The independent HttpOnly cookie authenticates
+    # the browser, and POSTs additionally require the CSRF token.
+    selector: str = field(default_factory=lambda: secrets.token_hex(10))
+
+    @property
+    def cookie_name(self):
+        return "__Host-stoat-" + self.selector
+
+    @property
+    def view_url(self):
+        page = "login" if self.challenge else "link"
+        return f"/{page}?view={self.selector}"
+
+    def check(self):
+        if self.expires <= time.monotonic():
+            raise auth.Denied("本次登录已过期，请返回 Stoat 重新登录。")
+        if self.stage == "done":
+            return
+        if self.link:
+            linking.check(self.link, self.subject, self.provider_email)
+        elif self.challenge:
+            auth.check_login(self.challenge)
+
 
 
 def inputs(value):
@@ -58,7 +82,7 @@ class Login(stoat_sync.Preferences):
     def view(self):
         return login_view.View(self.headers.get("Accept-Language", ""))
 
-    def page(self, data, sid=None, *, status=200):
+    def page(self, data, cookie=None, *, status=200):
         self.send_response(status)
         self.send_header("Content-Language", self.view.t("zh-CN", "en"))
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -66,8 +90,8 @@ class Login(stoat_sync.Preferences):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "same-origin")
         self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
-        if sid:
-            self.send_header("Set-Cookie", f"__Host-stoat={sid}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={auth.LOGIN_TTL}")
+        if cookie:
+            self.send_header("Set-Cookie", f"{cookie}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={auth.LOGIN_TTL}")
         self.end_headers()
         self.wfile.write(data)
 
@@ -105,10 +129,18 @@ class Login(stoat_sync.Preferences):
             return self.manage_link()
         if self.path != "/v1/session":
             return self.respond(404)
-        # Repeating a sign-out is safe when the first response was lost.
-        ticket = self.token("Revoke")
+        # Login cancellation can never delete a live session.
         try:
-            auth.revoke(ticket or self.token(), by_ticket=bool(ticket))
+            proof = self.token("Cancel")
+            if proof:
+                auth.cancel_login(proof)
+                challenge = auth.digest(proof)
+                with FLOW_LOCK:
+                    for sid in [k for k, flow in FLOWS.items() if flow.challenge == challenge]:
+                        del FLOWS[sid]
+            else:
+                ticket = self.token("Revoke")
+                auth.revoke(ticket or self.token(), by_ticket=bool(ticket))
         except auth.Denied:
             return self.respond(401)
         self.respond(204)
@@ -143,65 +175,163 @@ class Login(stoat_sync.Preferences):
     def browser(self):
         try:
             path = urlsplit(self.path)
-            if self.command == "GET" and self.path == "/link":
-                return self.begin(None)
-            if self.command == "GET" and path.path == "/login":
-                return self.begin(inputs(path.query).get("request", ""))
-            cookie = SimpleCookie(self.headers.get("Cookie", ""))
-            sid = cookie["__Host-stoat"].value if "__Host-stoat" in cookie else ""
+            cookies = SimpleCookie(self.headers.get("Cookie", ""))
+            now = time.monotonic()
             with FLOW_LOCK:
-                flow = FLOWS.get(sid)
-            if not flow or flow.expires <= time.monotonic():
-                raise auth.Denied("本次登录已过期，请返回 Stoat 重新登录。")
+                for key in list(FLOWS):
+                    if FLOWS[key].expires <= now:
+                        del FLOWS[key]
+                owned = [flow for name, cookie in cookies.items()
+                         if name.startswith("__Host-stoat-")
+                         and (flow := FLOWS.get(cookie.value)) and flow.cookie_name == name]
+
+            if self.command == "GET":
+                args = inputs(path.query)
+                if path.path in ("/link", "/login"):
+                    return self.open_page(owned, path.path, args)
+                flow = next((f for f in owned if matches(f.state, args.get("state", ""))), None)
+                if not flow or flow.provider not in LABELS or path.path != f"/oauth/{flow.provider}/callback":
+                    return self.respond(404)
+                with flow.lock:
+                    flow.check()
+                    return self.callback(flow, args)
+
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 2048:
+                return self.respond(400)
+            body = inputs(self.rfile.read(size).decode())
+            flow = next((f for f in owned if matches(f.csrf, body.get("csrf", ""))), None)
+            if not flow:
+                return self.page(self.view.error("stale"), status=403)
             with flow.lock:
-                if flow.stage == "done" or flow.expires <= time.monotonic():
-                    raise auth.Denied("本次登录已结束，请返回 Stoat。")
-                if self.command == "GET":
-                    if flow.provider not in LABELS or path.path != f"/oauth/{flow.provider}/callback":
-                        return self.respond(404)
-                    return self.callback(flow, inputs(path.query))
-                size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= 2048:
-                    return self.respond(400)
-                body = inputs(self.rfile.read(size).decode())
-                if not matches(flow.csrf, body.get("csrf", "")):
-                    return self.page(self.view.error("stale"), status=403)
+                flow.check()
                 return self.submit(flow, path.path, body)
         except auth.Denied as exc:
-            return self.page(self.view.error(str(exc)))
+            return self.page(self.view.error(str(exc)), status=403 if self.command == "POST" else 200)
         except Exception:
             # Provider and mail errors can include credentials.
             return self.page(self.view.error())
 
-    def begin(self, challenge):
-        if challenge is not None and not re.fullmatch("[a-f0-9]{64}", challenge):
-            raise auth.Denied("请从 Stoat 设置发起登录。")
-        now = time.monotonic()
-        sid = secrets.token_urlsafe()
-        flow = Flow(challenge or "", now + auth.LOGIN_TTL)
-        if challenge is None:
-            flow.stage = "device"
+    def open_page(self, owned, route, args):
+        if "view" in args:
+            for flow in owned:
+                if flow.view_url == self.path:
+                    with flow.lock:
+                        flow.check()
+                        return self.render(flow)
+            return self.page(self.view.error("stale"), status=403)
+
+        challenge = ""
+        if route == "/login":
+            challenge = args.get("request", "")
+            if not re.fullmatch("[a-f0-9]{64}", challenge):
+                raise auth.Denied("请从 Stoat 设置发起登录。")
+            for flow in owned:
+                if flow.challenge == challenge:
+                    with flow.lock:
+                        flow.check()
+                        return self.render(flow)
+            auth.check_login(challenge)
+        else:
+            # /link is a static address. Resume a claimed device only in its
+            # own browser. Different sessions can keep independent link tabs.
+            claimed = []
+            blank = None
+            for flow in owned:
+                if flow.challenge or flow.stage == "done":
+                    continue
+                with flow.lock:
+                    try:
+                        flow.check()
+                    except auth.Denied:
+                        continue
+                    if flow.link:
+                        claimed.append(flow)
+                    else:
+                        blank = flow
+            if claimed and args.get("new") != "1":
+                if len(claimed) > 1:
+                    return self.page(self.view.link_list(
+                        [(f.view_url, f.provider, auth.email_hint(f.link.email)) for f in claimed]))
+                with claimed[0].lock:
+                    claimed[0].check()
+                    return self.render(claimed[0])
+            if blank:
+                with blank.lock:
+                    blank.check()
+                    return self.render(blank)
+
+        sid = secrets.token_urlsafe(32)
+        flow = Flow(challenge, time.monotonic() + auth.LOGIN_TTL,
+                    stage="choose" if challenge else "device")
         with FLOW_LOCK:
-            for key in list(FLOWS):
-                if FLOWS[key].expires <= now:
-                    del FLOWS[key]
-            if len(FLOWS) >= 512:
+            if challenge and any(f.challenge == challenge for f in FLOWS.values()):
+                # A different browser must not claim a login already in progress.
+                return self.page(self.view.error("stale"), status=403)
+            if len(FLOWS) >= 512 or sum(f.stage != "done" for f in owned) >= 12:
                 return self.page(self.view.error("busy"), status=429)
             FLOWS[sid] = flow
-        if flow.stage == "device":
-            return self.page(self.view.link_device(flow.csrf), sid)
-        enabled = {key for key in (*LABELS, "email") if auth.configured(key)}
-        self.page(self.view.choose(flow.csrf, enabled), sid)
+        return self.render(flow, f"{flow.cookie_name}={sid}")
+
+    def redirect(self, flow):
+        # All successful form submissions and OAuth callbacks end in a GET.
+        # Refreshing the destination never repeats a code delivery or approval.
+        self.send_response(303)
+        self.send_header("Location", flow.view_url)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def render(self, flow, cookie=None):
+        view = self.view
+        view.can_switch_link = flow.link is not None and flow.stage != "done"
+        csrf = flow.csrf
+        now = time.monotonic()
+        if flow.stage == "done":
+            seconds = max(1, int(flow.expires - now))
+            data = view.link_success(seconds) if flow.link else view.success(seconds)
+        elif flow.stage == "device":
+            data = view.link_device(csrf)
+        elif flow.stage in ("choose", "link_choice", "oauth"):
+            if flow.link:
+                data = view.link_choice(csrf, flow.provider, auth.email_hint(flow.link.email))
+            else:
+                methods = {key for key in (*LABELS, "email") if auth.configured(key)}
+                data = view.choose(csrf, methods)
+        elif flow.stage == "address":
+            data = view.address(csrf, flow.provider)
+        elif flow.stage == "otp":
+            address = auth.email_hint(flow.link.email) if flow.link else flow.claim.email
+            notice = flow.notice if flow.deadline > now and flow.attempts else "expired"
+            data = view.otp(csrf, address, notice, flow.resend)
+        elif flow.stage in ("verify_address", "confirm"):
+            confirm = flow.stage == "confirm"
+            if flow.verified and flow.deadline <= now:
+                raise auth.Denied("验证码已失效，请重新登录。")
+            if flow.link:
+                name = (auth.email_hint(flow.provider_email) if flow.provider_email else
+                        LABELS[flow.provider] + " · …" + flow.subject[-4:])
+                data = view.link_proof(csrf, flow.provider, auth.email_hint(flow.link.email),
+                                       name, confirm=confirm)
+            elif confirm:
+                data = view.confirm(csrf, flow.claim.email, flow.challenge, flow.provider,
+                                    linked=bool(flow.claim.linked_account), existing=flow.claim.existing)
+            else:
+                data = view.verify_address(csrf, flow.provider, flow.claim.email)
+        else:
+            raise auth.Denied("本次登录已结束，请返回 Stoat。")
+        return self.page(data, cookie)
 
     def callback(self, flow, args):
         if flow.stage != "oauth" or not matches(flow.state, args.get("state", "")):
             raise auth.Denied("授权已失效，请重新登录。")
-        flow.state = ""
+        verifier, nonce = flow.verifier, flow.nonce
+        flow.state = flow.verifier = flow.nonce = ""
         if args.get("error") or not args.get("code"):
             raise auth.Denied("授权未完成。请返回 Stoat 重新选择登录方式。")
-        verifier, nonce = flow.verifier, flow.nonce
-        flow.verifier = flow.nonce = ""
         subject, email, trusted = auth.profile(flow.provider, args["code"], verifier, nonce)
+        flow.check()
         flow.subject = subject
         if flow.link:
             if trusted and email and not email.lower().endswith("@users.noreply.github.com"):
@@ -210,54 +340,33 @@ class Login(stoat_sync.Preferences):
             # Never accept a replacement destination, from the provider or the form.
             flow.claim = auth.Claim(flow.link.email, flow.provider, subject)
             flow.stage = "verify_address"
-            return self.page(self.view.link_proof(flow.csrf, flow.provider, auth.email_hint(flow.link.email),
-                                                  self.link_identity(flow)))
-        flow.claim = auth.propose(flow.provider, subject, email, trusted)
-        if not flow.claim:
-            flow.stage = "address"
-            return self.page(self.view.address(flow.csrf, flow.provider))
-        if flow.claim.needs_code:
-            flow.stage = "verify_address"
-            # Do not disclose whether an unverified mailbox already has an account.
-            return self.page(self.view.verify_address(flow.csrf, flow.provider, flow.claim.email))
-        return self.confirm(flow)
-
-    @staticmethod
-    def link_identity(flow):
-        if flow.provider_email:
-            return auth.email_hint(flow.provider_email)
-        return LABELS[flow.provider] + " · …" + flow.subject[-4:]
+        else:
+            flow.claim = auth.propose(flow.provider, subject, email, trusted)
+            if not flow.claim:
+                flow.stage = "address"
+            elif flow.claim.needs_code:
+                flow.stage = "verify_address"
+            else:
+                flow.stage = "confirm"
+        return self.redirect(flow)
 
     def challenge(self, flow):
-        if flow.link:
-            linking.check(flow.link, flow.subject, flow.provider_email)
+        # Consume the button even on failure. A timeout does not imply that
+        # the provider failed to deliver the previous message.
+        flow.resend = secrets.token_urlsafe()
         try:
             code = auth.send_otp(flow.claim.email)
         except auth.Denied:
             if flow.stage == "otp" and flow.deadline > time.monotonic() and flow.attempts:
-                return self.otp_page(flow, "limited")
+                flow.notice = "limited"
+                return self.redirect(flow)
             raise
         flow.code = code
         flow.attempts = 5
-        flow.deadline = time.monotonic() + 300
+        flow.deadline = min(flow.expires, time.monotonic() + 300)
         flow.stage = "otp"
-        if flow.link:
-            # A page reload must not resubmit an earlier resend button.
-            flow.resend = secrets.token_urlsafe()
-        return self.otp_page(flow)
-
-    def otp_page(self, flow, status=""):
-        email = auth.email_hint(flow.link.email) if flow.link else flow.claim.email
-        self.page(self.view.otp(flow.csrf, email, status, flow.resend))
-
-    def confirm(self, flow):
-        flow.stage = "confirm"
-        if flow.link:
-            linking.check(flow.link, flow.subject, flow.provider_email)
-            return self.page(self.view.link_proof(flow.csrf, flow.provider, auth.email_hint(flow.link.email),
-                                                  self.link_identity(flow), confirm=True))
-        self.page(self.view.confirm(flow.csrf, flow.claim.email, flow.challenge, flow.provider,
-                                   linked=bool(flow.claim.linked_account), existing=flow.claim.existing))
+        flow.notice = ""
+        return self.redirect(flow)
 
     def submit(self, flow, path, body):
         provider = path[1:]
@@ -266,23 +375,28 @@ class Login(stoat_sync.Preferences):
             flow.provider = flow.link.provider
             flow.stage = "link_choice"
             flow.expires = min(flow.expires, flow.link.expires)
-            return self.page(self.view.link_choice(flow.csrf, flow.provider, auth.email_hint(flow.link.email)))
-        if flow.stage in ("choose", "link_choice") and provider in auth.PROVIDERS and auth.configured(provider):
-            if flow.link:
-                if provider != flow.link.provider:
-                    return self.page(self.view.error("stale"), status=403)
-                linking.check(flow.link)
+            return self.redirect(flow)
+        if (flow.stage in ("choose", "link_choice", "oauth")
+                and provider in auth.PROVIDERS and auth.configured(provider)):
+            if flow.link and provider != flow.link.provider:
+                return self.page(self.view.error("stale"), status=403)
             flow.provider = provider
             flow.stage = "oauth"
+            flow.subject = flow.provider_email = ""
             flow.verifier = secrets.token_urlsafe(48)
             flow.state = secrets.token_urlsafe()
             flow.nonce = secrets.token_urlsafe()
             self.send_response(303)
             self.send_header("Location", auth.oauth_url(provider, flow.verifier, flow.state, flow.nonce))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Length", "0")
             self.end_headers()
-        elif path == "/email" and flow.stage in ("choose", "address"):
+        elif path == "/email" and (flow.stage in ("choose", "address")
+                                    or (flow.stage == "oauth" and not flow.link)):
             address = auth.email_key(body.get("email", ""))
+            if flow.stage == "oauth":
+                flow.state = flow.verifier = flow.nonce = flow.subject = flow.provider = ""
             flow.claim = auth.Claim(address, flow.provider, flow.subject)
             return self.challenge(flow)
         elif path == "/email" and (flow.stage == "verify_address" or (
@@ -291,22 +405,29 @@ class Login(stoat_sync.Preferences):
         elif path == "/verify" and flow.stage == "otp":
             if flow.deadline <= time.monotonic() or flow.attempts <= 0:
                 flow.code = ""
-                return self.otp_page(flow, "expired")
+                return self.redirect(flow)
             flow.attempts -= 1
             if not matches(flow.code, body.get("code", "")):
-                return self.otp_page(flow, "incorrect" if flow.attempts else "expired")
+                flow.notice = "incorrect"
+                return self.redirect(flow)
             flow.code = ""
             flow.verified = True
-            return self.confirm(flow)
+            flow.stage = "confirm"
+            return self.redirect(flow)
         elif path == "/approve" and flow.stage == "confirm":
-            flow.stage = "done"
+            if flow.verified and flow.deadline <= time.monotonic():
+                raise auth.Denied("验证码已失效，请重新登录。")
             if flow.link:
-                if not flow.verified or not flow.subject or flow.deadline <= time.monotonic():
+                if not flow.verified or not flow.subject:
                     raise auth.Denied("验证码已失效，请重新登录。")
                 remaining = linking.check(flow.link, flow.subject, flow.provider_email, approve=True)
-                return self.page(self.view.link_success(remaining))
-            auth.approve(flow.challenge, flow.claim, flow.verified)
-            self.page(self.view.success(auth.GRANT_TTL))
+            else:
+                remaining = auth.approve(flow.challenge, flow.claim, flow.verified,
+                                         remaining=flow.expires - time.monotonic())
+            flow.stage = "done"
+            flow.claim = None
+            flow.expires = min(flow.expires, time.monotonic() + remaining)
+            return self.redirect(flow)
         else:
             self.page(self.view.error("stale"), status=403)
 

@@ -18,10 +18,15 @@ class IdentityTests(unittest.TestCase):
         db = patch.object(auth, "DB", Path(temp.name)/"db")
         db.start()
         self.addCleanup(db.stop)
+        self.enterContext(patch.object(auth, "_APPROVALS", {}))
         auth.initialize()
 
     def approve(self, claim, verified=False):
-        return auth.approve(secrets.token_hex(32), claim, verified)
+        proof = secrets.token_urlsafe(32)
+        auth.approve(auth.digest(proof), claim, verified)
+        issued = auth.redeem(proof)
+        auth.revoke(issued["token"])
+        return issued["profile"]["id"]
 
     @patch.dict(os.environ, {"MAIL_PROVIDER":"tencent", "MAIL_LIMIT":"1", "SES_SECRET_ID":"fixture",
                              "SES_SECRET_KEY":"fixture", "SES_FROM":"no-reply@example.org", "SES_TEMPLATE_ID":"1"})
@@ -107,9 +112,10 @@ class IdentityTests(unittest.TestCase):
 
     def test_grant_is_one_use_and_bound_to_device(self):
         proof = secrets.token_urlsafe(32)
-        user = auth.approve(auth.digest(proof), auth.Claim("user@example.com"), True)
+        auth.approve(auth.digest(proof), auth.Claim("user@example.com"), True)
         self.assertIsNone(auth.redeem(secrets.token_urlsafe(32)))
         issued = auth.redeem(proof)
+        user = issued["profile"]["id"]
         with self.assertRaises(auth.Denied):
             auth.redeem(proof)
         with self.assertRaises(auth.Denied):
@@ -127,6 +133,52 @@ class IdentityTests(unittest.TestCase):
         auth.revoke(issued["ticket"], by_ticket=True)
         self.assertIsNone(auth.restore(issued["token"]))
         auth.revoke(issued["ticket"], by_ticket=True)
+
+    def test_consumption_rechecks_competing_verified_subjects_atomically(self):
+        first, second = (secrets.token_urlsafe(32) for _ in range(2))
+        for proof, provider in [(first,"google"),(second,"github")]:
+            claim = auth.propose(provider,provider+"-subject","owner@example.org",True)
+            auth.approve(auth.digest(proof),claim,False)
+        def consume(proof):
+            try:
+                return auth.redeem(proof) is not None
+            except auth.Denied:
+                return False
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(consume, [first, second])),[False,True])
+        for proof in (first,second):
+            with self.assertRaises(auth.Denied):
+                auth.redeem(proof)
+        with auth.transaction() as db:
+            for table in ("accounts","sessions","identities","revocations"):
+                self.assertEqual(db.execute("SELECT count(*) FROM "+table).fetchone()[0],1)
+
+    def test_expired_or_interrupted_approval_never_writes_identity(self):
+        for reason in ("expiry","restart","cancel"):
+            proof = secrets.token_urlsafe(32)
+            now = int(time.time())
+            with patch.object(auth.time,"time",return_value=now):
+                auth.approve(auth.digest(proof),auth.Claim("person@example.org"),True)
+            if reason=="restart":
+                auth._APPROVALS.clear()
+            elif reason=="cancel":
+                auth.cancel_login(proof)
+            with patch.object(auth.time,"time",return_value=now + (auth.GRANT_TTL if reason=="expiry" else 0)):
+                with self.assertRaises(auth.Denied):
+                    auth.redeem(proof)
+            with auth.transaction() as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM accounts").fetchone(),(0,))
+
+    def test_legacy_grant_is_still_one_use(self):
+        user = self.approve(auth.Claim("legacy@example.net"),True)
+        proof = secrets.token_urlsafe(32)
+        now = int(time.time())
+        with auth.transaction() as db:
+            db.execute("INSERT INTO grants VALUES (?,?,?)",(auth.digest(proof),user,now+90))
+            db.execute("INSERT INTO finished_logins VALUES (?,?)",(auth.digest(proof),now+600))
+        self.assertEqual(auth.redeem(proof)["profile"]["id"],user)
+        with self.assertRaises(auth.Denied):
+            auth.redeem(proof)
 
     def test_sessions_are_independent_and_expiry_is_absolute(self):
         now = int(time.time())
