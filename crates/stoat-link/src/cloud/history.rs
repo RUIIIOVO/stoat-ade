@@ -68,14 +68,6 @@ pub struct Preview {
     preferences: Preferences,
 }
 
-/// Returns the actual data acknowledged by the service for the new baseline.
-#[derive(Clone)]
-pub struct Restored {
-    owner: Weak<Account>,
-    pub revision: u64,
-    pub preferences: Preferences,
-}
-
 fn check(owner: &Weak<Account>, account: &Arc<Account>) -> Result<(), Error> {
     if !account.is_active() {
         return Err(Error::Code);
@@ -264,43 +256,8 @@ impl Preview {
         &self.preferences
     }
 
-    /// First compare against current local AND cloud values. Build the approved
-    /// document with the sync engine, preserving excluded settings and other
-    /// platforms' shortcuts. Never auto-retry a restore after Conflict or Missing.
-    pub fn confirm_restore(
-        &self,
-        account: &Arc<Account>,
-        approved: Preferences,
-    ) -> Result<Job<Restored>, Error> {
-        check(&self.owner, account)?;
-        let current = self.current;
-        if current >= MAX_REVISION {
-            return Err(Error::Conflict);
-        }
-        let source = self.version.revision;
-        spawn(account, move |owner| async move {
-            let revision = current + 1;
-            let req = http()?
-                .put(format!("{URL}/history/{source}"))
-                .header(header::IF_MATCH, format!(r#""{current}""#))
-                .body(owner.seal(&approved, revision)?);
-            let (tag, _) = exchange(&owner, req, 0).await?;
-            if tag != format!(r#""{revision}""#) {
-                return Err(Error::Invalid);
-            }
-            Ok(Restored {
-                owner: Arc::downgrade(&owner),
-                revision,
-                preferences: approved,
-            })
-        })
-    }
-}
-
-impl Restored {
-    pub fn belongs_to(&self, account: &Arc<Account>) -> bool {
-        check(&self.owner, account).is_ok()
-    }
+    // Restores always go through Engine::confirm, which retains excluded
+    // platform groups and validates the source at the instant of the write.
 }
 
 #[cfg(test)]

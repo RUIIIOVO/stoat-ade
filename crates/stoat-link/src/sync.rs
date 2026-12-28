@@ -5,11 +5,14 @@
 //! [Engine::request] on "Sync now", and use a [Review]'s ID for decisions.
 //! Persist the record with the local settings after changes. Only [View] is
 //! for display. Never put the record into exports or a second device's state.
+mod history;
 mod merge;
 use crate::{
     cloud::{self, Account, Action, Error, Reply},
     preferences::Preferences,
 };
+use history::History;
+pub use history::{HistoryAction, HistoryView};
 pub use merge::{Change, Device, Import, Reason, Review, Side, Value};
 use merge::{Head, Plan};
 use serde::{Deserialize, Serialize};
@@ -93,6 +96,7 @@ pub struct View<'a> {
     pub pending_local: bool,
     pub review: Option<&'a Review>,
     pub can_confirm: bool,
+    pub history: Option<HistoryView<'a>>,
 }
 
 struct Job {
@@ -120,7 +124,19 @@ enum Request {
         result: Preferences,
         skip_keys: bool,
         stale: bool,
+        restoring: bool,
     },
+}
+
+impl Request {
+    fn restoring(&self) -> bool {
+        match self {
+            Self::Fetch(Read::Restore { .. }) => true,
+            Self::Fetch(Read::Confirm(plan)) => plan.history.is_some(),
+            Self::Store { restoring, .. } => *restoring,
+            _ => false,
+        }
+    }
 }
 enum Stage {
     Rest(Status),
@@ -135,6 +151,7 @@ pub struct Engine {
     record: Option<Record>,
     local: Option<Preferences>,
     stage: Stage,
+    history: Option<History>,
     foreground: bool,
     due: Option<Instant>,
     retries: usize,
@@ -149,6 +166,7 @@ impl Engine {
             record: saved,
             local: None,
             stage: Stage::Rest(Status::SignedOut),
+            history: None,
             foreground: false,
             due: None,
             retries: 0,
@@ -180,6 +198,7 @@ impl Engine {
             });
         }
         self.stage = Stage::Rest(Status::Idle);
+        self.history = None;
         self.local = None;
         self.foreground = false;
         self.retries = 0;
@@ -227,6 +246,7 @@ impl Engine {
             pending_local: bound && base.is_some_and(|b| self.local.as_ref() != Some(&b.prefs)),
             review: self.review(),
             can_confirm: self.review().is_some_and(Review::ready),
+            history: self.history.as_ref().map(History::view),
         }
     }
 
@@ -235,6 +255,9 @@ impl Engine {
     pub fn next_wake(&self) -> Option<Duration> {
         if !self.foreground {
             return None;
+        }
+        if let Some(history) = &self.history {
+            return history.next_wake();
         }
         match self.stage {
             Stage::Queued(_) => Some(Duration::ZERO),
@@ -279,7 +302,8 @@ impl Engine {
     /// Start a comparison on the next foreground poll. A second button tap
     /// cannot run a parallel write or clear a pending decision.
     pub fn request(&mut self) -> bool {
-        if !matches!(self.stage, Stage::Rest(_))
+        if self.history.is_some()
+            || !matches!(self.stage, Stage::Rest(_))
             || matches!(self.status(), Status::SignedOut | Status::Expired)
         {
             return false;
@@ -293,7 +317,7 @@ impl Engine {
     /// The version shown in the history list must still be the current head.
     /// Pass the session used to fetch the historical data, not whichever
     /// account is visible when the response happens to arrive.
-    pub fn restore(
+    pub(crate) fn restore(
         &mut self,
         account: &Arc<Account>,
         snapshot: Preferences,
@@ -308,7 +332,8 @@ impl Engine {
             && self.queue_restore(snapshot, version, head)
     }
     fn queue_restore(&mut self, snapshot: Preferences, version: u64, head: u64) -> bool {
-        if !snapshot.valid()
+        if self.history.is_some()
+            || !snapshot.valid()
             || version == 0
             || version >= head
             || !matches!(self.stage, Stage::Rest(_))
@@ -327,7 +352,7 @@ impl Engine {
     }
 
     pub fn set_automatic(&mut self, enabled: bool) -> bool {
-        if matches!(self.status(), Status::SignedOut | Status::Expired) {
+        if self.history.is_some() || matches!(self.status(), Status::SignedOut | Status::Expired) {
             return false;
         }
         let Some(r) = &mut self.record else {
@@ -351,7 +376,8 @@ impl Engine {
     /// A disabled OS group is removed from both directions and from the
     /// checkpoint. Re-enabling it compares against the current cloud copy.
     pub fn set_shortcuts(&mut self, enabled: bool) -> bool {
-        if !self.device.supports_keys()
+        if self.history.is_some()
+            || !self.device.supports_keys()
             || matches!(
                 self.status(),
                 Status::SignedOut | Status::Expired | Status::Uploading
@@ -441,6 +467,7 @@ impl Engine {
             self.bind(&account.profile().id);
             self.session = Some(account.clone());
         }
+        let history_changed = foreground && self.poll_history();
         let changed = self.advance(
             Instant::now(),
             local,
@@ -459,7 +486,7 @@ impl Engine {
             self.stage = Stage::Rest(Status::Expired);
             return true;
         }
-        attached || changed
+        attached || changed || history_changed
     }
 
     fn advance(
@@ -483,24 +510,12 @@ impl Engine {
                     request: Request::Fetch(read),
                     ..
                 } => Stage::Queued(read),
-                Stage::Waiting {
-                    job,
-                    request:
-                        Request::Store {
-                            revision,
-                            result,
-                            skip_keys,
-                            ..
-                        },
-                } => Stage::Waiting {
-                    job,
-                    request: Request::Store {
-                        revision,
-                        result,
-                        skip_keys,
-                        stale: true,
-                    },
-                },
+                Stage::Waiting { job, mut request } => {
+                    if let Request::Store { stale, .. } = &mut request {
+                        *stale = true;
+                    }
+                    Stage::Waiting { job, request }
+                }
                 _ => unreachable!(),
             }
         }
@@ -528,7 +543,9 @@ impl Engine {
                 // must never overwrite edits made while it was in flight.
                 *stale = true;
                 self.recheck = true;
-            } else if matches!(self.stage, Stage::Review(_)) {
+            } else if matches!(self.stage, Stage::Review(_))
+                || matches!(&self.stage, Stage::Waiting { request, .. } if request.restoring())
+            {
                 self.rebase();
             } else if edited && matches!(self.stage, Stage::Waiting { .. }) {
                 self.recheck = true;
@@ -551,6 +568,9 @@ impl Engine {
         if entered && self.automatic() && matches!(self.stage, Stage::Rest(_)) && self.due.is_none()
         {
             self.due = Some(now);
+        }
+        if self.history.is_some() {
+            return changed;
         }
         if self.due.is_some_and(|due| now >= due) && matches!(self.stage, Stage::Rest(_)) {
             self.queue(Read::Compare);
@@ -602,6 +622,12 @@ impl Engine {
                     ) if response.revision == revision && response.preferences.is_none() => {
                         self.complete(&local, result, revision, skip_keys, apply);
                     }
+                    (request, Err(e)) if request.restoring() => {
+                        // Never turn a rejected restore into an ordinary write.
+                        self.recheck = true;
+                        self.fail(e, now);
+                        self.due = None;
+                    }
                     (Request::Store { .. }, Err(Error::Conflict)) => self.queue(Read::Recheck),
                     (request, Err(e)) => {
                         self.recheck |= !matches!(request, Request::Fetch(Read::Compare));
@@ -621,6 +647,9 @@ impl Engine {
             Err(e) => {
                 self.recheck |= !matches!(request, Request::Fetch(Read::Compare));
                 self.fail(e, now);
+                if request.restoring() {
+                    self.due = None;
+                }
             }
         }
     }
@@ -719,7 +748,13 @@ impl Engine {
         let prefs = plan.candidate();
         let version = plan.review.revision;
         if let Some(payload) = plan.upload(&prefs) {
-            let action = if version == 0 {
+            let action = if let Some(source) = &plan.history {
+                Action::Restore {
+                    preferences: payload,
+                    source: source.revision,
+                    head: version,
+                }
+            } else if version == 0 {
                 Action::Create(payload)
             } else {
                 Action::Upload(payload, version)
@@ -730,6 +765,7 @@ impl Engine {
                     result: prefs,
                     skip_keys: plan.preserves_keys(),
                     stale: false,
+                    restoring: plan.history.is_some(),
                 },
                 start(action),
                 now,

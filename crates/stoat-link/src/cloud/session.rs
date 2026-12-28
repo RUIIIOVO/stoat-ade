@@ -555,6 +555,45 @@ mod tests {
     }
 
     #[test]
+    fn deferred_history_never_executes_after_switching_accounts() {
+        use crate::sync::{Device, Engine, HistoryAction, HistoryView};
+        let user = account(&wire());
+        let other = account(&wire());
+        let local = Preferences {
+            version: 1,
+            shortcuts: Default::default(),
+            language: "en".into(),
+            theme: "auto".into(),
+            chat_size: 16,
+            terminal_size: 14,
+            line_height: 1.5,
+            cursor: "bar".into(),
+            ligatures: false,
+            start_terminal: false,
+        };
+        let mut sync = Engine::new(Device::mobile(), None);
+        assert!(!sync.history(HistoryAction::List));
+        sync.poll(Some(&user), &local, true, |_| panic!());
+        assert!(!sync.history(HistoryAction::Enable { id: 1 }));
+        assert!(!sync.history(HistoryAction::ConfirmDisableAndErase { id: 1 }));
+        assert!(sync.history(HistoryAction::List));
+        assert!(!sync.history(HistoryAction::List));
+        assert!(!sync.request());
+        assert!(matches!(sync.view().history, Some(HistoryView::Loading)));
+        assert_eq!(sync.next_wake(), Some(Duration::ZERO));
+        // A new session arrives before a network request can be dispatched.
+        sync.poll(Some(&other), &local, false, |_| panic!());
+        assert!(sync.view().history.is_none());
+        assert_eq!(sync.next_wake(), None);
+        assert!(!sync.history(HistoryAction::List));
+        sync.poll(Some(&other), &local, true, |_| panic!());
+        assert!(sync.history(HistoryAction::List));
+        assert!(sync.history(HistoryAction::Close));
+        assert!(sync.request());
+        assert!(!sync.history(HistoryAction::List));
+    }
+
+    #[test]
     fn account_settings_survive_new_login_sessions() {
         let first = wire();
         let mut next = wire();
@@ -576,6 +615,24 @@ mod tests {
         let data = a.seal(&p, 2).unwrap();
         assert_eq!(b.open(data.clone(), 2).unwrap(), p);
         assert_eq!(b.open(data, 3), Err(Error::Invalid));
-        assert!(http().is_ok());
+        let restore = |source| {
+            cloud::prepare(
+                &b,
+                Action::Restore {
+                    preferences: p.clone(),
+                    head: 9,
+                    source,
+                },
+            )
+        };
+        assert!(matches!(restore(9), Err(Error::Invalid)));
+        let (request, next) = restore(2).unwrap();
+        assert_eq!(next, Some(10));
+        let request = request.build().unwrap();
+        assert_eq!(request.url().path(), "/v1/preferences/history/2");
+        assert_eq!(request.method(), reqwest::Method::PUT);
+        assert_eq!(request.headers()["if-match"], r#""9""#);
+        let body = request.body().unwrap().as_bytes().unwrap().to_vec();
+        assert_eq!(a.open(body, 10).unwrap(), p);
     }
 }

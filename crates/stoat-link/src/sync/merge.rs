@@ -404,6 +404,8 @@ impl Plan {
                 payload.shortcuts.insert(os.clone(), group.clone());
             }
         }
-        (payload != head.prefs).then_some(payload)
+        // A restore is a deliberate new revision, even if a device already
+        // matches the selected version. The server must check it still exists.
+        (self.history.is_some() || payload != head.prefs).then_some(payload)
     }
 }

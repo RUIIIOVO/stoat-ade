@@ -80,6 +80,11 @@ pub(crate) fn http() -> Result<reqwest::Client, Error> {
 pub enum Action {
     Create(Preferences),
     Upload(Preferences, u64),
+    Restore {
+        preferences: Preferences,
+        source: u64,
+        head: u64,
+    },
     Download,
 }
 pub struct Reply {
@@ -112,28 +117,45 @@ pub(crate) fn start_cancellable(
         });
     Ok((rx, task.abort_handle()))
 }
-async fn exchange(account: &Account, action: Action) -> Result<Reply, Error> {
+fn prepare(
+    account: &Account,
+    action: Action,
+) -> Result<(reqwest::RequestBuilder, Option<u64>), Error> {
     let http = http()?;
-    let (req, expected) = match action {
+    let update = |p: Preferences, version: u64, url: &str| {
+        if version == 0 || version >= 999_999_999_999_999 {
+            return Err(Error::Conflict);
+        }
+        Ok((
+            http.put(url)
+                .header("If-Match", format!(r#""{version}""#))
+                .body(account.seal(&p, version + 1)?),
+            Some(version + 1),
+        ))
+    };
+    Ok(match action {
         Action::Create(p) => (
             http.put(URL)
                 .header("If-None-Match", "*")
                 .body(account.seal(&p, 1)?),
             Some(1),
         ),
-        Action::Upload(p, n) => {
-            if n == 0 || n >= 1_000_000_000_000_000 {
-                return Err(Error::Conflict);
+        Action::Upload(p, n) => return update(p, n, URL),
+        Action::Restore {
+            preferences,
+            source,
+            head,
+        } => {
+            if source == 0 || source >= head {
+                return Err(Error::Invalid);
             }
-            (
-                http.put(URL)
-                    .header("If-Match", format!(r#""{n}""#))
-                    .body(account.seal(&p, n + 1)?),
-                Some(n + 1),
-            )
+            return update(preferences, head, &format!("{URL}/history/{source}"));
         }
         Action::Download => (http.get(URL), None),
-    };
+    })
+}
+async fn exchange(account: &Account, action: Action) -> Result<Reply, Error> {
+    let (req, expected) = prepare(account, action)?;
     if !account.is_active() {
         return Err(Error::Code);
     }
@@ -148,7 +170,8 @@ async fn exchange(account: &Account, action: Action) -> Result<Reply, Error> {
             account.deactivate();
             return Err(Error::Code);
         }
-        412 => return Err(Error::Conflict),
+        409 | 412 | 428 => return Err(Error::Conflict),
+        400 | 413 => return Err(Error::Invalid),
         404 => return Err(Error::Missing),
         429 => return Err(Error::Limited),
         _ => return Err(Error::Offline),

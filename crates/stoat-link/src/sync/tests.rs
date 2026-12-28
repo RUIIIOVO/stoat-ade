@@ -486,7 +486,12 @@ fn history_restore_compares_current_head_and_keeps_foreign_shortcuts() {
     app.get(4, head.clone());
     assert_eq!(app.engine.review().unwrap().reason, Reason::Restore);
     app.confirm();
-    let Some(Action::Upload(restored, 4)) = app.get(4, head.clone()) else {
+    let Some(Action::Restore {
+        preferences: restored,
+        source: 1,
+        head: 4,
+    }) = app.get(4, head.clone())
+    else {
         panic!()
     };
     assert_eq!(restored.shortcuts, head.shortcuts);
@@ -568,7 +573,12 @@ fn restoring_history_without_this_platform_cannot_overwrite_its_shortcuts() {
     assert_eq!(review.cloud_changes.len(), 1);
     assert_eq!(review.cloud_changes[0].field, "language");
     app.confirm();
-    let Some(Action::Upload(payload, 4)) = app.get(4, cloud.clone()) else {
+    let Some(Action::Restore {
+        preferences: payload,
+        source: 2,
+        head: 4,
+    }) = app.get(4, cloud.clone())
+    else {
         panic!()
     };
     assert_eq!(payload.shortcuts, cloud.shortcuts);
@@ -618,9 +628,60 @@ fn skip_colliding_keys_during_history_restore_keeps_the_selected_version() {
     assert_eq!(review.history_revision, Some(2));
     assert_eq!(review.changes.len(), 1);
     app.confirm();
-    let Some(Action::Upload(payload, 4)) = app.get(4, head.clone()) else {
+    let Some(Action::Restore {
+        preferences: payload,
+        source: 2,
+        head: 4,
+    }) = app.get(4, head.clone())
+    else {
         panic!()
     };
     assert_eq!(payload.terminal_size, 17);
     assert_eq!(payload.shortcuts, head.shortcuts);
+}
+
+#[test]
+fn restoring_when_cloud_is_already_equal_still_checks_archive() {
+    let mut app = Local::new(Device::mobile());
+    let snapshot = defaults();
+    app.prefs.theme = "dark".into();
+    assert!(app.engine.queue_restore(snapshot.clone(), 3, 4));
+    app.pump();
+    app.get(4, snapshot.clone());
+    app.confirm();
+    let action = app.get(4, snapshot);
+    assert!(
+        matches!(
+            action,
+            Some(Action::Restore {
+                source: 3,
+                head: 4,
+                ..
+            })
+        ),
+        "the archive may have expired while the user was choosing"
+    );
+    assert_eq!(app.applied, 0);
+    app.reply(Err(Error::Missing));
+    assert_eq!(app.status(), Status::Outdated);
+    assert_eq!(app.applied, 0);
+    assert_eq!(app.prefs.theme, "dark");
+}
+
+#[test]
+fn stale_restore_never_becomes_a_regular_upload() {
+    let mut app = Local::new(Device::mobile());
+    app.checkpoint();
+    let mut snapshot = defaults();
+    snapshot.language = "zh".into();
+    assert!(app.engine.queue_restore(snapshot, 2, 4));
+    app.pump();
+    app.get(4, defaults());
+    app.confirm();
+    app.get(4, defaults());
+    app.reply(Err(Error::Conflict));
+    assert_eq!(app.status(), Status::Outdated);
+    assert!(app.engine.next_wake().is_none());
+    assert_eq!(app.prefs.language, "auto");
+    assert_eq!(app.engine.view().revision, Some(1));
 }
