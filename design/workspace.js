@@ -188,7 +188,7 @@ function message(m, i, p) {
     ? `<div class="attachment">${icon('paperclip')}${text(m.attached)}</div>`
     : '';
   return `<article class="msg ${m.role}">${trace}${attached}<div class="prose">${e(m.body)}</div>${files}
-    ${m.role === 'reply' ? ib('copy:' + mid, 'copy', t('复制回复', 'Copy response'), 'copy') : ''}
+    ${ib('copy:' + mid, 'copy', m.role === 'user' ? t('复制消息', 'Copy message') : t('复制回复', 'Copy response'), 'copy')}
   </article>`;
 }
 function approval(p) {

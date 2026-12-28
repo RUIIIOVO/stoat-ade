@@ -78,6 +78,16 @@ fn editor(
         };
 
     let pane = app.state.panes.get_mut(&id).unwrap();
+    if ui.input(|i| {
+        i.pointer.secondary_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))
+    }) && ui.memory(|m| m.had_focus_last_frame(key))
+        && let Some(range) = TextEdit::load_state(ui.ctx(), key).and_then(|s| s.cursor.char_range())
+        && !range.is_empty()
+        && range.as_sorted_char_range().end <= pane.draft.chars().count()
+    {
+        app.workspace_ui
+            .offer_copy(id, range.slice_str(&pane.draft).to_owned());
+    }
     let hint = if pane.recipient.is_some() {
         prefs.t("输入要转发的消息", "Write a message").to_owned()
     } else {
@@ -91,10 +101,13 @@ fn editor(
     };
     let input = ScrollArea::vertical()
         .id_salt(("input", id))
+        .min_scrolled_height(0.)
+        .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL)
+        .animated(false)
         .auto_shrink([false, false])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .show(&mut field, |ui| {
-            TextEdit::multiline(&mut pane.draft)
+            let mut input = TextEdit::multiline(&mut pane.draft)
                 .id(key)
                 .margin(0)
                 .frame(false)
@@ -112,7 +125,23 @@ fn editor(
                 .desired_width(rect.width())
                 .desired_rows(1)
                 .layouter(&mut layout)
-                .show(ui)
+                .show(ui);
+            if input.response.dragged_by(egui::PointerButton::Primary) {
+                // TextEdit maps an out-of-bounds pointer into offscreen rows.
+                // Keep the moving end on the visible row until scrolling reveals more.
+                if let Some(pos) = input.response.interact_pointer_pos()
+                    && !rect.y_range().contains(pos.y)
+                    && let Some(mut range) = input.cursor_range
+                {
+                    let point = pos2(pos.x, pos.y.clamp(rect.top(), rect.bottom()));
+                    range.primary = input.galley.cursor_from_pos(point - input.galley_pos);
+                    input.state.cursor.set_char_range(Some(range));
+                    input.state.clone().store(ui.ctx(), key);
+                }
+                ui.scroll_to_rect(rect, None);
+                super::scroll_selection(ui, rect);
+            }
+            input
         })
         .inner;
     if pane.draft.is_empty() {
@@ -665,6 +694,7 @@ pub(super) fn show(
     body: Rect,
     session: &mut super::Session,
     request: bool,
+    multi: bool,
 ) -> f32 {
     let c = palette(ui.ctx());
     let pane = &app.state.panes[&id];
@@ -725,27 +755,15 @@ pub(super) fn show(
         vec2(card.width() - 2. * sp::BLOCK_GAP, field_height),
     );
     let (focused, submit) = editor(ui, app, id, field, &mut session.composing, request, c);
-    if focused {
-        painter.rect_stroke(
-            card.expand(1.5),
-            22,
-            (3., c.accent.gamma_multiply(0.07)),
-            StrokeKind::Middle,
-        );
-    }
-    painter.rect_stroke(
-        card,
-        20,
-        (
-            1.,
-            if focused {
-                mix(c.surface, c.accent, 0.6)
-            } else {
-                c.outline
-            },
-        ),
-        StrokeKind::Inside,
-    );
+    // A split already has a focus outline. Never flash a second one as
+    // focus moves from the old draft to the new pane.
+    let stroke = if multi {
+        c.outline
+    } else {
+        let amount = crate::visual::fade(ui.ctx(), Id::new(("draft-outline", id)), focused);
+        c.outline.lerp_to_gamma(c.accent, 0.55 * amount)
+    };
+    painter.rect_stroke(card, 20, (1., stroke), StrokeKind::Inside);
     let left = Rect::from_min_size(
         card.left_bottom()
             + vec2(

@@ -42,8 +42,15 @@ fn bubbles_fit_short_prompts_and_keep_multiline_leading() {
     frame(&ctx, vec![], |ui| {
         let c = palette(&ctx);
         let right = ui.available_rect_before_wrap().right();
-        let short = user(ui, "say hi", 16., c);
-        let long = user(ui, &"some long words ".repeat(16), 16., c);
+        let short = user(ui, "say hi", 16., c, &mut Blocks::default(), "Copy message");
+        let long = user(
+            ui,
+            &"some long words ".repeat(16),
+            16.,
+            c,
+            &mut Blocks::default(),
+            "Copy message",
+        );
         assert!((short.right() - right).abs() <= 1.);
         assert!((long.right() - right).abs() <= 1.);
         assert!(short.width() < 100.);
@@ -59,7 +66,9 @@ fn rich_reply_lays_out_heading_table_nested_list_and_fenced_code() {
     crate::visual::install(&ctx);
     let prefs = Settings::default();
     let text = "## 进度\n\n**已完成** `build`\n\n- 外层\n  - 内层\n\n|任务|状态|\n|---|---|\n|打包|完成|\n\n```rust\nlet x = 42;\n```";
-    let output = frame(&ctx, vec![], |ui| reply(ui, text, &prefs, palette(&ctx)));
+    let output = frame(&ctx, vec![], |ui| {
+        reply(ui, text, &prefs, palette(&ctx), &mut Blocks::default())
+    });
     let label = |s: &str| {
         labels(&output)
             .find(|t| t.galley.text() == s)
@@ -96,6 +105,7 @@ fn wrapped_link_clicks_only_open_web_urls_and_file_paths_copy() {
             "[多行链接 test test test test test](https://example.org/a)\n\n[文件](src/a.rs)\n\n[禁用](javascript:void)\n\nhttps://example.org/",
             &prefs,
             palette(&ctx),
+            &mut Blocks::default(),
         );
     };
     let output = frame(&ctx, vec![], draw);
@@ -143,7 +153,14 @@ fn reasoning_tool_and_file_toggle_independently() {
     ];
     let draw = |ui: &mut Ui| {
         for (n, entry) in entries.iter().enumerate() {
-            detail(ui, Id::new(n), entry, &prefs, palette(&ctx));
+            detail(
+                ui,
+                Id::new(n),
+                entry,
+                &prefs,
+                palette(&ctx),
+                &mut Blocks::default(),
+            );
         }
     };
     let mut output = frame(&ctx, vec![], draw);
@@ -169,7 +186,7 @@ fn code_copy_keeps_indentation_and_reply_copy_keeps_markdown() {
     let ctx = Context::default();
     let prefs = Settings::default();
     let text = "Here is the code.\n\n```python\nif True:\n    print('ok')\n```";
-    let draw = |ui: &mut Ui| reply(ui, text, &prefs, palette(&ctx));
+    let draw = |ui: &mut Ui| reply(ui, text, &prefs, palette(&ctx), &mut Blocks::default());
     let out = frame(&ctx, vec![], draw);
     let controls: Vec<_> = out
         .shapes

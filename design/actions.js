@@ -544,7 +544,15 @@ function act(el) {
     case 'copy':
       navigator.clipboard
         .writeText(p.messages[value].body)
-        .then(() => notice(t('已复制', 'Copied')))
+        .then(() => {
+          el.classList.add('copied');
+          el.innerHTML = icon('check');
+          clearTimeout(el.copyTimer);
+          el.copyTimer = setTimeout(() => {
+            el.classList.remove('copied');
+            el.innerHTML = icon('copy');
+          }, 1200);
+        })
         .catch(() => notice(t('请选择文字复制', 'Select text to copy')));
       break;
     case 'model':
@@ -875,6 +883,7 @@ document.addEventListener('contextmenu', (ev) => {
   const row = ev.target.closest('[data-node]');
   const folder = ev.target.closest('[data-space]');
   if (!folder && !pane) return;
+  if (pane && ev.target.closest('.thread') && getSelection().toString()) return;
   if (pane && (ev.altKey || ev.target.closest('input,textarea,[contenteditable]'))) return;
   ev.preventDefault();
   const point = { x: ev.clientX, y: ev.clientY };

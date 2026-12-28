@@ -22,6 +22,7 @@ struct Session {
     choices: stoat_link::Choices,
     earlier: usize,
     hold_scroll: bool,
+    selection: thread::Selection,
     tried_resume: bool,
     handoff_until: Option<std::time::Instant>,
 }
@@ -93,7 +94,38 @@ fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-pub fn show(ui: &mut Ui, app: &mut App, id: u64) {
+// ScrollArea ignores wheel events during a drag. Route them only to the
+// selection owner, and keep scrolling while the pointer rests on an edge.
+fn scroll_selection(ui: &Ui, viewport: Rect) {
+    let Some(pointer) = ui.ctx().pointer_interact_pos() else {
+        return;
+    };
+    let (wheel, dt) = ui.input_mut(|i| {
+        (
+            std::mem::take(&mut i.smooth_scroll_delta.y),
+            i.stable_dt.min(0.05),
+        )
+    });
+    let edge = (viewport.height() * 0.2).min(20.);
+    let top = viewport.top() + edge - pointer.y;
+    let bottom = pointer.y - (viewport.bottom() - edge);
+    let speed = (top.max(0.) - bottom.max(0.)) * 16.;
+    let delta = if wheel != 0. {
+        wheel
+    } else {
+        speed.clamp(-900., 900.) * dt
+    };
+    let content = ui.min_rect();
+    let delta = delta.clamp(
+        (viewport.bottom() - content.bottom()).min(0.),
+        (viewport.top() - content.top()).max(0.),
+    );
+    if delta != 0. {
+        ui.scroll_with_delta(egui::vec2(0., delta));
+    }
+}
+
+pub fn show(ui: &mut Ui, app: &mut App, id: u64, multi: bool) {
     let Some(pane) = app.state.panes.get(&id) else {
         return;
     };
@@ -152,7 +184,7 @@ pub fn show(ui: &mut Ui, app: &mut App, id: u64) {
         let area = ui.available_rect_before_wrap();
         let width = (area.width() - 2. * gutter(area.width())).clamp(1., 760.);
         let mut body = Rect::from_center_size(area.center(), egui::vec2(width, area.height()));
-        body.max.y = composer::show(ui, app, id, body, &mut session, request) - sp::ITEM_GAP;
+        body.max.y = composer::show(ui, app, id, body, &mut session, request, multi) - sp::ITEM_GAP;
         body.min.y += sp::ITEM_GAP;
         if body.is_positive() {
             thread::show(ui, app, id, body, &mut session);

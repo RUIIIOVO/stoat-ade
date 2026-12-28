@@ -684,19 +684,41 @@ button:is(:hover, :focus-visible) .keyHint {
 .reply {
   margin-bottom: var(--turn-gap);
 }
-.reply .copy {
+.msg .copy {
   position: absolute;
-  top: calc(100% + var(--s1));
-  left: calc(-1 * var(--s2));
   opacity: 0;
+  width: 28px;
   height: 28px;
+  transition: opacity var(--speed), background-color var(--speed);
 }
-.reply .copy .ic {
+.reply .copy {
+  top: calc(100% + var(--s1));
+  left: 0;
+}
+.user .copy {
+  bottom: var(--control-gap);
+  right: calc(100% + var(--s1));
+}
+/* Bridge the gap so moving from text to the button keeps it visible. */
+.msg .copy::before {
+  position: absolute;
+  content: '';
+  inset: calc(-1 * var(--s1));
+}
+.msg .copy .ic {
   width: 16px;
   height: 16px;
 }
-.reply:is(:hover, :focus-within) .copy {
+.msg:is(:hover, :focus-within) .copy, .msg .copy.copied {
   opacity: 1;
+}
+.msg .copy.copied {
+  color: var(--positive);
+}
+@media (min-width: 761px) {
+  .user {
+    max-width: 82%;
+  }
 }
 .trace {
   font-size: var(--caption);
@@ -838,9 +860,8 @@ button:is(:hover, :focus-visible) .keyHint {
   min-height: var(--composer);
   justify-content: space-between;
 }
-.composer:focus-within {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent),
-    0 0 0 3px color-mix(in srgb, var(--accent) 7%, transparent), var(--shadow);
+.layout > .pane .composer:focus-within {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, var(--outline)), var(--shadow);
 }
 .composer textarea {
   resize: none;
@@ -1195,7 +1216,7 @@ button:is(:hover, :focus-visible) .keyHint {
   .pane.shell {
     background: var(--canvas);
   }
-  .reply .copy {
+  .msg .copy {
     display: none;
   }
 }

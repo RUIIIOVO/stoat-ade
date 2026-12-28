@@ -1,5 +1,8 @@
 use crate::spacing as sp;
 mod markdown;
+mod selection;
+use selection::Blocks;
+pub(super) use selection::Selection;
 
 use super::{Entry, Session};
 use crate::{
@@ -11,7 +14,50 @@ use egui::{
     Align2, FontId, Frame, Id, Label, Rect, RichText, ScrollArea, Sense, Ui, UiBuilder, vec2,
 };
 
-fn user(ui: &mut Ui, text: &str, size: f32, c: Palette) -> Rect {
+const COPY_SIZE: f32 = 28.;
+
+fn copy_button(ui: &Ui, message: Rect, button: Rect, text: &str, hint: &str, c: Palette) {
+    let id = ui.make_persistent_id("copy-message");
+    let response = ui
+        .interact(button, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hint);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, hint));
+    let now = ui.input(|i| i.time);
+    if response.clicked() {
+        ui.ctx().copy_text(text.to_owned());
+        ui.data_mut(|d| d.insert_temp(id, now));
+    }
+    if !ui.is_rect_visible(button) {
+        return;
+    }
+    let remaining = ui
+        .data(|d| d.get_temp::<f64>(id))
+        .map_or(0., |start| start + 1.2 - now);
+    let copied = remaining > 0.;
+    if copied {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+    }
+    let hovered =
+        ui.rect_contains_pointer(message.union(button)) && ui.ctx().dragged_id().is_none();
+    let visible = crate::visual::fade(
+        ui.ctx(),
+        id.with("visible"),
+        hovered || response.has_focus() || copied,
+    );
+    ui.painter()
+        .rect_filled(button, 8, crate::visual::tint(&response, c.hover));
+    icon(
+        ui.painter(),
+        button.center(),
+        if copied { "check" } else { "copy" },
+        16.,
+        if copied { c.positive } else { c.muted }.gamma_multiply(visible),
+    );
+}
+
+fn user(ui: &mut Ui, text: &str, size: f32, c: Palette, blocks: &mut Blocks, hint: &str) -> Rect {
     let font = FontId::proportional(size);
     let natural = ui.fonts_mut(|f| f.row_height(&font));
     let leading = (size * 1.45 - natural).max(0.);
@@ -32,31 +78,54 @@ fn user(ui: &mut Ui, text: &str, size: f32, c: Palette) -> Rect {
         size + vec2(2. * sp::BUBBLE_INSET, 2. * sp::BUBBLE_VERTICAL - leading),
     );
     ui.painter().rect_filled(bubble, 20., c.soft.blend(c.hover));
-    ui.place(
-        Rect::from_min_size(
-            bubble.min + vec2(sp::BUBBLE_INSET, sp::BUBBLE_VERTICAL),
-            size,
-        ),
-        Label::new(galley).selectable(true),
+    blocks.place(
+        ui,
+        bubble,
+        bubble.min + vec2(sp::BUBBLE_INSET, sp::BUBBLE_VERTICAL),
+        galley,
     );
-    ui.advance_cursor_after_rect(bubble);
+    let button = Rect::from_center_size(
+        egui::pos2(
+            bubble.left() - COPY_SIZE / 2. - sp::DETAIL_GAP,
+            bubble
+                .center()
+                .y
+                .max(bubble.bottom() - COPY_SIZE / 2. - sp::CONTROL_GAP),
+        ),
+        egui::Vec2::splat(COPY_SIZE),
+    );
+    copy_button(ui, bubble, button, text, hint, c);
     ui.add_space(sp::REPLY_GAP);
     bubble
 }
 
-fn reply(ui: &mut Ui, text: &str, prefs: &Settings, c: Palette) {
-    markdown::show(ui, text, prefs.chat_size, prefs, c);
-    let (button, response) = ui.allocate_exact_size(vec2(28., 28.), Sense::click());
-    let response = response.on_hover_text(prefs.t("复制回复", "Copy response"));
-    ui.painter()
-        .rect_filled(button, 8, crate::visual::tint(&response, c.hover));
-    icon(ui.painter(), button.center(), "copy", 16., c.muted);
-    if response.clicked() {
-        ui.ctx().copy_text(text.to_owned());
-    }
+fn reply(ui: &mut Ui, text: &str, prefs: &Settings, c: Palette, blocks: &mut Blocks) {
+    let top = ui.next_widget_position();
+    markdown::show(ui, text, prefs.chat_size, prefs, c, blocks);
+    let message = Rect::from_min_max(top, ui.min_rect().right_bottom());
+    let button = Rect::from_min_size(
+        ui.next_widget_position() - vec2(0., sp::CONTROL_GAP),
+        egui::Vec2::splat(COPY_SIZE),
+    );
+    ui.advance_cursor_after_rect(button);
+    copy_button(
+        ui,
+        message,
+        button,
+        text,
+        prefs.t("复制回复", "Copy response"),
+        c,
+    );
 }
 
-fn detail(ui: &mut Ui, key: Id, entry: &Entry, prefs: &Settings, c: Palette) -> bool {
+fn detail(
+    ui: &mut Ui,
+    key: Id,
+    entry: &Entry,
+    prefs: &Settings,
+    c: Palette,
+    blocks: &mut Blocks,
+) -> bool {
     let (title, contents, symbol): (&str, &str, _) = match entry {
         Entry::Thinking(summary) => (
             prefs.t("思考摘要", "Reasoning summary"),
@@ -159,7 +228,14 @@ fn detail(ui: &mut Ui, key: Id, entry: &Entry, prefs: &Settings, c: Palette) -> 
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if thinking {
-                    markdown::show(ui, contents, (prefs.chat_size - 1.).max(12.), prefs, c);
+                    markdown::show(
+                        ui,
+                        contents,
+                        (prefs.chat_size - 1.).max(12.),
+                        prefs,
+                        c,
+                        blocks,
+                    );
                 } else if diff {
                     let mut job = egui::text::LayoutJob::default();
                     for line in contents.split_inclusive('\n') {
@@ -176,17 +252,17 @@ fn detail(ui: &mut Ui, key: Id, entry: &Entry, prefs: &Settings, c: Palette) -> 
                             egui::TextFormat::simple(FontId::monospace(12.), color),
                         );
                     }
-                    ui.add(Label::new(job).wrap().selectable(true));
+                    blocks.label(ui, Label::new(job).wrap());
                 } else {
                     let payload = if contents.is_empty() {
                         title.to_owned()
                     } else {
                         format!("{title}\n\n{contents}")
                     };
-                    ui.add(
+                    blocks.label(
+                        ui,
                         Label::new(RichText::new(payload).monospace().size(13.).color(c.ink))
-                            .wrap()
-                            .selectable(true),
+                            .wrap(),
                     );
                 }
             });
@@ -282,14 +358,21 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, id: u64, mut rect: Rect, session:
     child.spacing_mut().item_spacing.y = 0.;
     // When a disclosure opens at the end of a thread, keep its header under
     // the pointer instead of moving it off screen to follow the new bottom.
-    let follow = !std::mem::take(&mut session.hold_scroll);
+    let follow = !std::mem::take(&mut session.hold_scroll) && !session.selection.dragging;
+    let enabled = app.state.active == Some(id) && !app.blocked() && ui.is_enabled();
+    if app.state.active != Some(id) {
+        session.selection = Selection::default();
+    }
     let output = ScrollArea::vertical()
         .id_salt(("messages", id))
         .stick_to_bottom(follow)
+        .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL)
+        .animated(false)
         .auto_shrink([false, false])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .show(&mut child, |ui| {
             ui.add_space(sp::ITEM_GAP);
+            let mut blocks = Blocks::default();
             let mut start = session.entries.len();
             let mut bytes = 0;
             for entry in session.entries.iter().rev().take(48 + session.earlier) {
@@ -316,15 +399,26 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, id: u64, mut rect: Rect, session:
             }
             for (n, entry) in session.entries.iter().enumerate().skip(start) {
                 let key = Id::new(("entry", id, n));
+                blocks.begin_entry(key);
                 ui.push_id(key, |ui| match entry {
                     Entry::User(text) => {
-                        user(ui, text, prefs.chat_size, c);
+                        user(
+                            ui,
+                            text,
+                            prefs.chat_size,
+                            c,
+                            &mut blocks,
+                            prefs.t("复制消息", "Copy message"),
+                        );
                     }
-                    Entry::Reply(text) => reply(ui, text, prefs, c),
-                    _ => session.hold_scroll |= detail(ui, key, entry, prefs, c),
+                    Entry::Reply(text) => reply(ui, text, prefs, c, &mut blocks),
+                    _ => session.hold_scroll |= detail(ui, key, entry, prefs, c, &mut blocks),
                 });
                 if !matches!(entry, Entry::User(_)) {
                     let gap = match session.entries.get(n + 1) {
+                        Some(Entry::User(_)) if matches!(entry, Entry::Reply(_)) => {
+                            sp::TURN_GAP - COPY_SIZE
+                        }
                         Some(Entry::User(_)) => sp::TURN_GAP,
                         Some(Entry::Tool { .. } | Entry::File { .. } | Entry::Thinking(_)) => {
                             sp::DETAIL_GAP
@@ -344,9 +438,22 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, id: u64, mut rect: Rect, session:
                     );
                 });
             }
+            blocks.finish(
+                ui,
+                &mut session.selection,
+                rect,
+                Id::new(("draft", id)),
+                enabled,
+            )
         });
+    if let Some(text) = output.inner {
+        app.workspace_ui.offer_copy(id, text);
+    }
     let max_scroll = output.content_size.y - output.inner_rect.height();
-    if max_scroll - output.state.offset.y > 64. && rect.height() > 100. {
+    if !session.selection.dragging
+        && max_scroll - output.state.offset.y > 64.
+        && rect.height() > 100.
+    {
         let button = Rect::from_center_size(rect.center_bottom() - vec2(0., 24.), vec2(32., 32.));
         let response = ui
             .interact(button, Id::new(("latest", id)), Sense::click())

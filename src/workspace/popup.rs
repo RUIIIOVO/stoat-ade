@@ -64,6 +64,7 @@ impl Anchor {
 pub(super) struct Menu {
     pub(super) target: Target,
     anchor: Anchor,
+    selection: Option<String>,
     index: usize,
     axis: Axis,
     keyboard: bool,
@@ -131,6 +132,7 @@ pub(super) fn open(app: &mut App, anchor: impl Into<Anchor>, target: Target) {
     app.workspace_ui.menu = Some(Menu {
         target,
         anchor: anchor.into(),
+        selection: None,
         index: KINDS
             .iter()
             .position(|kind| Some(*kind) == preferred)
@@ -218,6 +220,7 @@ pub(super) fn number(ctx: &Context) -> Option<usize> {
 
 #[derive(Clone, Copy)]
 enum Action {
+    CopySelection,
     Close(u64),
     Rename,
     View(u64),
@@ -251,6 +254,18 @@ impl Action {
     }
 }
 
+impl WorkspaceUi {
+    // The pane menu opens on press, before the transcript handles that frame.
+    pub(crate) fn offer_copy(&mut self, id: u64, text: String) {
+        if let Some(menu) = &mut self.menu
+            && menu.target == Target::Pane(id)
+            && matches!(menu.anchor, Anchor::Pointer(_))
+        {
+            menu.selection = Some(text);
+        }
+    }
+}
+
 impl Menu {
     fn entries(&self, app: &App) -> Vec<(&'static str, &'static str, Action)> {
         match self.target {
@@ -259,7 +274,15 @@ impl Menu {
                 let Some(p) = app.state.panes.get(&id) else {
                     return vec![];
                 };
-                let mut out = vec![("pencil", tr(app, "重命名", "Rename"), Action::Rename)];
+                let mut out = Vec::new();
+                if self.selection.is_some() {
+                    out.push((
+                        "copy",
+                        tr(app, "复制所选文字", "Copy selection"),
+                        Action::CopySelection,
+                    ));
+                }
+                out.push(("pencil", tr(app, "重命名", "Rename"), Action::Rename));
                 if app.online(p.host) && p.kind != Kind::Terminal {
                     out.push(if p.cli {
                         (
@@ -609,6 +632,11 @@ impl Menu {
             return false;
         };
         match *action {
+            Action::CopySelection => {
+                if let Some(text) = self.selection.take() {
+                    ctx.copy_text(text);
+                }
+            }
             Action::Close(id) => app.close(id),
             Action::Reconnect(host) => app.reconnect(host),
             Action::Rename => rename(app, self.target),

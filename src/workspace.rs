@@ -1092,7 +1092,7 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, reveal: f32, multi: boo
     }
     let mut content = within(ui, body, "body");
     if online {
-        crate::conversation::show(&mut content, app, id);
+        crate::conversation::show(&mut content, app, id, multi);
     } else {
         icon(
             content.painter(),
