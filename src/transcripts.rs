@@ -32,7 +32,9 @@ struct Cursor {
     offset: u64,
     oversized: bool,
     log: Log,
-    branch: Vec<(String, usize)>,
+    // Recent Pi records in append order, including inactive sibling branches.
+    branch: std::collections::VecDeque<(String, Option<String>, Vec<u8>)>,
+    branch_bytes: usize,
 }
 
 #[derive(Default)]
@@ -125,6 +127,7 @@ impl Cursor {
             self.oversized = false;
             self.log = Log::default();
             self.branch.clear();
+            self.branch_bytes = 0;
         }
         let mut stream = BufReader::new(File::open(&self.path)?);
         stream.seek(SeekFrom::Start(self.offset))?;
@@ -226,11 +229,7 @@ impl Cursor {
             self.log
                 .edits
                 .retain(|id, _| self.log.pending.contains_key(id));
-            for (_, index) in &mut self.branch {
-                *index = index.saturating_sub(removed);
-            }
         }
-        self.branch.drain(..self.branch.len().saturating_sub(4096));
     }
 
     fn pi(&mut self, record: &Value) -> bool {
@@ -241,22 +240,41 @@ impl Cursor {
             return false;
         };
         let parent = record["parentId"].as_str();
-        let mut switched = false;
-        if self.branch.last().map(|(id, _)| id.as_str()) != parent {
-            let keep = parent
-                .and_then(|p| self.branch.iter().position(|(id, _)| id == p))
-                .map_or(0, |i| i + 1);
-            self.branch.truncate(keep);
-            let n = self.branch.last().map_or(0, |(_, n)| *n);
-            self.log.entries.truncate(n);
-            self.log.pending.retain(|_, index| *index < n);
-            self.log
-                .edits
-                .retain(|key, _| self.log.pending.contains_key(key));
-            switched = true;
+        let switched = self.branch.back().map(|v| v.0.as_str()) != parent;
+        if switched {
+            // Replay only the chosen ancestry, including tool calls/results.
+            let mut want = parent;
+            let mut lineage = Vec::new();
+            for (key, prior, message) in self.branch.iter().rev() {
+                if want.is_none() {
+                    break;
+                }
+                if want == Some(key.as_str()) {
+                    lineage.push(message);
+                    want = prior.as_deref();
+                }
+            }
+            self.log = Log::default();
+            for message in lineage.into_iter().rev() {
+                if let Ok(value) = serde_json::from_slice(message) {
+                    self.log.message(&value);
+                }
+            }
         }
-        let dirty = record["type"] == "message" && self.log.message(&record["message"]);
-        self.branch.push((id.into(), self.log.entries.len()));
+        let mut message = Vec::new();
+        let dirty = record["type"] == "message" && {
+            message = serde_json::to_vec(&record["message"]).unwrap_or_default();
+            self.log.message(&record["message"])
+        };
+        self.branch_bytes += id.len() + parent.unwrap_or_default().len() + message.len();
+        self.branch
+            .push_back((id.to_owned(), parent.map(str::to_owned), message));
+        while self.branch.len() > 4096 || self.branch_bytes > MAX_HISTORY {
+            let Some((key, prior, data)) = self.branch.pop_front() else {
+                break;
+            };
+            self.branch_bytes -= key.len() + prior.unwrap_or_default().len() + data.len();
+        }
         dirty || switched
     }
 }

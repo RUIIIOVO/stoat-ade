@@ -386,3 +386,20 @@ fn pi_multi_edit_results_and_redacted_blocks() {
         ]
     );
 }
+
+#[test]
+fn pi_return_to_sibling_restores_its_messages() {
+    let mut cursor = Cursor::default();
+    for (id, parent) in [
+        ("A", None),
+        ("B", Some("A")),
+        ("C", Some("A")),
+        ("D", Some("B")),
+    ] {
+        cursor.pi(&json!({"type":"message","id":id,"parentId":parent,"message":{"role":"user","content":id}}));
+    }
+    assert_eq!(
+        cursor.log.entries,
+        ["A", "B", "D"].map(|s| Entry::User(s.into()))
+    );
+}
