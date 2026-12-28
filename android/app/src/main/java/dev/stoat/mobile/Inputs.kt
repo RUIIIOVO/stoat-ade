@@ -27,6 +27,20 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+// The editor may have just been recreated with an in-flight draft. Reconcile
+// by its last visible text rather than relying on a transient submit flag.
+internal fun mergeChatDraft(
+    current: TextFieldValue,
+    lastSeen: String,
+    submitted: String?,
+    state: Workspace,
+): TextFieldValue {
+    if (current.composition != null) return current
+    val refreshed = submitted == null && current.text == lastSeen && state.draft != lastSeen
+    val settled = submitted == current.text && !state.busy && state.draft.isEmpty()
+    return if (refreshed || settled) TextFieldValue(state.draft, TextRange(state.draft.length)) else current
+}
+
 @Composable
 internal fun ChatInput(
     w: Workspace,
@@ -40,20 +54,11 @@ internal fun ChatInput(
     var syncedText by remember(w.active) { mutableStateOf(w.draft) }
     var pending by remember(w.active) { mutableStateOf<String?>(null) }
     var focus by remember { mutableStateOf(false) }
-    LaunchedEffect(w.draft, w.busy, w.active, w.error) {
-        // The terminal snapshot can arrive after this editor has appeared.
-        // Do not replace a local edit, including uncommitted IME input.
-        if (w.draft != syncedText && draft.text == syncedText &&
-            draft.composition == null && pending == null
-        ) {
-            draft = TextFieldValue(w.draft, TextRange(w.draft.length))
-        }
+    var composingRecipient by remember(w.active) { mutableStateOf<String?>(null) }
+    LaunchedEffect(w.draft, w.busy, w.active, w.error, w.delivery?.ticket) {
+        draft = mergeChatDraft(draft, syncedText, pending, w)
         syncedText = w.draft
-        if (!w.busy && pending != null) {
-            if (w.draft.isEmpty() && draft.text == pending && w.error.isEmpty())
-                draft = TextFieldValue()
-            pending = null
-        }
+        if (!w.busy) pending = null
     }
     val target = if (w.recipient.isEmpty()) session else w.target
     val stop = session.status == "running" && w.recipient.isEmpty()
@@ -65,7 +70,7 @@ internal fun ChatInput(
             target.kind != "terminal" &&
             target.status !in setOf("running", "waiting")
     val send = {
-        if (canSend && draft.composition == null) {
+        if (canSend && draft.composition == null && pending == null) {
             pending = draft.text
             controller.pane(w, "send", "text" to draft.text)
         }
@@ -133,8 +138,15 @@ internal fun ChatInput(
         BasicTextField(
             draft,
             { text ->
+                val edited = draft.text != text.text || draft.composition != null
                 draft = text
-                if (text.composition == null) controller.draft(w.active, text.text)
+                if (text.composition != null) {
+                    if (composingRecipient == null) composingRecipient = w.recipient
+                } else if (edited) {
+                    pending = null
+                    controller.draft(w.active, composingRecipient ?: w.recipient, text.text)
+                    composingRecipient = null
+                }
             },
             Modifier.fillMaxWidth()
                 .padding(start = Spacing.blockGap, end = Spacing.controlGap)

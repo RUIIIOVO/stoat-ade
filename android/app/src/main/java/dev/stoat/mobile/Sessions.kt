@@ -441,11 +441,8 @@ internal fun NewSession(
     close: () -> Unit,
     create: (String, String, String, Boolean) -> Unit,
 ) {
-    val hosts = w.hosts.filter { it.online }.ifEmpty { listOf(Host("", true, w.agents)) }
-    var host by remember(initial) {
-        val preferred = initial?.first ?: w.current?.host.orEmpty()
-        mutableStateOf(hosts.firstOrNull { it.name == preferred }?.name ?: hosts.first().name)
-    }
+    val hosts = w.hosts.ifEmpty { listOf(Host("", true, w.agents)) }.filter { it.online }
+    var host by remember(initial) { mutableStateOf(w.newSessionHost(initial?.first)) }
     var path by
         remember(host) {
             mutableStateOf(

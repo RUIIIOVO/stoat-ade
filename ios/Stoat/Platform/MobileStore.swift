@@ -17,6 +17,11 @@ struct MobileHost: Codable, Equatable, Identifiable {
     }
 }
 
+struct DeliveryReview: Decodable, Equatable {
+    let ticket: UInt64
+    let target, caption, text: String
+}
+
 struct MobileEntry: Codable, Equatable {
     var role, text, detail: String
     var added, removed: Int?
@@ -92,6 +97,7 @@ struct MobileState: Decodable, Equatable {
     var terminal = false
     var terminalReady = false
     var confirmClose: String?
+    var delivery: DeliveryReview?
     var agents: [String] = []
     var prefs = MobilePreferences()
     var syncLogin: String? = nil
@@ -411,7 +417,7 @@ final class MobileStore: ObservableObject {
              "resize", "recipient", "approve", "split", "configure":
             // Bind delayed UI actions to the pane actually shown to the user.
             command["expected"] = fields["expected"] ?? state.active
-            if op == "send" {
+            if op == "send" || op == "draft" {
                 command["expected_recipient"] = state.recipient
             }
         default: break

@@ -150,11 +150,11 @@ internal class MobileController(app: Application) : AndroidViewModel(app) {
     }
 
     // A late edit must never be applied to a different pane after a selection.
-    fun draft(id: String, text: String) {
+    fun draft(id: String, recipient: String, text: String) {
         queuedDraft?.let(main::removeCallbacks)
         val write = Runnable {
             queuedDraft = null
-            io.post { execute("draft", "text" to text, "expected" to id) }
+            io.post { execute("draft", "text" to text, "expected" to id, "expected_recipient" to recipient) }
         }
         queuedDraft = write
         main.postDelayed(write, 110)

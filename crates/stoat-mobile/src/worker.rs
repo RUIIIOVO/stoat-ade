@@ -29,11 +29,7 @@ pub enum Task {
     Resize(String, u16, u16),
     Write(String),
     Detach,
-    Send {
-        source: String,
-        destination: String,
-        text: String,
-    },
+    Send(u64),
     Launch(bool),
     Configure,
     Rename,
@@ -140,6 +136,26 @@ pub struct Worker {
     revoke: Arc<AtomicBool>,
 }
 impl Worker {
+    // Tests drive the same queues as the real worker, choosing exactly when a reply arrives.
+    #[cfg(test)]
+    pub(super) fn test_channels() -> (Self, SyncSender<Reply>, Receiver<Work>) {
+        let (work, tasks) = mpsc::sync_channel(64);
+        let (events, replies) = mpsc::sync_channel(32);
+        (
+            Self {
+                samples: Default::default(),
+                marker: Default::default(),
+                work,
+                queued_bytes: Default::default(),
+                replies,
+                cancelled: Default::default(),
+                revoke: Default::default(),
+            },
+            events,
+            tasks,
+        )
+    }
+
     pub fn new(start: Start, #[cfg(test)] one_way: std::time::Duration) -> Self {
         #[cfg(test)]
         let samples = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -286,6 +302,12 @@ impl Worker {
     }
     pub fn writing(&self) -> bool {
         self.queued_bytes.load(Ordering::Acquire) > 0
+    }
+
+    /// Drop the command sender and cancel queued work now, retaining only
+    /// the receiver for the one send that might already be in flight.
+    pub fn retire(mut self) -> Receiver<Reply> {
+        std::mem::replace(&mut self.replies, mpsc::channel().1)
     }
 
     pub fn revoke(&self) {

@@ -1,6 +1,6 @@
 //! The OS keychain owns authentication material. Only display preferences,
-//! workspace selection and unsent drafts belong in this app-private file.
-use crate::model::Preferences;
+//! workspace selection, drafts and unconfirmed submissions belong in this app-private file.
+use crate::model::{Delivery, Preferences};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -21,11 +21,16 @@ pub struct Local {
     owner: String,
     pub active: String,
     pub panes: BTreeMap<String, LocalPane>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deliveries: Vec<Delivery>,
+    pub last_ticket: u64,
 }
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
 pub struct LocalPane {
     pub draft: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submitted: Option<u64>,
     #[serde(skip)]
     pub mirror: stoat_link::DraftMirror,
     pub recipient: String,
@@ -45,13 +50,19 @@ impl Local {
         self.owner.clear();
         self.prefs.default_agents.clear();
         self.panes.clear();
+        self.deliveries.clear();
         self.active.clear();
     }
 }
 
+enum WriteRequest {
+    Latest,
+    Checkpoint(Vec<u8>, mpsc::Sender<bool>),
+}
+
 pub struct Store {
     pending: Arc<Mutex<Option<Vec<u8>>>>,
-    signal: Option<SyncSender<()>>,
+    signal: Option<SyncSender<WriteRequest>>,
     errors: Receiver<()>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -74,13 +85,20 @@ impl Store {
         let slot = pending.clone();
         let file = path.clone();
         let worker = thread::spawn(move || {
-            while rx.recv().is_ok() {
-                let next = slot.lock().ok().and_then(|mut d| d.take());
-                if writable
-                    && let Some(bytes) = next
-                    && save(&file, &bytes).is_err()
-                {
-                    let _ = err.try_send(());
+            while let Ok(request) = rx.recv() {
+                match request {
+                    WriteRequest::Latest => {
+                        let next = slot.lock().ok().and_then(|mut d| d.take());
+                        if writable
+                            && let Some(bytes) = next
+                            && save(&file, &bytes, false).is_err()
+                        {
+                            let _ = err.try_send(());
+                        }
+                    }
+                    WriteRequest::Checkpoint(bytes, ack) => {
+                        let _ = ack.send(writable && save(&file, &bytes, true).is_ok());
+                    }
                 }
             }
         });
@@ -99,9 +117,19 @@ impl Store {
         if let Ok(mut pending) = self.pending.lock() {
             *pending = serde_json::to_vec(data).ok();
             if let Some(signal) = &self.signal {
-                let _ = signal.try_send(());
+                let _ = signal.try_send(WriteRequest::Latest);
             }
         }
+    }
+
+    /// Queue in the same order as draft writes. The native serial I/O
+    /// queue waits for the rename before any chat text can enter the network.
+    pub fn checkpoint(&self, data: &Local) -> bool {
+        let (Some(signal), Ok(bytes)) = (&self.signal, serde_json::to_vec(data)) else {
+            return false;
+        };
+        let (tx, rx) = mpsc::channel();
+        signal.send(WriteRequest::Checkpoint(bytes, tx)).is_ok() && rx.recv() == Ok(true)
     }
 
     pub fn failed(&self) -> bool {
@@ -116,7 +144,7 @@ impl Drop for Store {
         }
     }
 }
-fn save(file: &Path, data: &[u8]) -> io::Result<()> {
+fn save(file: &Path, data: &[u8], durable: bool) -> io::Result<()> {
     fs::create_dir_all(
         file.parent()
             .ok_or_else(|| io::Error::other("Missing directory"))?,
@@ -132,6 +160,9 @@ fn save(file: &Path, data: &[u8]) -> io::Result<()> {
     let result = (|| {
         let mut f = options.open(&tmp)?;
         f.write_all(data)?;
+        if durable {
+            f.sync_all()?;
+        }
         drop(f);
         fs::rename(&tmp, file)
     })();

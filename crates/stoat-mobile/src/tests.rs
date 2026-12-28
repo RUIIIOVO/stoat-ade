@@ -1,3 +1,5 @@
+mod receipts;
+
 use super::*;
 use serde_json::{Value, json};
 use stoat_link::Host;

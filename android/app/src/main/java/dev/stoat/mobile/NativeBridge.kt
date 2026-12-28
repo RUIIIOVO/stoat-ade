@@ -53,6 +53,13 @@ internal data class Run(
     val inverse: Boolean,
 )
 
+internal data class DeliveryReview(
+    val ticket: Long,
+    val target: String,
+    val caption: String,
+    val text: String,
+)
+
 internal data class Entry(
     val role: String,
     val text: String,
@@ -137,6 +144,7 @@ internal data class Workspace(
     val sessions: List<Session> = emptyList(),
     val active: String = "",
     val confirmClose: String = "",
+    val delivery: DeliveryReview? = null,
     val entries: List<Entry> = emptyList(),
     val screen: String = "",
     val choices: ModelChoices = ModelChoices(),
@@ -176,6 +184,10 @@ internal data class Workspace(
         val n = matching.indexOfFirst { it.id == s.id }
         return if (matching.size > 1 && n >= 0) "#" + (n + 1) else ""
     }
+
+    // Keep an explicit destination even if it goes offline while the picker opens.
+    fun newSessionHost(requested: String?): String =
+        requested ?: current?.host ?: hosts.firstOrNull { it.online }?.name.orEmpty()
 
     fun agentsFor(host: String): List<String> =
         hosts.firstOrNull { it.name == host }?.agents
@@ -222,6 +234,10 @@ internal data class Workspace(
                     },
                 active = json.optString("active"),
                 confirmClose = json.optString("confirm_close"),
+                delivery = json.optJSONObject("delivery")?.let {
+                    DeliveryReview(it.getLong("ticket"), it.getString("target"),
+                        it.getString("caption"), it.getString("text"))
+                },
                 entries =
                     json.getJSONArray("entries").objects { e ->
                         Entry(

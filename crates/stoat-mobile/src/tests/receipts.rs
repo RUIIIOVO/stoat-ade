@@ -1,0 +1,238 @@
+use super::*;
+
+fn connected(
+    app: &mut Mobile,
+) -> (
+    std::sync::mpsc::SyncSender<Reply>,
+    std::sync::mpsc::Receiver<(Task, Request)>,
+) {
+    let (worker, events, tasks) = Worker::test_channels();
+    app.worker = Some(worker);
+    app.local.bind("temporary");
+    app.secret = Zeroizing::new("temporary".into());
+    app.data.connection = "connected".into();
+    let source = session("codex");
+    let mut target = session("pi");
+    target.id.address = "stoat-42/t2".into();
+    target.title = "other recipient".into();
+    app.reconcile(vec![source, target], endpoint(true));
+    app.next_list = Instant::now() + Duration::from_secs(60);
+    app.next_read = app.next_list;
+    (events, tasks)
+}
+
+fn stage_forward(app: &mut Mobile, tasks: &std::sync::mpsc::Receiver<(Task, Request)>) -> Task {
+    let recipient = app.sessions[1].id.clone();
+    invoke(app, json!({"op":"recipient","id":recipient}));
+    let view = invoke(
+        app,
+        json!({"op":"send","text":"outbound","expected_recipient":recipient}),
+    );
+    assert_eq!(view["busy"], true);
+    let (task, request) = tasks.try_recv().unwrap();
+    assert!(
+        matches!(request,Request::Send{pane,expected_agent,..} if pane.address=="stoat-42/t2" && expected_agent=="pi")
+    );
+    task
+}
+
+#[test]
+fn late_receipt_after_disconnect_does_not_leave_a_resendable_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let (events, tasks) = connected(&mut app);
+    let send = stage_forward(&mut app, &tasks);
+    invoke(&mut app, json!({"op":"disconnect"}));
+    events.send(Reply::Data(send, Ok(Response::Ok))).ok();
+    let view = invoke(&mut app, json!({"op":"poll"}));
+    assert_eq!(view["draft"], "");
+    assert_eq!(view["recipient"], "");
+    assert!(view["delivery"].is_null());
+}
+
+#[test]
+fn missing_receipt_survives_restart_and_preserves_original_target() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut app = Mobile::new(dir.path().into(), "Phone");
+        let (_events, tasks) = connected(&mut app);
+        stage_forward(&mut app, &tasks);
+        invoke(&mut app, json!({"op":"disconnect"}));
+    }
+    let mut restored = Mobile::new(dir.path().into(), "Phone");
+    assert!(invoke(&mut restored, json!({"op":"poll"}))["delivery"].is_null());
+    let (_events, tasks) = connected(&mut restored);
+    let view = invoke(&mut restored, json!({"op":"poll"}));
+    assert_eq!(view["draft"], "");
+    assert_eq!(view["recipient"], "");
+    assert_eq!(view["delivery"]["text"], "outbound");
+    assert_eq!(view["delivery"]["target"], restored.sessions[1].id);
+    assert!(tasks.try_recv().is_err());
+}
+
+#[test]
+fn receipt_preserves_new_edit_even_when_it_matches_the_previous_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let (events, tasks) = connected(&mut app);
+    let send = stage_forward(&mut app, &tasks);
+    invoke(&mut app, json!({"op":"draft","text":"new"}));
+    invoke(&mut app, json!({"op":"draft","text":"outbound"}));
+    events.send(Reply::Data(send, Ok(Response::Ok))).unwrap();
+    let view = invoke(&mut app, json!({"op":"poll"}));
+    assert_eq!(view["draft"], "outbound");
+    assert_eq!(view["recipient"], app.sessions[1].id);
+    assert!(view["delivery"].is_null());
+}
+
+#[test]
+fn delayed_edit_keeps_the_recipient_after_a_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let (events, tasks) = connected(&mut app);
+    let source = app.sessions[0].id.clone();
+    let recipient = app.sessions[1].id.clone();
+    let send = stage_forward(&mut app, &tasks);
+    events.send(Reply::Data(send, Ok(Response::Ok))).unwrap();
+    invoke(&mut app, json!({"op":"poll"}));
+    let view = invoke(
+        &mut app,
+        json!({"op":"draft","expected":source,"expected_recipient":recipient,"text":"next edit"}),
+    );
+    assert_eq!(view["draft"], "next edit");
+    assert_eq!(view["recipient"], recipient);
+}
+
+#[test]
+fn queued_receipt_is_drained_before_releasing_the_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let (events, tasks) = connected(&mut app);
+    let send = stage_forward(&mut app, &tasks);
+    events.send(Reply::Data(send, Ok(Response::Ok))).unwrap();
+    invoke(&mut app, json!({"op":"disconnect"}));
+    assert!(app.local.deliveries.is_empty());
+    assert!(app.local.panes[&app.data.active].draft.is_empty());
+}
+
+#[test]
+fn explicit_rejection_keeps_the_addressed_draft_for_manual_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let (events, tasks) = connected(&mut app);
+    let send = stage_forward(&mut app, &tasks);
+    events
+        .send(Reply::Data(send, Err("blocked: approval".into())))
+        .unwrap();
+    let view = invoke(&mut app, json!({"op":"poll"}));
+    assert_eq!(view["draft"], "outbound");
+    assert_eq!(view["recipient"], app.sessions[1].id);
+    assert!(view["delivery"].is_null());
+    assert!(!view["error"].as_str().unwrap().is_empty());
+    assert!(
+        tasks
+            .try_iter()
+            .all(|(_, r)| !matches!(r, Request::Send { .. }))
+    );
+}
+
+#[test]
+fn interrupted_send_is_durable_and_review_never_replays_or_retargets() {
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let (_events, tasks) = connected(&mut app);
+    stage_forward(&mut app, &tasks);
+    // Model termination before any lifecycle callback or Store::drop.
+    std::fs::copy(
+        dir.path().join("mobile-v1.json"),
+        snapshot.path().join("mobile-v1.json"),
+    )
+    .unwrap();
+    let mut restored = Mobile::new(snapshot.path().into(), "Phone");
+    let (_events, tasks) = connected(&mut restored);
+    let view = invoke(&mut restored, json!({"op":"poll"}));
+    let target = restored.sessions[1].id.clone();
+    let ticket = view["delivery"]["ticket"].as_u64().unwrap();
+    assert!(ticket > 0);
+    assert_eq!(view["draft"], "");
+    assert_eq!(view["recipient"], "");
+    assert_eq!(view["delivery"]["target"], target);
+    let next = invoke(&mut restored, json!({"op":"open_delivery","ticket":ticket}));
+    assert_eq!(next["active"], target);
+    assert_eq!(next["draft"], "");
+    invoke(&mut restored, json!({"op":"send","text":"outbound"}));
+    assert!(
+        tasks
+            .try_iter()
+            .all(|(_, r)| !matches!(r, Request::Send { .. }))
+    );
+    invoke(
+        &mut restored,
+        json!({"op":"dismiss_delivery","ticket":ticket+1}),
+    );
+    assert!(restored.data.delivery.is_some());
+    invoke(
+        &mut restored,
+        json!({"op":"dismiss_delivery","ticket":ticket}),
+    );
+    assert!(restored.data.delivery.is_none());
+    assert!(
+        tasks
+            .try_iter()
+            .all(|(_, r)| !matches!(r, Request::Send { .. }))
+    );
+}
+
+#[test]
+fn failed_checkpoint_blocks_network_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("mobile-v1.json"), b"{invalid").unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let (_events, tasks) = connected(&mut app);
+    let view = invoke(&mut app, json!({"op":"send","text":"keep this"}));
+    assert_eq!(view["draft"], "keep this");
+    assert!(!view["error"].as_str().unwrap().is_empty());
+    assert!(view["delivery"].is_null());
+    assert!(tasks.try_recv().is_err());
+}
+
+#[test]
+fn unpair_drops_uncertain_text_and_late_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let (events, tasks) = connected(&mut app);
+    let send = stage_forward(&mut app, &tasks);
+    invoke(&mut app, json!({"op":"disconnect"}));
+    invoke(&mut app, json!({"op":"forget"}));
+    assert!(events.send(Reply::Data(send, Ok(Response::Ok))).is_err());
+    assert!(app.local.deliveries.is_empty());
+    drop(app);
+    assert!(
+        !std::fs::read_to_string(dir.path().join("mobile-v1.json"))
+            .unwrap()
+            .contains("outbound")
+    );
+}
+
+#[test]
+fn late_receipt_after_reconnect_never_clears_a_new_submission() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let (first, previous) = connected(&mut app);
+    let old = stage_forward(&mut app, &previous);
+    invoke(&mut app, json!({"op":"disconnect"}));
+    let (second, tasks) = connected(&mut app);
+    let state = invoke(&mut app, json!({"op":"send","text":"different"}));
+    let (send, _) = tasks.try_recv().unwrap();
+    assert_eq!(state["delivery"]["text"], "outbound");
+    first.send(Reply::Data(old, Ok(Response::Ok))).unwrap();
+    let state = invoke(&mut app, json!({"op":"poll"}));
+    assert!(state["delivery"].is_null());
+    assert_eq!(state["draft"], "different");
+    assert_eq!(state["busy"], true);
+    second.send(Reply::Data(send, Ok(Response::Ok))).unwrap();
+    let state = invoke(&mut app, json!({"op":"poll"}));
+    assert_eq!(state["draft"], "");
+    assert_eq!(state["busy"], false);
+}
