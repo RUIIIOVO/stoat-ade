@@ -9,7 +9,9 @@ TOKENS = """detail-gap control-gap item-gap block-gap group-gap section-gap
 tree-indent tree-icon action-face rail-inset row-inset menu-inset dialog-inset reply-gap
 turn-gap field-gap gutter settings-gap settings-inset settings-row settings-field
 settings-width agent-field form-height menu-row menu-gap menu-trailing
-field-inset bubble-inset bubble-vertical hit row bar""".split()
+field-inset bubble-inset bubble-vertical hit row bar
+composer-inset composer-text-inset composer-row-gap composer-tool-gap
+composer-radius composer-line composer-limit send-face""".split()
 HEADER = "// Generated from design/tokens.css by python3 scripts/spacing.py.\n"
 
 

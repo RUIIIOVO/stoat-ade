@@ -932,6 +932,11 @@ function hover(ev) {
   if (button?.dataset.act.startsWith('split:')) preview(button);
   const target = ev.target.closest('[data-tip]');
   if (!target || phone.matches || ev.pointerType === 'touch') return;
+  if (target.matches('.composeOptions .model')) {
+    const label = target.querySelector('.trim');
+    if (label.scrollWidth <= label.clientWidth && (!target.querySelector('.effortLabel') ||
+        target.querySelector('.effortLabel').offsetWidth)) return;
+  }
   if (target.matches('.session .treeLabel')) {
     const title = target.querySelector('.trim');
     if (title.scrollWidth <= title.clientWidth && target.dataset.tip === title.textContent) return;
@@ -981,6 +986,10 @@ document.addEventListener('pointerdown', (ev) => {
   if (panel) {
     if (panel.dataset.pane === active) markResultRead(active);
     else focusOnly(panel.dataset.pane);
+  }
+  if (ev.button === 0 && ev.target.matches('.composer, .composeBar, .composeOptions')) {
+    ev.preventDefault();
+    ev.target.closest('.composer').querySelector('textarea').focus({ preventScroll: true });
   }
   const handle = ev.target.closest('.handle');
   if (!handle) return;

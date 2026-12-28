@@ -13,7 +13,7 @@ fn job(text: &str, size: f32, width: f32, color: Color32) -> egui::text::LayoutJ
     let mut job =
         egui::text::LayoutJob::simple(text.to_owned(), FontId::proportional(size), color, width);
     for section in &mut job.sections {
-        section.format.line_height = Some((size * 1.5).max(24.));
+        section.format.line_height = Some((size * 1.5).max(sp::COMPOSER_LINE));
     }
     job
 }
@@ -121,7 +121,8 @@ fn editor(
                     },
                     Key::Enter,
                 ))
-                .min_size(vec2(rect.width(), 24.))
+                .hint_text(job(&hint, size, rect.width(), c.muted))
+                .min_size(vec2(rect.width(), sp::COMPOSER_LINE))
                 .desired_width(rect.width())
                 .desired_rows(1)
                 .layouter(&mut layout)
@@ -144,15 +145,6 @@ fn editor(
             input
         })
         .inner;
-    if pane.draft.is_empty() {
-        field.painter().text(
-            rect.left_top() + vec2(0., 12.),
-            Align2::LEFT_CENTER,
-            hint,
-            FontId::proportional(size),
-            c.muted,
-        );
-    }
     if input.response.changed() {
         pane.mirror.pending = false;
         ui.ctx().request_repaint();
@@ -191,9 +183,19 @@ fn add_menu(ui: &mut Ui, app: &mut App, id: u64, rect: Rect, c: Palette) {
         prefs.t("附件与智能体", "Attach or mention"),
         true,
     );
-    ui.painter()
-        .circle_filled(rect.center(), 16., crate::visual::tint(&button, c.hover));
-    icon(ui.painter(), rect.center(), "plus", 20., c.muted);
+    let hot = crate::visual::hover(&button);
+    ui.painter().circle_filled(
+        rect.center(),
+        sp::SEND_FACE / 2.,
+        mix(c.surface, c.muted, 0.08 + hot * 0.06),
+    );
+    icon(
+        ui.painter(),
+        rect.center(),
+        "plus",
+        20.,
+        c.muted.lerp_to_gamma(c.ink, hot),
+    );
     let pane = &app.state.panes[&id];
     let local = pane
         .recipient
@@ -295,52 +297,47 @@ fn recipient(ui: &Ui, app: &mut App, id: u64, target: u64, rect: Rect, c: Palett
         format!("{} · {} · {}", p.kind.name(), host, p.cwd)
     });
     let p = ui.painter();
-    let width = (p
-        .layout_no_wrap(context.clone(), FontId::proportional(12.), c.muted)
-        .size()
-        .x
-        .max(
-            p.layout_no_wrap(title.to_owned(), FontId::proportional(13.), c.accent)
-                .size()
-                .x,
-        )
-        + 104.)
-        .min(rect.width());
+    let name = p.layout_no_wrap(title.clone(), FontId::proportional(13.), c.accent);
+    let info = p.layout_no_wrap(context.clone(), FontId::proportional(12.), c.muted);
+    let leading = sp::ITEM_GAP + sp::MENU_TRAILING + sp::CONTROL_GAP;
+    let trailing = sp::CONTROL_GAP + sp::MENU_TRAILING + sp::DETAIL_GAP;
+    let width = (leading + name.size().x.max(info.size().x) + trailing + sp::HIT).min(rect.width());
     let rect = Rect::from_min_size(rect.min, vec2(width, rect.height()));
-    p.rect_filled(rect, 8, c.selected);
-    let remove = Rect::from_center_size(rect.right_center() - vec2(16., 0.), vec2(32., 32.));
+    p.rect_filled(
+        rect,
+        (sp::COMPOSER_RADIUS - sp::COMPOSER_INSET) as u8,
+        c.selected,
+    );
+    let remove = Rect::from_center_size(
+        rect.right_center() - vec2(sp::HIT / 2., 0.),
+        egui::Vec2::splat(sp::HIT),
+    );
     let change = Rect::from_min_max(rect.min, pos2(remove.left(), rect.bottom()));
     icon(
         p,
-        rect.left_center() + vec2(20., 0.),
+        rect.left_center() + vec2(sp::ITEM_GAP + sp::MENU_TRAILING / 2., 0.),
         "at-sign",
-        16.,
+        sp::MENU_TRAILING,
         c.accent,
     );
     icon(
         p,
-        change.right_center() - vec2(12., 0.),
+        change.right_center() - vec2(sp::DETAIL_GAP + sp::MENU_TRAILING / 2., 0.),
         "chevron-down",
         14.,
         c.accent,
     );
     icon(p, remove.center(), "x", 16., c.muted);
-    let labels = p.with_clip_rect(ui.clip_rect().intersect(change.shrink2(vec2(24., 0.))));
-    let title_rect = labels.text(
-        change.left_center() + vec2(36., -10.),
-        Align2::LEFT_CENTER,
-        &title,
-        FontId::proportional(13.),
-        c.accent,
-    );
-    let context_rect = labels.text(
-        change.left_center() + vec2(36., 10.),
-        Align2::LEFT_CENTER,
-        &context,
-        FontId::proportional(12.),
-        c.muted,
-    );
-    let detail = if title_rect.right().max(context_rect.right()) > labels.clip_rect().right() {
+    let space = change.width() - leading - trailing;
+    let center = change.left_center() + vec2(leading, 0.);
+    let offset = (sp::BLOCK_GAP + sp::DETAIL_GAP) / 2.;
+    let mut clipped = false;
+    for (line, y, size, color) in [(name, -offset, 13., c.accent), (info, offset, 12., c.muted)] {
+        let (label, shortened) = fit_label(p, line, space, size, color);
+        clipped |= shortened;
+        p.galley(center + vec2(0., y - label.size().y / 2.), label, color);
+    }
+    let detail = if clipped {
         format!("{title}\n{context}")
     } else {
         String::new()
@@ -391,23 +388,62 @@ fn selectors(
 ) {
     let prefs = &app.state.settings;
     let pane = &app.state.panes[&id];
-    if pane.recipient.is_some() || bounds.width() < 52. {
+    if pane.recipient.is_some() || bounds.width() < 2. * sp::HIT + sp::DETAIL_GAP {
         return;
     }
     if app.configuring.contains(&id) {
-        ui.painter().text(
-            bounds.left_center(),
-            Align2::LEFT_CENTER,
-            prefs.t("正在应用设置…", "Applying settings…"),
-            FontId::proportional(13.),
-            c.muted,
-        );
+        ui.painter()
+            .with_clip_rect(ui.clip_rect().intersect(bounds))
+            .text(
+                bounds.left_center(),
+                Align2::LEFT_CENTER,
+                prefs.t("正在应用设置…", "Applying settings…"),
+                FontId::proportional(13.),
+                c.muted,
+            );
+        return;
+    }
+    if choices.models.is_empty() && choices.model.is_empty() {
         return;
     }
     let available = !waiting && pane.status != Status::Running && app.online(pane.host);
     if let Some((model, effort)) = choice_controls(ui, id, bounds, c, prefs, available, choices) {
         app.configure(id, model, effort)
     }
+}
+
+// Keep the family and version of a model, or the host and last directory of a path.
+// Use shaped glyphs so resizing a pane doesn't require measuring every prefix.
+fn fit_label(
+    painter: &egui::Painter,
+    text: std::sync::Arc<egui::Galley>,
+    width: f32,
+    size: f32,
+    color: Color32,
+) -> (std::sync::Arc<egui::Galley>, bool) {
+    if text.size().x <= width {
+        return (text, false);
+    }
+    let font = FontId::proportional(size);
+    let budget = width
+        - painter
+            .layout_no_wrap("…".into(), font.clone(), color)
+            .size()
+            .x;
+    let row = &text.rows[0];
+    let glyphs = &row.glyphs;
+    let end = glyphs.partition_point(|g| g.pos.x < row.size.x - budget / 2.);
+    let remaining = budget - (row.size.x - row.x_offset(end));
+    let start = glyphs.partition_point(|g| g.pos.x + g.advance_width <= remaining);
+    let short = glyphs[..start]
+        .iter()
+        .map(|g| g.chr)
+        .chain(['…'])
+        .chain(glyphs[end..].iter().map(|g| g.chr))
+        .collect();
+    let mut job = egui::text::LayoutJob::simple_singleline(short, font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.));
+    (painter.layout_job(job), true)
 }
 
 fn choice_controls(
@@ -423,30 +459,37 @@ fn choice_controls(
     let label = model.map(|m| m.label.as_str()).unwrap_or(&choices.model);
     let zh = prefs.zh();
     let level = effort_name(&choices.effort, zh);
-    let full = if zh {
-        format!("推理 · {level}")
-    } else {
-        format!("Reasoning · {level}")
-    };
-    let strength = if !level.is_empty() && bounds.width() > 360. {
-        &full
-    } else {
-        level
-    };
     let names = [prefs.t("模型", "Model"), prefs.t("推理强度", "Reasoning")];
-    let measure = |s: &str| {
-        let text = ui
-            .painter()
+    let label = if label.is_empty() { names[0] } else { label };
+    let has_effort = model.is_some_and(|m| !m.efforts.is_empty());
+    let compact = if level.is_empty() { names[1] } else { level };
+    let full = format!("{} {level}", prefs.t("推理", "Reasoning"));
+    let layout = |s: &str| {
+        ui.painter()
             .layout_no_wrap(s.to_owned(), FontId::proportional(13.), c.muted)
-            .size()
-            .x;
-        (text / sp::DETAIL_GAP).ceil() * sp::DETAIL_GAP + 2. * sp::CONTROL_GAP + sp::MENU_TRAILING
     };
-    let first_width = measure(if label.is_empty() { names[0] } else { label })
-        .min((bounds.width() * 0.62).max(24.));
+    let button_padding = 3. * sp::DETAIL_GAP + sp::MENU_TRAILING;
+    let width_for =
+        |s: &str| (layout(s).size().x / sp::DETAIL_GAP).ceil() * sp::DETAIL_GAP + button_padding;
+    // Drop the category before shortening the actual model or effort.
+    let natural = width_for(label);
+    let room = bounds.width() - sp::DETAIL_GAP;
+    let strength = if !level.is_empty() && natural + width_for(&full) <= room {
+        full.as_str()
+    } else {
+        compact
+    };
+    let first_width = if has_effort {
+        natural.min(room - width_for(strength).min(room / 2.))
+    } else {
+        natural.min(bounds.width())
+    };
     let mut x = bounds.left();
     let mut pick = None;
-    for (i, value) in [label, strength].into_iter().enumerate() {
+    for (i, title) in [label, strength].into_iter().enumerate() {
+        if i == 1 && !has_effort {
+            break;
+        }
         let options = if i == 0 {
             choices
                 .models
@@ -460,11 +503,10 @@ fn choice_controls(
                 .map(|s| (s.as_str(), effort_name(s, zh)))
                 .collect()
         };
-        let title = if value.is_empty() { names[i] } else { value };
         let width = if i == 0 {
             first_width
         } else {
-            measure(title).min(bounds.right() - x)
+            width_for(title).min(bounds.right() - x)
         };
         let rect = Rect::from_min_size(pos2(x, bounds.top()), vec2(width, sp::HIT));
         x += width + sp::DETAIL_GAP;
@@ -490,34 +532,31 @@ fn choice_controls(
         };
         ui.painter()
             .rect_filled(rect, 8, c.hover.gamma_multiply(hot));
-        let color = if enabled {
-            c.muted.lerp_to_gamma(c.ink, hot)
-        } else {
+        let color = if !enabled {
             c.subtle
+        } else if i == 0 {
+            c.ink
+        } else {
+            c.muted.lerp_to_gamma(c.ink, hot)
         };
-        let mut job = egui::text::LayoutJob::simple_singleline(
-            title.into(),
-            FontId::proportional(13.),
-            color,
-        );
-        job.wrap = egui::text::TextWrapping::truncate_at_width(
-            (width - 2. * sp::CONTROL_GAP - sp::MENU_TRAILING).max(1.),
-        );
-        let g = ui.painter().layout_job(job);
-        if enabled && g.elided {
+        let text = ui
+            .painter()
+            .layout_no_wrap(title.to_owned(), FontId::proportional(13.), color);
+        let (g, clipped) = fit_label(ui.painter(), text, width - button_padding, 13., color);
+        if clipped && hint.is_empty() {
             button.clone().on_hover_text(title);
         }
         ui.painter().galley(
-            rect.left_center() + vec2(sp::CONTROL_GAP, -g.size().y / 2.),
+            rect.left_center() + vec2(sp::DETAIL_GAP, -g.size().y / 2.),
             g,
             color,
         );
         icon(
             ui.painter(),
-            rect.right_center() - vec2(sp::ITEM_GAP, 0.),
+            rect.right_center() - vec2(sp::DETAIL_GAP + sp::MENU_TRAILING / 2., 0.),
             "chevron-down",
             sp::MENU_TRAILING,
-            color,
+            if enabled { c.muted } else { color },
         );
         if !enabled {
             continue;
@@ -633,6 +672,9 @@ fn choice_controls(
                                     .max(1.),
                             );
                             let label = ui.painter().layout_job(title);
+                            if label.elided {
+                                row.clone().on_hover_text(*text);
+                            }
                             ui.painter().galley(
                                 area.left_center() + vec2(sp::ROW_INSET, -label.size().y * 0.5),
                                 label,
@@ -702,23 +744,21 @@ pub(super) fn show(
     let waiting = pane.status == Status::Waiting || session.terminal.interactive_prompt();
     let size = app.state.settings.chat_size;
     let peer_height = if target.is_some() {
-        sp::BAR + sp::CONTROL_GAP
+        sp::COMPOSER_INSET + sp::BAR + sp::COMPOSER_ROW_GAP - sp::BLOCK_GAP
     } else {
         0.
     };
-    let max = (body.height() - 128. - peer_height).clamp(24., 144.);
+    let field_width = (body.width() - 2. * sp::COMPOSER_TEXT_INSET).max(1.);
+    let chrome = sp::BLOCK_GAP + sp::COMPOSER_ROW_GAP + sp::HIT + sp::COMPOSER_INSET + peer_height;
+    let max = (body.height() - sp::GUTTER - chrome - sp::SECTION_GAP)
+        .clamp(sp::COMPOSER_LINE, sp::COMPOSER_LIMIT);
     let field_height = ui
         .painter()
-        .layout_job(job(
-            &pane.draft,
-            size,
-            body.width() - 2. * sp::BLOCK_GAP,
-            c.ink,
-        ))
+        .layout_job(job(&pane.draft, size, field_width, c.ink))
         .size()
         .y
-        .clamp(24., max);
-    let height = sp::BLOCK_GAP + field_height + sp::ITEM_GAP + sp::HIT + sp::ITEM_GAP + peer_height;
+        .clamp(sp::COMPOSER_LINE, max);
+    let height = chrome + field_height;
     let card = Rect::from_min_max(
         pos2(body.left(), body.bottom() - sp::GUTTER - height),
         pos2(body.right(), body.bottom() - sp::GUTTER),
@@ -730,8 +770,9 @@ pub(super) fn show(
         spread: 0,
         color: Color32::from_black_alpha(if ui.visuals().dark_mode { 32 } else { 12 }),
     };
-    painter.add(shadow.as_shape(card, 20));
-    painter.rect_filled(card, 20, c.surface);
+    let radius = sp::COMPOSER_RADIUS as u8;
+    painter.add(shadow.as_shape(card, radius));
+    painter.rect_filled(card, radius, c.surface);
     if let Some(peer) = target {
         recipient(
             ui,
@@ -739,22 +780,36 @@ pub(super) fn show(
             id,
             peer,
             Rect::from_min_size(
-                card.min + egui::Vec2::splat(sp::ITEM_GAP),
-                vec2(card.width() - 2. * sp::ITEM_GAP, sp::BAR),
+                card.min + egui::Vec2::splat(sp::COMPOSER_INSET),
+                vec2(card.width() - 2. * sp::COMPOSER_INSET, sp::BAR),
             ),
             c,
         );
     }
-    let offset = if cfg!(target_os = "macos") && !app.state.panes[&id].draft.is_empty() {
-        2.
-    } else {
-        0.
-    };
     let field = Rect::from_min_size(
-        card.min + vec2(sp::BLOCK_GAP, sp::BLOCK_GAP + peer_height + offset),
-        vec2(card.width() - 2. * sp::BLOCK_GAP, field_height),
+        card.min + vec2(sp::COMPOSER_TEXT_INSET, sp::BLOCK_GAP + peer_height),
+        vec2(field_width, field_height),
     );
-    let (focused, submit) = editor(ui, app, id, field, &mut session.composing, request, c);
+    // Let clicks in the padding focus the draft. The editor handles selection itself.
+    let writing = Rect::from_min_max(
+        pos2(
+            card.left(),
+            (field.top() - sp::COMPOSER_ROW_GAP).max(card.top()),
+        ),
+        pos2(card.right(), field.bottom() + sp::COMPOSER_ROW_GAP),
+    );
+    let padding = ui
+        .interact(writing, Id::new(("draft-padding", id)), Sense::CLICK)
+        .on_hover_cursor(egui::CursorIcon::Text);
+    let (focused, submit) = editor(
+        ui,
+        app,
+        id,
+        field,
+        &mut session.composing,
+        request || padding.clicked(),
+        c,
+    );
     // A split already has a focus outline. Never flash a second one as
     // focus moves from the old draft to the new pane.
     let stroke = if multi {
@@ -763,17 +818,14 @@ pub(super) fn show(
         let amount = crate::visual::fade(ui.ctx(), Id::new(("draft-outline", id)), focused);
         c.outline.lerp_to_gamma(c.accent, 0.55 * amount)
     };
-    painter.rect_stroke(card, 20, (1., stroke), StrokeKind::Inside);
+    painter.rect_stroke(card, radius, (1., stroke), StrokeKind::Inside);
+    let tools = card.shrink(sp::COMPOSER_INSET);
     let left = Rect::from_min_size(
-        card.left_bottom()
-            + vec2(
-                sp::BLOCK_GAP - (sp::HIT - 16.) / 2.,
-                -sp::HIT - sp::ITEM_GAP,
-            ),
+        tools.left_bottom() - vec2(0., sp::HIT),
         egui::Vec2::splat(sp::HIT),
     );
     let right = Rect::from_min_size(
-        card.right_bottom() - egui::Vec2::splat(sp::HIT + sp::ITEM_GAP),
+        tools.max - egui::Vec2::splat(sp::HIT),
         egui::Vec2::splat(sp::HIT),
     );
     add_menu(ui, app, id, left, c);
@@ -782,8 +834,8 @@ pub(super) fn show(
         app,
         id,
         Rect::from_min_max(
-            left.right_top() + vec2(sp::DETAIL_GAP, 0.),
-            right.left_bottom() - vec2(sp::DETAIL_GAP, 0.),
+            left.right_top() + vec2(sp::COMPOSER_TOOL_GAP, 0.),
+            right.left_bottom() - vec2(sp::COMPOSER_TOOL_GAP, 0.),
         ),
         c,
         waiting,
@@ -825,7 +877,7 @@ pub(super) fn show(
     } else {
         mix(c.surface, c.muted, 0.14)
     };
-    painter.circle_filled(right.center(), 16., bg);
+    painter.circle_filled(right.center(), sp::SEND_FACE / 2., bg);
     if button.has_focus() {
         painter.circle_stroke(right.center(), 19., (1.5, c.accent));
     }
