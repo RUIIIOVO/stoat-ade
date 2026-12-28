@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
-use stoat_link::cloud::{Account, Error, Login};
+use stoat_link::cloud::{Account, Error, LinkEvent, Login, ProviderLink};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,10 +42,17 @@ pub(super) enum Task {
     Erase,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Notice {
+    Refreshed,
+    Linked,
+}
+
 pub(super) struct Session {
     pub state: State,
     pub remember: bool,
-    pub notice: Option<Result<(), Error>>,
+    pub link: Option<ProviderLink>,
+    pub notice: Option<Result<Notice, Error>>,
     store: Option<Vault>,
     work: Option<(Task, mpsc::Receiver<Result<State, Error>>)>,
     retry_at: Option<Instant>,
@@ -56,6 +63,7 @@ impl Default for Session {
         Self {
             state: State::Guest,
             remember: true,
+            link: None,
             notice: None,
             store: None,
             work: None,
@@ -172,7 +180,24 @@ impl Session {
             Ok(State::Ready(updated, mode))
         });
     }
+    pub fn link_provider(&mut self, provider: &str) {
+        if self.work.is_some() || self.link.is_some() {
+            return;
+        }
+        let Some(account) = self.account() else {
+            return;
+        };
+        match account.link(provider) {
+            Ok(link) => {
+                self.link = Some(link);
+                self.notice = None;
+            }
+            Err(error) => self.notice = Some(Err(error)),
+        }
+    }
+
     pub fn logout(&mut self) {
+        self.link = None;
         match &self.state {
             State::Ready(account, mode) => {
                 let (user, saved) = (account.clone(), *mode == Persistence::Remembered);
@@ -209,6 +234,7 @@ impl Session {
     }
 
     fn expired(&mut self) {
+        self.link = None;
         let saved = matches!(self.state, State::Ready(_, Persistence::Remembered));
         self.state = State::Guest;
         if saved {
@@ -223,7 +249,7 @@ impl Session {
             match rx.try_recv() {
                 Ok(Ok(state)) => {
                     if *task == Task::Refresh {
-                        self.notice = Some(Ok(()));
+                        self.notice = Some(Ok(Notice::Refreshed));
                     }
                     // Never retry a rejected OS prompt in the background.
                     if matches!(&state, State::PendingLogout { error: Error::Offline, saved, durable, .. } if !saved || *durable)
@@ -240,6 +266,26 @@ impl Session {
                 Err(mpsc::TryRecvError::Disconnected) => self.state = State::Locked,
             }
             self.work = None;
+        }
+        if let Some(link) = &mut self.link {
+            if let Some(LinkEvent::Finished(result)) = link.poll() {
+                self.link = None;
+                if let State::Ready(current, _) = &mut self.state {
+                    self.notice = Some(match result {
+                        Ok(updated)
+                            if updated.profile().id == current.profile().id
+                                && current.is_active() =>
+                        {
+                            *current = updated;
+                            Ok(Notice::Linked)
+                        }
+                        Ok(_) => Err(Error::Invalid),
+                        Err(error) => Err(error),
+                    });
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(350));
+            }
         }
         match &self.state {
             State::Browser(login) => match login.poll() {

@@ -11,7 +11,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use stoat_link::cloud::{Account, Error, Login, LogoutJob, SessionJob};
+use stoat_link::cloud::{Account, Error, LinkEvent, Login, LogoutJob, ProviderLink, SessionJob};
 use zeroize::Zeroizing;
 
 type Ticket = Zeroizing<String>;
@@ -27,6 +27,7 @@ enum Phase {
     Save(Arc<Account>),
     Signed(Arc<Account>, &'static str),
     Refresh(Arc<Account>, SessionJob),
+    Linking(Arc<Account>, ProviderLink),
     // No cloud operations are permitted after sign-out starts. The account
     // is held only until we can call logout() after replacing the credential.
     Replace(Ticket, Option<Arc<Account>>),
@@ -76,7 +77,9 @@ impl Session {
 
     pub fn account(&self) -> Option<&Arc<Account>> {
         match &self.phase {
-            Phase::Save(a) | Phase::Signed(a, _) | Phase::Refresh(a, _) => Some(a),
+            Phase::Save(a) | Phase::Signed(a, _) | Phase::Refresh(a, _) | Phase::Linking(a, _) => {
+                Some(a)
+            }
             _ => None,
         }
     }
@@ -90,6 +93,11 @@ impl Session {
 
     pub fn view(&self, chinese: bool) -> AccountView {
         use Phase::*;
+        let link = if let Linking(_, request) = &self.phase {
+            Some(request)
+        } else {
+            None
+        };
         let status = match &self.phase {
             Guest(status) | Signed(_, status) => status,
             Load | Restore(..) => "restoring",
@@ -99,6 +107,9 @@ impl Session {
             Browser(_) => "login",
             Save(_) => "saving",
             Refresh(..) => "refreshing",
+            Linking(_, request) if request.cancelling() => "link_cancelling",
+            Linking(_, request) if request.code().is_some() => "linking",
+            Linking(..) => "link_start",
             Replace(..) | Revoke(..) => "signing_out",
             Pending(_, true) => "logout_pending",
             Pending(_, false) => "logout_unsaved",
@@ -116,7 +127,7 @@ impl Session {
             ),
             can_logout: matches!(
                 self.phase,
-                Signed(..) | Offline(_) | Restore(..) | Refresh(..)
+                Signed(..) | Offline(_) | Restore(..) | Refresh(..) | Linking(..)
             ),
             busy: matches!(
                 self.phase,
@@ -124,12 +135,22 @@ impl Session {
                     | Browser(_)
                     | Save(_)
                     | Refresh(..)
+                    | Linking(..)
                     | Replace(..)
                     | Revoke(..)
                     | Clear(_)
             ),
             email_hint: profile.map(|p| p.email_hint.clone()).unwrap_or_default(),
             providers: profile.map(|p| p.providers.clone()).unwrap_or_default(),
+            linkable: profile
+                .filter(|_| matches!(self.phase, Signed(_, note) if note != "save_failed"))
+                .map(|p| p.linkable.clone())
+                .unwrap_or_default(),
+            link_provider: link.map_or("", ProviderLink::provider),
+            link_code: link
+                .and_then(ProviderLink::code)
+                .unwrap_or_default()
+                .to_string(),
             email_enabled: profile.is_some_and(|p| p.email_enabled),
             expires_at: profile.map_or(0, |p| p.expires_at),
             retry: self.retry_at.is_some(),
@@ -242,6 +263,12 @@ impl Session {
 
     pub fn command(&mut self, action: &str) -> bool {
         use Phase::*;
+        if action == "cancel_link"
+            && let Linking(_, link) = &mut self.phase
+        {
+            link.cancel();
+            return true;
+        }
         let next = match (&self.phase, action) {
             (Guest(_), "login") => match Login::begin() {
                 Ok(request) => Browser(request),
@@ -249,6 +276,19 @@ impl Session {
             },
             (Browser(_), "cancel_login" | "logout") => Guest("cancelled"),
             (Signed(account, "save_failed"), "retry_account") => Save(account.clone()),
+            (Signed(account, note), "link_google" | "link_github") if *note != "save_failed" => {
+                let provider = if action == "link_google" {
+                    "google"
+                } else {
+                    "github"
+                };
+                match account.link(provider) {
+                    Ok(link) => Linking(account.clone(), link),
+                    Err(Error::Code) => Clear("expired"),
+                    Err(Error::Conflict) => Signed(account.clone(), "link_conflict"),
+                    Err(_) => Signed(account.clone(), "link_error"),
+                }
+            }
             (Signed(account, note), "refresh") if *note != "save_failed" => match account.refresh()
             {
                 Ok(job) => Refresh(account.clone(), job),
@@ -262,7 +302,7 @@ impl Session {
                 Revoke(ticket.clone(), Account::retry_logout(ticket), true)
             }
             (Pending(ticket, false), "retry_account") => Replace(ticket.clone(), None),
-            (Signed(a, _) | Refresh(a, _) | Save(a), "logout") => {
+            (Signed(a, _) | Refresh(a, _) | Linking(a, _) | Save(a), "logout") => {
                 Replace(a.logout_ticket(), Some(a.clone()))
             }
             (Offline(ticket) | Restore(ticket, _), "logout") => Replace(ticket.clone(), None),
@@ -293,7 +333,24 @@ impl Session {
             self.retry_at = None;
             return self.command("retry_account");
         }
-        let next = match &self.phase {
+        let next = match &mut self.phase {
+            Linking(account, link) => match link.poll() {
+                Some(LinkEvent::Ready) => return true,
+                Some(LinkEvent::Finished(Ok(updated)))
+                    if account.profile().id == updated.profile().id && account.is_active() =>
+                {
+                    Signed(updated, "linked")
+                }
+                Some(LinkEvent::Finished(Err(Error::Code))) => Clear("expired"),
+                Some(LinkEvent::Finished(Err(Error::Conflict))) => {
+                    Signed(account.clone(), "link_conflict")
+                }
+                Some(LinkEvent::Finished(Err(Error::Missing))) => {
+                    Signed(account.clone(), "link_ended")
+                }
+                Some(LinkEvent::Finished(_)) => Signed(account.clone(), "link_error"),
+                None => return false,
+            },
             Browser(login) => match login.poll() {
                 Some(Ok(account)) => Save(account),
                 Some(Err(e)) => Guest(e.status()),
@@ -338,6 +395,25 @@ fn message(status: &str, chinese: bool) -> &'static str {
         "guest" => (
             "登录后可在设备间同步配置。使用工作区和手机配对无需登录。",
             "Sign in to sync settings between devices. You can use the workspace and pair without an account.",
+        ),
+        "link_start" => ("正在获取绑定码…", "Requesting device code…"),
+        "linking" => (
+            "请在浏览器输入这 10 位绑定码，核对账号并验证原 Stoat 邮箱。请勿分享绑定码。",
+            "Enter this 10-character code in your browser. Check the account and verify your original Stoat email. Do not share this code.",
+        ),
+        "link_cancelling" => ("正在取消绑定…", "Cancelling…"),
+        "link_ended" => ("绑定已取消或已过期。", "Link cancelled or expired."),
+        "link_conflict" => (
+            "此登录方式已被使用，请刷新账号。已有账号不会合并。",
+            "Sign-in method already in use. Refresh the account. Accounts are never merged.",
+        ),
+        "link_error" => (
+            "无法确认绑定结果。请检查网络并刷新账号。",
+            "Could not confirm the link. Check your connection and refresh the account.",
+        ),
+        "linked" => (
+            "已添加登录方式。账号邮箱和设置保持不变。",
+            "Sign-in method added. Your Stoat email and settings are unchanged.",
         ),
         "login" => (
             "请核对浏览器和此处的 8 位字符，再确认登录。",

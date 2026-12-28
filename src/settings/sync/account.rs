@@ -1,14 +1,14 @@
 //! Account-only controls. Opening this settings section never starts OAuth.
 use super::{
     super::{Settings, controls::*},
-    session::{Persistence, Session, State, Task, open_browser},
+    session::{Notice, Persistence, Session, State, Task, open_browser},
 };
 use crate::{
     spacing as sp,
     visual::{icon, palette},
 };
 use egui::{FontId, Rect, RichText, Ui, vec2};
-use stoat_link::cloud::{AccountProfile, Error};
+use stoat_link::cloud::{AccountProfile, Error, LINK_URL};
 
 fn methods(profile: &AccountProfile, s: &Settings) -> String {
     let mut methods = Vec::new();
@@ -76,6 +76,11 @@ fn note(ui: &mut Ui, message: &str, warning: bool) {
 
 fn error_message(error: Error, s: &Settings) -> &'static str {
     match error {
+        Error::Conflict => s.t(
+            "此登录方式已被使用。请刷新账号，已有账号不会合并。",
+            "Sign-in method already in use. Refresh the account. Accounts are never merged.",
+        ),
+        Error::Missing => s.t("绑定已取消或已过期。", "Link cancelled or expired."),
         Error::Limited => s.t(
             "请求过于频繁，请稍后重试。",
             "Too many requests. Try again later.",
@@ -85,8 +90,8 @@ fn error_message(error: Error, s: &Settings) -> &'static str {
             "Sign-in expired or was revoked. Sign in again.",
         ),
         Error::Offline => s.t(
-            "无法连接账号服务，请检查网络后重试。",
-            "Account service unavailable. Check your connection and retry.",
+            "暂时无法确认账号状态。请联网后刷新账号或重试。",
+            "Could not confirm account status. Reconnect and refresh the account or retry.",
         ),
         _ => s.t(
             "无法确认账号信息，请稍后重试。",
@@ -208,6 +213,8 @@ impl Session {
                     let mut leave = false;
                     let mut refresh = false;
                     let mut save = false;
+                    let mut provider = None;
+                    let linking = self.link.is_some();
                     ui.add_enabled_ui(task.is_none() && !sync_busy, |ui| {
                         leave = button(
                             ui,
@@ -222,10 +229,104 @@ impl Session {
                         let slot =
                             Rect::from_min_max(r.min + vec2(136., 0.), r.max - vec2(112., 0.));
                         title_detail(ui, slot, &methods(profile, s), "");
-                        refresh =
-                            button(ui, reload, "account-refresh", t("刷新", "Refresh"), false)
-                                .clicked();
+                        if !linking {
+                            refresh =
+                                button(ui, reload, "account-refresh", t("刷新", "Refresh"), false)
+                                    .clicked();
+                        }
                     });
+                    if let Some(link) = &mut self.link {
+                        let name = if link.provider() == "github" {
+                            "GitHub"
+                        } else {
+                            "Google"
+                        };
+                        let r = row(ui, &format!("{} {name}", t("绑定", "Link")), false);
+                        if !link.cancelling()
+                            && button(
+                                ui,
+                                right_box(r, 100.),
+                                "cancel-link",
+                                t("取消", "Cancel"),
+                                false,
+                            )
+                            .clicked()
+                        {
+                            link.cancel();
+                        }
+                        if let Some(code) = link.code() {
+                            let r = row_rect(ui, sp::SETTINGS_ROW);
+                            ui.painter().text(
+                                r.left_center(),
+                                egui::Align2::LEFT_CENTER,
+                                code,
+                                FontId::monospace(21.),
+                                palette(ui.ctx()).ink,
+                            );
+                            if button(
+                                ui,
+                                right_box(r, 156.),
+                                "open-link",
+                                t("打开绑定页", "Open link page"),
+                                true,
+                            )
+                            .clicked()
+                            {
+                                open_browser(ui.ctx(), LINK_URL);
+                            }
+                            note(
+                                ui,
+                                t(
+                                    "在浏览器输入这 10 位绑定码，核对账号并验证原 Stoat 邮箱。请勿分享绑定码。",
+                                    "Enter this 10-character code in the browser. Check the account and verify your original Stoat email. Do not share the code.",
+                                ),
+                                false,
+                            );
+                        } else {
+                            note(
+                                ui,
+                                if link.cancelling() {
+                                    t("正在取消绑定…", "Cancelling…")
+                                } else {
+                                    t("正在获取绑定码…", "Requesting device code…")
+                                },
+                                false,
+                            );
+                        }
+                    } else if task.is_none() && !sync_busy && !profile.linkable.is_empty() {
+                        let r = row_rect(ui, sp::SETTINGS_ROW);
+                        for (key, name, left) in
+                            [("google", "Google", true), ("github", "GitHub", false)]
+                        {
+                            if !profile.linkable.iter().any(|p| p == key) {
+                                continue;
+                            }
+                            let slot = if left || profile.linkable.len() == 1 {
+                                left_box(r, 150.)
+                            } else {
+                                right_box(r, 150.)
+                            };
+                            if button(
+                                ui,
+                                slot,
+                                ("link", key),
+                                &format!("{} {name}", t("绑定", "Link")),
+                                false,
+                            )
+                            .clicked()
+                            {
+                                provider = Some(key);
+                            }
+                        }
+                        note(
+                            ui,
+                            t(
+                                "登录邮箱不同也可添加。原邮箱和云端设置保持不变。",
+                                "You can link a different email. Your original email and settings stay unchanged.",
+                            ),
+                            false,
+                        );
+                    }
                     if let Some(op) = task {
                         note(
                             ui,
@@ -236,7 +337,7 @@ impl Session {
                             },
                             false,
                         );
-                    } else if *persistence != Persistence::Remembered {
+                    } else if !linking && *persistence != Persistence::Remembered {
                         let r = row_rect(ui, sp::SETTINGS_ROW);
                         rule(ui, r, 0.);
                         let label = if *persistence == Persistence::SaveFailed {
@@ -268,6 +369,8 @@ impl Session {
                         self.refresh();
                     } else if save {
                         self.save();
+                    } else if let Some(provider) = provider {
+                        self.link_provider(provider);
                     }
                 }
                 State::Locked => {
@@ -369,7 +472,17 @@ impl Session {
             }
             match self.notice {
                 Some(Err(e)) => note(ui, error_message(e, s), true),
-                Some(Ok(())) => note(ui, t("账号信息已刷新。", "Account refreshed."), false),
+                Some(Ok(Notice::Refreshed)) => {
+                    note(ui, t("账号信息已刷新。", "Account refreshed."), false)
+                }
+                Some(Ok(Notice::Linked)) => note(
+                    ui,
+                    t(
+                        "已添加登录方式。账号邮箱和设置保持不变。",
+                        "Sign-in method added. Your Stoat email and settings are unchanged.",
+                    ),
+                    false,
+                ),
                 None => {}
             }
         });
@@ -388,6 +501,7 @@ mod tests {
             id: "a".repeat(32),
             email_hint: "s***@example.org".into(),
             providers: vec!["github".into(), "google".into()],
+            linkable: vec![],
             email_enabled: true,
             expires_at: 1_900_000_000,
         };

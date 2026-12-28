@@ -396,6 +396,48 @@ private struct AccountCard: View {
         return names.joined(separator: " · ")
     }
 
+    @ViewBuilder private var linking: some View {
+        if let provider = info.linkProvider, !provider.isEmpty {
+            let label = provider == "github" ? "GitHub" : "Google"
+            Text(state.t("绑定 ", "Link ") + label).stoatFont(15, .semibold)
+            if let code = info.linkCode, !code.isEmpty {
+                Text(code).font(.system(size: 21, weight: .semibold, design: .monospaced))
+                Button(state.t("打开绑定页", "Open link page")) {
+                    if let url = URL(string: "https://api.stoatade.com/link") {
+                        openURL(url) { accepted in failed = !accepted }
+                    }
+                }.accessibilityIdentifier("account.link.open")
+                if failed {
+                    Text(state.t("无法打开浏览器，请重试。", "Could not open the browser. Retry."))
+                        .stoatFont().foregroundStyle(Ink.error)
+                }
+            }
+            if info.status != "link_cancelling" {
+                Button(state.t("取消绑定", "Cancel linking")) { action("cancel_link") }
+                    .accessibilityIdentifier("account.link.cancel")
+            }
+        } else if let choices = info.linkable, !choices.isEmpty, !info.busy {
+            Text(state.t("可绑定不同邮箱的登录方式。原邮箱和云端设置保持不变。",
+                         "You can link a different email. Your original email and settings stay unchanged."))
+                .stoatFont(13).foregroundStyle(Ink.muted)
+            ViewThatFits(in: .horizontal) {
+                HStack { linkButtons(choices) }
+                VStack(alignment: .leading) { linkButtons(choices) }
+            }
+        }
+    }
+
+    @ViewBuilder private func linkButtons(_ choices: [String]) -> some View {
+        if choices.contains("google") {
+            Button(state.t("绑定 Google", "Link Google")) { action("link_google") }
+                .accessibilityIdentifier("account.link.google")
+        }
+        if choices.contains("github") {
+            Button(state.t("绑定 GitHub", "Link GitHub")) { action("link_github") }
+                .accessibilityIdentifier("account.link.github")
+        }
+    }
+
     private func openSignIn(_ link: String) {
         let prefix = "https://api.stoatade.com/login?request="
         guard link.hasPrefix(prefix), link.utf8.count == prefix.utf8.count + 64,
@@ -425,6 +467,7 @@ private struct AccountCard: View {
                 Text(info.message).stoatFont().foregroundStyle(info.canRetry ? Ink.error : Ink.muted)
                     .accessibilityIdentifier("account.status")
             }
+            if state.syncSignedIn == true { linking }
             if let link = state.syncLogin, !link.isEmpty {
                 Text(state.syncCheck ?? "").font(.system(size: 22, weight: .semibold, design: .monospaced))
                 if failed {
@@ -463,7 +506,10 @@ private struct AccountCard: View {
                 openSignIn(value)
             }
         }
-        .onChange(of: info.status) { _, _ in remove = false }
+        .onChange(of: info.status) { _, _ in
+            remove = false
+            failed = false
+        }
         .alert(state.t("移除本机登录记录？", "Remove the local sign-in?"), isPresented: $remove) {
             Button(state.t("取消", "Cancel"), role: .cancel) {}
             Button(state.t("移除", "Remove"), role: .destructive) { action("remove_account") }

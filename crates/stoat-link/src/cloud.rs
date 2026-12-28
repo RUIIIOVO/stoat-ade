@@ -3,7 +3,9 @@
 use crate::preferences::Preferences;
 use ring::aead::{Aad, Nonce};
 use std::{sync::mpsc, time::Duration};
+mod linking;
 mod session;
+pub use linking::{LINK_URL, LinkEvent, ProviderLink};
 pub use session::{Account, AccountProfile, Login, LogoutJob, SessionJob};
 
 const URL: &str = "https://api.stoatade.com/v1/preferences";

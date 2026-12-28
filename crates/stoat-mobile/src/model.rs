@@ -107,6 +107,9 @@ pub struct AccountView {
     pub retry: bool,
     pub email_hint: String,
     pub providers: Vec<String>,
+    pub linkable: Vec<String>,
+    pub link_provider: &'static str,
+    pub link_code: String,
     pub email_enabled: bool,
     pub expires_at: u64,
 }

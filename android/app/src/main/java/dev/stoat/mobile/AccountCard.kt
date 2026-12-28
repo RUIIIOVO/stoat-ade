@@ -59,6 +59,35 @@ internal fun AccountCard(w: Workspace, act: (String) -> Unit) {
         if (info.message.isNotEmpty()) {
             Text(info.message, color = if (info.canRetry) colors.error else colors.muted, fontSize = 14.sp)
         }
+        if (w.syncSignedIn && info.linkProvider.isNotEmpty()) {
+            val name = if (info.linkProvider == "github") "GitHub" else "Google"
+            var linkFailed by remember(info.linkCode) { mutableStateOf(false) }
+            Text(t("绑定 ", "Link ") + name, fontWeight = FontWeight.SemiBold)
+            if (info.linkCode.isNotEmpty()) {
+                Text(info.linkCode, fontWeight = FontWeight.SemiBold, fontFamily = mono, fontSize = 21.sp)
+                Button(onClick = {
+                    linkFailed = runCatching { browser.openUri("https://api.stoatade.com/link") }.isFailure
+                }) { Text(t("打开绑定页", "Open link page")) }
+                if (linkFailed) {
+                    Text(t("无法打开浏览器，请重试。", "Could not open the browser. Retry."), color = colors.error)
+                }
+            }
+            if (info.status != "link_cancelling") {
+                TextButton(onClick = { act("cancel_link") }) { Text(t("取消绑定", "Cancel linking")) }
+            }
+        } else if (w.syncSignedIn && !info.busy && info.linkable.isNotEmpty()) {
+            Text(t("可绑定不同邮箱的登录方式。原邮箱和云端设置保持不变。",
+                "You can link a different email. Your original email and settings stay unchanged."),
+                color = colors.muted, fontSize = 13.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(Spacing.controlGap)) {
+                if ("google" in info.linkable) {
+                    TextButton(onClick = { act("link_google") }) { Text(t("绑定 Google", "Link Google")) }
+                }
+                if ("github" in info.linkable) {
+                    TextButton(onClick = { act("link_github") }) { Text(t("绑定 GitHub", "Link GitHub")) }
+                }
+            }
+        }
         if (w.syncLogin.isNotEmpty()) {
             Text(w.syncCheck, fontWeight = FontWeight.SemiBold, fontFamily = mono, fontSize = 22.sp)
             if (failed) Text(t("无法打开浏览器，请重试。", "Could not open the browser. Retry."), color = colors.error)
