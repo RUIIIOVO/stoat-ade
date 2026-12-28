@@ -1,20 +1,38 @@
-//! Manual sync is deliberately separate from terminal permissions and pairing.
+//! The signed-in account, its device-private sync checkpoint and portable
+//! settings have separate lifetimes. File import never requires an account.
 mod account;
+mod files;
+mod history;
+mod review;
 mod session;
+#[cfg(test)]
+mod tests;
 mod vault;
-use super::{Appearance, Cursor, Language, Settings, controls::*};
-use crate::{spacing as sp, visual::palette};
-use egui::{RichText, Ui};
-use session::{Session, State, Task};
-use std::{
-    io::{Read, Write},
-    time::Duration,
+
+use super::{Appearance, Cursor, Language, Section, Settings, controls::*};
+use crate::{
+    spacing as sp,
+    visual::{icon, palette},
 };
-use stoat_link::preferences::Shortcuts;
+use egui::{Context, Rect, RichText, Ui, vec2};
+use session::{Persistence, Session, State, Task};
 use stoat_link::{
-    cloud::{self, Action},
     preferences::Preferences,
+    sync::{Device, Engine, HistoryAction, HistoryView, Record, Side, Status, View},
 };
+
+fn desktop() -> Device {
+    Device::desktop(|keys| Settings::default().import_shortcuts(keys).is_ok())
+}
+
+// A malformed or newer checkpoint should not prevent loading the user's
+// unrelated workspaces and drafts. Falling back to no baseline requires review.
+pub(super) fn read_record<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Record>, D::Error> {
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
+    Ok(serde_json::from_value(value).ok())
+}
 
 impl Settings {
     fn portable(&self) -> Preferences {
@@ -46,7 +64,12 @@ impl Settings {
             start_terminal: self.start_terminal,
         }
     }
-    fn apply_preferences(&mut self, p: Preferences) {
+    fn accept(&mut self, p: &Preferences) -> bool {
+        // Validate the entire shortcut set before mutating any other field.
+        if !p.valid() || self.import_shortcuts(&p.shortcuts).is_err() {
+            return false;
+        }
+
         self.language = match p.language.as_str() {
             "zh" => Language::Chinese,
             "en" => Language::English,
@@ -67,65 +90,35 @@ impl Settings {
         self.line_height = p.line_height;
         self.ligatures = p.ligatures;
         self.start_terminal = p.start_terminal;
+        true
     }
 }
 
-#[derive(Default)]
 pub(super) struct SyncUi {
     session: Session,
-    remote_keys: Shortcuts,
-    loaded: bool,
-    include_keys: bool,
-    revision: u64,
-    pending: Option<cloud::Job>,
-    preview: Option<(Preferences, Option<u64>)>,
-    status: &'static str,
+    pub(super) engine: Engine,
+    files: files::Local,
+    history: history::Panel,
+    storage_error: bool,
+    workspace_ready: Option<bool>,
 }
 
-fn export(s: &Settings) -> &'static str {
-    let Some(path) = rfd::FileDialog::new()
-        .set_file_name("stoat-settings.json")
-        .save_file()
-    else {
-        return "";
-    };
-    let Ok(mut file) = std::fs::File::create_new(&path) else {
-        return "create";
-    };
-    if file
-        .write_all(s.portable().json().as_bytes())
-        .and_then(|_| file.sync_all())
-        .is_err()
-    {
-        drop(file);
-        let _ = std::fs::remove_file(path);
-        return "file";
+impl Default for SyncUi {
+    fn default() -> Self {
+        Self {
+            session: Session::default(),
+            engine: Engine::new(desktop(), None),
+            files: files::Local::default(),
+            history: history::Panel::default(),
+            storage_error: false,
+            workspace_ready: None,
+        }
     }
-    "exported"
-}
-
-fn import() -> Result<Option<Preferences>, &'static str> {
-    let Some(path) = rfd::FileDialog::new()
-        .add_filter("JSON", &["json"])
-        .pick_file()
-    else {
-        return Ok(None);
-    };
-    if !path.is_file() {
-        return Err("file");
-    }
-    let mut bytes = vec![];
-    std::fs::File::open(path)
-        .and_then(|f| {
-            f.take(Preferences::LIMIT as u64 + 1)
-                .read_to_end(&mut bytes)
-        })
-        .map_err(|_| "file")?;
-    Preferences::parse(&bytes).map(Some).ok_or("invalid")
 }
 
 impl SyncUi {
-    pub(super) fn init(&mut self, path: &std::path::Path) {
+    pub(super) fn init(&mut self, path: &std::path::Path, local: &Settings) {
+        self.engine = Engine::new(desktop(), local.sync_record.clone());
         self.session.init(path);
     }
     pub(super) fn writing_account(&self) -> bool {
@@ -134,357 +127,410 @@ impl SyncUi {
             Some(Task::Save | Task::Logout | Task::Erase)
         )
     }
-    fn clear_cloud(&mut self) {
-        self.pending = None;
-        self.loaded = false;
-        self.revision = 0;
-        self.remote_keys.clear();
-        if self.preview.as_ref().is_some_and(|(_, v)| v.is_some()) {
-            self.preview = None;
+    // Escape dismisses the innermost review before leaving this settings page.
+    pub(super) fn dismiss(&mut self) -> bool {
+        if self.files.previewing() {
+            self.files = files::Local::default();
+        } else if self.engine.view().history.is_some() {
+            self.history.dismiss(&mut self.engine);
+        } else if self.needs_review() {
+            self.engine.cancel();
+        } else {
+            return false;
         }
-        if matches!(
-            self.status,
-            "busy" | "uploaded" | "offline" | "limited" | "missing" | "conflict" | "code"
-        ) {
-            self.status = "";
-        }
+        true
     }
-    fn start(&mut self, action: Action) {
-        let Some(account) = self.session.account() else {
-            return;
-        };
-        match cloud::start(account, action) {
-            Ok(job) => {
-                self.pending = Some(job);
-                self.status = "busy";
-            }
-            Err(e) => self.status = e.status(),
-        }
+
+    pub(super) fn needs_review(&self) -> bool {
+        self.engine.review().is_some()
     }
-    // Keep completing account work even when the user switches sections.
-    pub(super) fn poll(&mut self, ctx: &egui::Context) {
-        if self.session.poll(ctx) && self.preview.is_none() {
-            self.start(Action::Download);
-        }
-        if self.session.account().is_none() {
-            self.clear_cloud();
-            return;
-        }
-        let Some(job) = &self.pending else { return };
-        match job.try_recv() {
-            Ok(Ok(reply)) => {
-                if let Some(p) = reply.preferences {
-                    self.include_keys = true;
-                    self.preview = Some((p, Some(reply.revision)));
-                    self.status = "";
-                } else {
-                    self.revision = reply.revision;
-                    self.loaded = true;
-                    self.status = "uploaded";
+
+    fn checkpoint(&mut self, local: &mut Settings) {
+        match (&self.session.state, self.session.task()) {
+            (State::Ready(_, mode), _) => {
+                // Temporary logins keep no lasting baseline. Their in-flight
+                // write still needs a non-secret intent beside the preferences.
+                let retain =
+                    *mode == Persistence::Remembered || self.engine.status() == Status::Uploading;
+                let record = self.engine.record().filter(|_| retain);
+                if local.sync_record.as_ref() != record {
+                    local.sync_record = record.cloned();
                 }
             }
-            Ok(Err(cloud::Error::Code)) => {
-                self.clear_cloud();
+            // Credentials could not yet be read or confirmed. Keep a saved
+            // checkpoint dormant; do not erase it on a transient outage.
+            (_, Some(Task::Restore)) | (State::Locked | State::Unverified(..), None) => {}
+            _ => {
+                if self.engine.record().is_some() {
+                    self.engine.clear();
+                }
+                local.sync_record = None;
+                self.history = history::Panel::default();
             }
-            Ok(Err(cloud::Error::Missing)) => {
-                self.loaded = true;
-                self.status = "missing";
-                self.revision = 0;
-                self.remote_keys.clear();
+        }
+    }
+
+    pub(super) fn poll(
+        &mut self,
+        ctx: &Context,
+        s: &mut Settings,
+        section: Option<Section>,
+        foreground: bool,
+        writable: bool,
+    ) {
+        self.storage_error = !writable;
+        self.session.poll(ctx);
+        if section != Some(Section::Account) {
+            self.files = files::Local::default();
+            self.history.close(&mut self.engine);
+        }
+        if let Some(user) = self.session.account() {
+            let ready = foreground
+                && !self.storage_error
+                && !self.files.previewing()
+                && self.session.link.is_none()
+                && self.session.task().is_none();
+            // Only the settings editor changes portable fields. Don't
+            // rebuild the shortcut map for every terminal or animation frame.
+            // Poll on leaving the editor, activation changes and timers.
+            let workspace = section.is_none().then_some(ready);
+            if workspace.is_none()
+                || self.workspace_ready != workspace
+                || self.engine.status() == Status::SignedOut
+                || self.engine.next_wake().is_some()
+                || self.engine.pending_checkpoint().is_some()
+            {
+                let local = s.portable();
+                if self.engine.poll(Some(user), &local, ready, |p| s.accept(p)) {
+                    ctx.request_repaint();
+                }
             }
-            Ok(Err(e)) => self.status = e.status(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.status = "offline",
-            Err(_) => {
-                ctx.request_repaint_after(Duration::from_millis(120));
+            self.workspace_ready = workspace;
+            if let Some(delay) = self.engine.next_wake() {
+                ctx.request_repaint_after(delay);
+            }
+        }
+        self.checkpoint(s);
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui, s: &mut Settings) {
+        self.session.show(
+            ui,
+            s,
+            self.engine.status() == Status::Uploading
+                || matches!(self.engine.view().history, Some(HistoryView::Updating)),
+        );
+        self.checkpoint(s);
+        let signed_in = self.session.account().is_some();
+        group(ui, s.t("云同步", "Cloud sync"), |ui| {
+            if !signed_in {
+                let r = row_rect(ui, sp::SETTINGS_ROW + sp::CONTROL_GAP);
+                icon(
+                    ui.painter(),
+                    left_box(r, sp::HIT).center(),
+                    "rotate-ccw",
+                    18.,
+                    palette(ui.ctx()).muted,
+                );
+                title_detail(
+                    ui,
+                    Rect::from_min_max(r.min + vec2(sp::FORM_HEIGHT, 0.), r.max),
+                    s.t("登录后可同步设置", "Sign in to sync settings"),
+                    s.t(
+                        "工作区、手机配对和本地备份无需登录。",
+                        "Workspaces, phone pairing and local backups need no account.",
+                    ),
+                );
                 return;
             }
-        }
-        self.pending = None;
-    }
-    fn message(&self, s: &Settings) -> &'static str {
-        match self.status {
-            "code" => s.t("登录已过期，请重新登录。", "Sign in again."),
-            "offline" => s.t(
-                "无法连接同步服务，本机设置未更改。",
-                "Sync unavailable. Local settings are unchanged.",
-            ),
-            "missing" => s.t(
-                "已登录，云端尚未保存配置。",
-                "Signed in. No cloud copy yet.",
-            ),
-            "conflict" => s.t(
-                "云端版本已变化，请下载后核对。",
-                "The cloud copy changed. Download it for review.",
-            ),
-            "limited" => s.t(
-                "请求过于频繁，请稍后重试。",
-                "Too many requests. Try again later.",
-            ),
-            "keys" => s.t(
-                "快捷键冲突或无法识别。请取消同步快捷键后重试。",
-                "Shortcut conflict. Deselect shortcuts and retry.",
-            ),
-            "invalid" => s.t(
-                "配置无效或版本不兼容。",
-                "Invalid or incompatible settings.",
-            ),
-            "exported" => s.t("已导出本机设置。", "Settings exported."),
-            "file" => s.t("文件读写失败。", "Could not read or write file."),
-            "create" => s.t("无法创建文件，请选择新文件名。", "Choose a new filename."),
-            "busy" => s.t("正在同步…", "Syncing…"),
-            "uploaded" => s.t("已上传加密配置。", "Encrypted settings uploaded."),
-            "applied" => s.t("已应用设置。", "Settings applied."),
-            _ => "",
-        }
-    }
-    pub(super) fn show(&mut self, ui: &mut Ui, s: &mut Settings) {
-        let muted = palette(ui.ctx()).muted;
-        let t = |zh: &'static str, en: &'static str| s.t(zh, en);
-        let mut apply = false;
-        self.session.show(ui, s, self.pending.is_some());
-        let signed_in = self.session.account().is_some();
-        if !signed_in {
-            self.clear_cloud();
-        }
-        group(ui, t("云同步", "Cloud sync"), |ui| {
-            ui.add_space(sp::ITEM_GAP);
-            ui.add(egui::Label::new(RichText::new(t(
-                "手动同步外观、语言、终端显示和快捷键。快捷键按操作系统分别保存。主机、对话和手机授权留在本机。",
-                "Manually sync appearance, language, terminal display and shortcuts. Shortcuts are saved per operating system. Hosts, chats and phone access stay local."
-            )).color(muted)).wrap());
-            if signed_in {
-                ui.add_space(sp::CONTROL_GAP);
-                ui.add_enabled_ui(
-                    self.session.task().is_none()
-                        && self.pending.is_none()
-                        && self.preview.is_none(),
-                    |ui| {
-                        let r = row_rect(ui, sp::SETTINGS_ROW);
-                        if self.loaded {
-                            if button(
-                                ui,
-                                left_box(r, 166.),
-                                "cloud-upload",
-                                t("上传本机设置", "Upload local settings"),
-                                false,
-                            )
-                            .clicked()
-                            {
-                                let mut prefs = s.portable();
-                                let mut merged = self.remote_keys.clone();
-                                merged.append(&mut prefs.shortcuts);
-                                prefs.shortcuts = merged;
-                                self.start(if self.revision == 0 {
-                                    Action::Create(prefs)
-                                } else {
-                                    Action::Upload(prefs, self.revision)
-                                });
-                            }
-                            if self.revision > 0 {
-                                text(
-                                    ui,
-                                    r.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    &format!("v{}", self.revision),
-                                    13.,
-                                    muted,
-                                );
-                            }
-                        } else {
-                            title_detail(
-                                ui,
-                                egui::Rect::from_min_max(r.min, r.max - egui::vec2(176., 0.)),
-                                t(
-                                    "上传前请先核对云端设置",
-                                    "Review cloud settings before uploading",
-                                ),
-                                "",
-                            );
-                        }
-                        if button(
-                            ui,
-                            right_box(r, 162.),
-                            "cloud-download",
-                            t("下载并预览", "Download and review"),
-                            false,
-                        )
-                        .clicked()
-                        {
-                            self.start(Action::Download);
-                        }
-                    },
+            if self.storage_error {
+                note(
+                    ui,
+                    s.t(
+                        "本机存档未保存，已暂停同步。",
+                        "Sync paused until local changes can be saved.",
+                    ),
+                    true,
                 );
-            } else {
-                ui.add_space(sp::ITEM_GAP);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(t(
-                            "工作区、手机配对和本地配置无需登录。",
-                            "No sign-in needed for workspaces, phone pairing or local settings.",
-                        ))
-                        .color(muted),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(sp::ITEM_GAP);
+                return;
             }
-        });
-        group(ui, t("本地配置", "Local settings"), |ui| {
-            let r = row_rect(ui, sp::SETTINGS_ROW);
             ui.add_enabled_ui(
-                !matches!(self.session.state, State::Browser(_))
-                    && self.pending.is_none()
-                    && self.preview.is_none(),
+                self.session.task().is_none()
+                    && self.session.link.is_none()
+                    && !self.files.previewing(),
                 |ui| {
-                    if button(
-                        ui,
-                        left_box(r, 132.),
-                        "export-settings",
-                        t("导出 JSON", "Export JSON"),
-                        false,
-                    )
-                    .clicked()
+                    if let Some(action) = cloud_panel(ui, s, &self.engine.view(), &mut self.history)
                     {
-                        self.status = export(s)
-                    }
-                    if button(
-                        ui,
-                        right_box(r, 132.),
-                        "import-settings",
-                        t("导入 JSON", "Import JSON"),
-                        false,
-                    )
-                    .clicked()
-                    {
-                        match import() {
-                            Ok(Some(p)) => {
-                                self.include_keys = true;
-                                self.preview = Some((p, None));
-                                self.status = "";
-                            }
-                            Ok(None) => {}
-                            Err(e) => self.status = e,
-                        }
+                        action.perform(&mut self.engine);
+                        ui.ctx().request_repaint();
                     }
                 },
             );
         });
-        ui.add_space(sp::BLOCK_GAP);
-        if let Some((prefs, revision)) = &self.preview {
-            ui.label(t(
-                "确认后将替换本机的以下偏好",
-                "Review before replacing these local settings",
-            ));
-            ui.label(format!(
-                "{} · {}    {} / {} pt    ×{}    {}",
-                prefs.language,
-                prefs.theme,
-                prefs.chat_size,
-                prefs.terminal_size,
-                prefs.line_height,
-                prefs.cursor
-            ));
-            let remote = prefs.shortcuts.clone();
-            if let Some(keys) = remote.get(std::env::consts::OS) {
-                ui.checkbox(
-                    &mut self.include_keys,
-                    format!(
-                        "{} ({}) · {}",
-                        t("应用此系统快捷键", "Apply platform shortcuts"),
-                        keys.len(),
-                        std::env::consts::OS
-                    ),
-                );
-                ui.label(t(
-                    "勾选后替换本机快捷键，空列表会恢复默认。",
-                    "Replaces local bindings. An empty set restores defaults.",
-                ));
+        let view = self.engine.view();
+        let idle = !self.storage_error
+            && !matches!(
+                view.status,
+                Status::Checking | Status::Uploading | Status::Review
+            )
+            && view.history.is_none()
+            && !matches!(self.session.state, State::Browser(_))
+            && self.session.link.is_none();
+        self.files.show(ui, s, idle, view.automatic);
+        self.checkpoint(s);
+    }
+}
+
+enum Action {
+    Sync,
+    Cancel,
+    Automatic(bool),
+    Shortcuts(bool),
+    Choose(u64, Option<String>, Side),
+    Confirm(u64),
+    History(HistoryAction),
+}
+impl Action {
+    fn perform(self, engine: &mut Engine) {
+        match self {
+            Self::Sync => {
+                engine.request();
             }
-            let revision = *revision;
-            ui.horizontal_wrapped(|ui| {
-                if ui.button(t("应用设置", "Apply")).clicked() {
-                    apply = true;
-                }
-                if ui.button(t("取消", "Cancel")).clicked() {
-                    self.preview = None;
-                }
-                if let Some(v) = revision
-                    && ui
-                        .button(t("保留本机设置", "Keep local settings"))
-                        .clicked()
-                {
-                    self.revision = v;
-                    self.loaded = true;
-                    self.remote_keys = remote;
-                    self.preview = None;
-                }
-            });
-        }
-        if !self.status.is_empty() {
-            ui.label(self.message(s));
-        }
-        if apply && let Some((prefs, revision)) = self.preview.take() {
-            if self.include_keys && s.import_shortcuts(&prefs.shortcuts).is_err() {
-                self.status = "keys";
-                self.preview = Some((prefs, revision));
-                return;
+            Self::Cancel => engine.cancel(),
+            Self::Automatic(value) => {
+                engine.set_automatic(value);
             }
-            if let Some(v) = revision {
-                self.revision = v;
-                self.remote_keys = prefs.shortcuts.clone();
-                self.loaded = true;
+            Self::Shortcuts(value) => {
+                engine.set_shortcuts(value);
             }
-            s.apply_preferences(prefs);
-            self.status = "applied";
+            Self::Choose(id, field, side) => {
+                engine.choose(id, field.as_deref(), side);
+            }
+            Self::Confirm(id) => {
+                engine.confirm(id);
+            }
+            Self::History(command) => {
+                engine.history(command);
+            }
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn local_and_synced_preferences_never_replace_hosts_or_safety_controls() {
-        let mut s = Settings::default();
-        s.hosts[0].address = "local-only.example".into();
-        let mut p = s.portable();
-        assert!(!p.json().contains("local-only"));
-        p.language = "zh".into();
-        p.chat_size = 20;
-        s.apply_preferences(p.clone());
-        assert_eq!(s.import_shortcuts(&p.shortcuts), Ok(()));
-        assert_eq!(s.portable(), p);
-        assert_eq!(s.hosts[0].address, "local-only.example");
-        assert!(s.confirm);
-    }
+fn timestamp(seconds: u64) -> String {
+    i64::try_from(seconds)
+        .ok()
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "—".into())
+}
 
-    #[test]
-    fn shortcuts_are_scoped_and_conflicts_are_atomic() {
-        use stoat_link::preferences::Binding;
-        let mut s = Settings::default();
-        let mut sets = s.shortcut_set();
-        let platform = std::env::consts::OS;
-        let other = if platform == "macos" {
-            "windows"
+fn note(ui: &mut Ui, text: &str, warning: bool) {
+    let p = palette(ui.ctx());
+    ui.add_space(sp::CONTROL_GAP);
+    ui.add(
+        egui::Label::new(RichText::new(text).size(13.).color(if warning {
+            p.negative
         } else {
-            "macos"
-        };
-        let chord = Some(Binding {
-            key: "F8".into(),
-            modifiers: 0,
-        });
-        sets.insert(other.into(), [("close".into(), chord.clone())].into());
-        s.import_shortcuts(&sets).unwrap();
-        assert!(s.bindings.is_empty());
-        sets.get_mut(platform)
-            .unwrap()
-            .insert("new".into(), chord.clone());
-        s.import_shortcuts(&sets).unwrap();
-        let original = s.bindings.clone();
-        sets.get_mut(platform)
-            .unwrap()
-            .insert("close".into(), chord);
-        assert!(s.import_shortcuts(&sets).is_err());
-        assert_eq!(s.bindings, original);
+            p.muted
+        }))
+        .wrap(),
+    );
+    ui.add_space(sp::ITEM_GAP);
+}
+
+fn status_title(status: Status, s: &Settings) -> &'static str {
+    let t = |zh: &'static str, en: &'static str| s.t(zh, en);
+    match status {
+        Status::SignedOut => t("未登录", "Signed out"),
+        Status::Idle => t("准备同步", "Ready to sync"),
+        Status::Checking => t("正在比较设置…", "Checking changes…"),
+        Status::Uploading => t("正在上传设置…", "Uploading settings…"),
+        Status::Review => t("请核对变更", "Review changes"),
+        Status::Synced => t("已同步", "Synced"),
+        Status::Changed => t("本机有未同步的变更", "Local changes pending"),
+        Status::Offline => t("暂时无法连接云端", "Cloud unavailable"),
+        Status::Limited => t(
+            "请求过于频繁，请稍后重试",
+            "Too many requests. Try again later.",
+        ),
+        Status::Invalid => t("配置无效或版本不兼容", "Invalid or incompatible settings"),
+        Status::Expired => t("登录已过期，请重新登录", "Sign in again"),
+        Status::ApplyFailed => t("无法应用变更", "Could not apply changes"),
+        Status::Recheck => t("请重新核对同步结果", "Check sync status again"),
+        Status::Outdated => t("版本已变化，请重新获取", "Version changed. Check again."),
     }
+}
+
+fn summary(ui: &mut Ui, s: &Settings, view: &View<'_>) -> Option<Action> {
+    let p = palette(ui.ctx());
+    let r = row_rect(ui, sp::SETTINGS_ROW + sp::ITEM_GAP);
+    let left = left_box(r, sp::ROW);
+    let action = right_box(r, 132.);
+    let slot = Rect::from_min_max(
+        r.min + vec2(sp::ROW + sp::ITEM_GAP, 0.),
+        r.max - vec2(action.width() + sp::CONTROL_GAP, 0.),
+    );
+    let caption = view.synced_at.map_or_else(
+        || s.t("还没有同步记录", "Not synced yet").to_owned(),
+        |time| {
+            format!(
+                "{} {} · v{}",
+                s.t("上次同步", "Last sync"),
+                timestamp(time),
+                view.revision.unwrap_or_default()
+            )
+        },
+    );
+    let title = if let Some(review) = view.review {
+        review::title(s, review)
+    } else if view.pending_local && view.status == Status::Idle {
+        status_title(Status::Changed, s).into()
+    } else {
+        status_title(view.status, s).into()
+    };
+    title_detail(ui, slot, &title, &caption);
+    let (glyph, color) = match view.status {
+        Status::Synced => ("circle-check", p.positive),
+        Status::Offline => ("cloud-off", p.muted),
+        Status::Invalid
+        | Status::Expired
+        | Status::ApplyFailed
+        | Status::Outdated
+        | Status::Limited => ("circle-alert", p.negative),
+        Status::Review | Status::Changed | Status::Recheck => ("rotate-ccw", p.accent),
+        _ => ("rotate-ccw", p.muted),
+    };
+    ui.painter()
+        .rect_filled(left, 9, color.gamma_multiply(0.10));
+    if matches!(view.status, Status::Checking | Status::Uploading) {
+        ui.place(left, egui::Spinner::new().size(18.).color(p.accent));
+    } else {
+        icon(ui.painter(), left.center(), glyph, 20., color);
+    }
+    if view.review.is_some() {
+        return None;
+    }
+    let (label, command, primary) = match view.status {
+        Status::Checking => (s.t("取消", "Cancel"), Action::Cancel, false),
+        Status::Uploading => (s.t("停止等待", "Stop waiting"), Action::Cancel, false),
+        Status::Offline
+        | Status::Invalid
+        | Status::Limited
+        | Status::Recheck
+        | Status::ApplyFailed
+        | Status::Outdated => (s.t("重新检查", "Retry"), Action::Sync, true),
+        _ => (s.t("立即同步", "Sync now"), Action::Sync, true),
+    };
+    button(ui, action, ("sync-now", primary), label, primary)
+        .clicked()
+        .then_some(command)
+}
+
+fn switch(ui: &mut Ui, key: &str, title: &str, detail: &str, value: bool) -> Option<bool> {
+    let r = row_rect(ui, sp::SETTINGS_ROW);
+    rule(ui, r, 0.);
+    title_detail(
+        ui,
+        Rect::from_min_max(r.min, r.max - vec2(56., 0.)),
+        title,
+        detail,
+    );
+    let mut changed = value;
+    toggle(ui, r, key, title, &mut changed);
+    (changed != value).then_some(changed)
+}
+
+fn cloud_panel(
+    ui: &mut Ui,
+    s: &Settings,
+    view: &View<'_>,
+    history: &mut history::Panel,
+) -> Option<Action> {
+    if let Some(catalog) = &view.history {
+        return history.show(ui, s, catalog).map(Action::History);
+    }
+    let mut event = summary(ui, s, view);
+    if view.pending_local
+        && matches!(
+            view.status,
+            Status::Offline
+                | Status::Limited
+                | Status::Outdated
+                | Status::Recheck
+                | Status::ApplyFailed
+                | Status::Invalid
+        )
+    {
+        note(
+            ui,
+            s.t("本机有未同步的变更。", "Local changes are still pending."),
+            false,
+        );
+    }
+    if let Some(review) = view.review
+        && let Some(choice) = review::show(ui, s, review)
+    {
+        event = Some(choice);
+    }
+    ui.add_enabled_ui(
+        !matches!(view.status, Status::Uploading | Status::Checking),
+        |ui| {
+            if let Some(value) = switch(
+                ui,
+                "auto-sync",
+                s.t("自动同步", "Automatic sync"),
+                s.t(
+                    "回到前台或停止编辑几秒后同步。",
+                    "Sync when active or a few seconds after edits.",
+                ),
+                view.automatic,
+            ) {
+                event = Some(Action::Automatic(value));
+            }
+            if let Some(value) = switch(
+                ui,
+                "sync-shortcuts",
+                s.t("同步快捷键", "Sync keyboard shortcuts"),
+                if view.shortcuts {
+                    s.t(
+                        "只与相同操作系统的设备共享。",
+                        "Share only with the same operating system.",
+                    )
+                } else {
+                    s.t(
+                        "仅此设备。不上传或替换本机快捷键。",
+                        "Only on this device. No uploads or replacements.",
+                    )
+                },
+                view.shortcuts,
+            ) {
+                event = Some(Action::Shortcuts(value));
+            }
+            if view.review.is_some() {
+                return;
+            }
+            let r = row(ui, s.t("历史版本", "Version history"), false);
+            if button(
+                ui,
+                right_box(r, 132.),
+                "sync-history",
+                s.t("查看历史", "View history"),
+                false,
+            )
+            .clicked()
+            {
+                event = Some(Action::History(HistoryAction::List));
+            }
+        },
+    );
+    let scope = s.t(
+        "同步语言、外观、终端显示和默认视图。主机、草稿和设备授权留在本机。",
+        "Sync language, appearance, terminal display and default view. Hosts, drafts and device access stay local.",
+    );
+    note(ui, scope, false);
+    event
 }

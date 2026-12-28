@@ -62,7 +62,7 @@ impl App {
             state.zoom = None;
         }
         let focus = state.active;
-        let settings_ui = SettingsUi::for_workspace(&storage.workspace_path);
+        let settings_ui = SettingsUi::for_workspace(&storage.workspace_path, &state.settings);
         Ok(Self {
             state,
             storage,
@@ -730,10 +730,24 @@ impl App {
 }
 impl App {
     fn frame(&mut self, ctx: &Context) {
+        if let Some(ticket) = self.settings_ui.poll_account(
+            ctx,
+            &mut self.state.settings,
+            self.settings_open,
+            self.storage.error.is_none(),
+        ) {
+            // The next poll rechecks foreground, session and edits before
+            // sending. Keep rendering while the workspace writer syncs to disk.
+            if let Some(saved) = self.storage.checkpoint(ticket, &self.state) {
+                self.settings_ui.finish_checkpoint(ticket, saved);
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(32));
+            }
+        }
         self.state.settings.apply_theme(ctx);
         visual::apply(ctx);
         self.pump(ctx);
-        self.settings_ui.poll_account(ctx);
         self.phone.sync(&self.state, |id| self.agents(id));
         if !self.workspace_ui.modal_open()
             && !conversation::paste_pending(&self.conversation_ui)

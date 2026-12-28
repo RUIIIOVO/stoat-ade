@@ -7,12 +7,17 @@ use std::{
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
 };
 
-type WriteJob = (Vec<u8>, Sender<io::Result<()>>);
+struct WriteJob {
+    bytes: Vec<u8>,
+    reply: Sender<io::Result<()>>,
+    checkpoint: Option<Sender<bool>>,
+}
 
 pub(super) struct Storage {
     pub workspace_path: PathBuf,
     sender: Sender<Option<WriteJob>>,
     receipt: Option<Receiver<io::Result<()>>>,
+    checkpoint: Option<(u64, Receiver<bool>)>,
     worker: Option<std::thread::JoinHandle<()>>,
     last: Vec<u8>,
     pub error: Option<io::Error>,
@@ -81,8 +86,13 @@ impl Storage {
             .name("workspace-save".into())
             .spawn(move || {
                 let _lease = lock;
-                while let Ok(Some((bytes, reply))) = rx.recv() {
-                    let _ = reply.send(write(&path, &bytes));
+                while let Ok(Some(job)) = rx.recv() {
+                    let result = write(&path, &job.bytes);
+                    let saved = result.is_ok();
+                    let _ = job.reply.send(result);
+                    if let Some(ack) = job.checkpoint {
+                        let _ = ack.send(saved);
+                    }
                 }
             })?;
         Ok((
@@ -90,6 +100,7 @@ impl Storage {
                 workspace_path,
                 sender,
                 receipt: None,
+                checkpoint: None,
                 worker: Some(worker),
                 last,
                 error: None,
@@ -118,24 +129,50 @@ impl Storage {
         }
     }
     pub fn save(&mut self, state: &State) {
+        self.submit(state, None);
+    }
+
+    // Use a separate receipt for this exact snapshot. Autosaves can supersede
+    // the ordinary error display, but they cannot release a pending upload.
+    pub fn checkpoint(&mut self, ticket: u64, state: &State) -> Option<bool> {
+        if self.checkpoint.as_ref().is_none_or(|(id, _)| *id != ticket) {
+            let (tx, rx) = mpsc::channel();
+            self.submit(state, Some(tx));
+            self.checkpoint = Some((ticket, rx));
+        }
+        let saved = match self.checkpoint.as_ref()?.1.try_recv() {
+            Ok(ok) => ok,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => false,
+        };
+        self.checkpoint = None;
         self.observe(false);
-        if let Err(error) = self.queue(state) {
+        Some(saved && self.error.is_none())
+    }
+
+    fn submit(&mut self, state: &State, checkpoint: Option<Sender<bool>>) {
+        self.observe(false);
+        if let Err(error) = self.queue(state, checkpoint) {
             // A successful receipt for an older snapshot cannot clear this error.
             self.receipt = None;
             self.last.clear();
             self.error = Some(error);
         }
     }
-    fn queue(&mut self, state: &State) -> io::Result<()> {
+    fn queue(&mut self, state: &State, checkpoint: Option<Sender<bool>>) -> io::Result<()> {
         let bytes = serde_json::to_vec(state)?;
-        if bytes == self.last {
+        if checkpoint.is_none() && bytes == self.last {
             return Ok(());
         }
         // Each write is a complete snapshot. Only the final receipt matters,
         // and FIFO ordering makes it a barrier when the user closes the window.
         let (tx, rx) = mpsc::channel();
         self.sender
-            .send(Some((bytes.clone(), tx)))
+            .send(Some(WriteJob {
+                bytes: bytes.clone(),
+                reply: tx,
+                checkpoint,
+            }))
             .map_err(|_| io::Error::other("Workspace writer stopped"))?;
         self.receipt = Some(rx);
         self.last = bytes;
@@ -218,6 +255,67 @@ mod tests {
             fs::create_dir(&path).unwrap();
             assert!(Storage::open(path.clone()).is_err());
             assert!(path.is_dir());
+        });
+    }
+
+    #[test]
+    fn checkpoint_receipts_are_ticket_specific_and_nonblocking() {
+        // Keep the writer disconnected from disk so that an autosave and an
+        // old receipt can be delivered in any order relative to a UI poll.
+        let (sender, writes) = mpsc::channel();
+        let mut storage = Storage {
+            workspace_path: PathBuf::new(),
+            sender,
+            receipt: None,
+            checkpoint: None,
+            worker: None,
+            last: Vec::new(),
+            error: None,
+        };
+        let mut state = State::default();
+        assert_eq!(storage.checkpoint(1, &state), None);
+        let old = writes.try_recv().unwrap().unwrap();
+        // A cancelled request followed by a retry needs another write even
+        // though its pending revision and local preferences did not change.
+        assert_eq!(storage.checkpoint(2, &state), None);
+        let retry = writes.try_recv().unwrap().unwrap();
+        assert_eq!(old.bytes, retry.bytes);
+        assert!(old.checkpoint.unwrap().send(true).is_err());
+        state.settings.chat_size = 20.;
+        storage.save(&state);
+        let auto = writes.try_recv().unwrap().unwrap();
+        assert!(auto.checkpoint.is_none());
+        auto.reply.send(Ok(())).unwrap();
+        assert_eq!(storage.checkpoint(2, &state), None);
+        retry.checkpoint.unwrap().send(false).unwrap();
+        assert_eq!(storage.checkpoint(2, &state), Some(false));
+        assert!(matches!(writes.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn repeated_checkpoint_requires_actual_file_replacement() {
+        isolated(|path| {
+            let (mut storage, state, _) = Storage::open(path.clone()).unwrap();
+            let mut persist = |ticket| {
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    if let Some(saved) = storage.checkpoint(ticket, &state) {
+                        return saved;
+                    }
+                    assert!(std::time::Instant::now() < end);
+                    std::thread::yield_now();
+                }
+            };
+            assert!(persist(1));
+            let saved = fs::read(&path).unwrap();
+            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+            fs::write(&tmp, b"untouched").unwrap();
+            assert!(!persist(2));
+            assert_eq!(fs::read(&tmp).unwrap(), b"untouched");
+            assert_eq!(fs::read(&path).unwrap(), saved);
+            fs::remove_file(tmp).unwrap();
+            assert!(persist(3));
+            assert!(storage.error.is_none());
         });
     }
 
