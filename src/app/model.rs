@@ -94,6 +94,8 @@ pub struct State {
     pub zoom: Option<u64>,
     pub collapsed: bool,
     pub unsent: std::collections::VecDeque<Unsent>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_messages: BTreeMap<u64, Unsent>,
     serial: u64,
 }
 pub fn directory_name(path: &str) -> String {
@@ -111,6 +113,18 @@ pub fn home() -> String {
 }
 
 impl State {
+    // Do not replay an uncertain submission. The process may have stopped
+    // between Core accepting the message and the UI receiving its reply.
+    pub fn recover_messages(&mut self) {
+        self.unsent.extend(std::mem::take(&mut self.pending_messages).into_values());
+    }
+    pub fn remove_host_messages(&mut self, ids: &[u64]) {
+        let keep = |m:&Unsent| !ids.contains(&m.source) && !m.recipient.is_some_and(|id| ids.contains(&id));
+        self.unsent.retain(keep);
+        self.pending_messages.retain(|_,m|keep(m));
+        // Keep a stale recipient bound to any remaining draft; never silently
+        // redirect that draft to its source pane.
+    }
     pub fn next_id(&mut self) -> u64 {
         self.serial += 1;
         self.serial
@@ -231,5 +245,19 @@ mod tests {
         state.forget(other);
         assert_eq!(state.active, Some(remote));
         assert_eq!(state.spaces.len(), 1);
+    }
+
+    #[test]
+    fn restart_recovers_unacknowledged_messages_without_replaying_removed_hosts() {
+        let mut state=State::default();
+        for id in 1..=3 {
+            state.pending_messages.insert(id,Unsent {source:id,recipient:Some(id+1),text:"unsure".into(),error:"unknown".into()});
+        }
+        state.remove_host_messages(&[2]);
+        let mut restored: State=serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        restored.recover_messages();
+        assert_eq!(restored.unsent.len(),1);
+        assert_eq!(restored.unsent[0].source,3);
+        assert!(restored.pending_messages.is_empty());
     }
 }

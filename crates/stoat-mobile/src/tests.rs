@@ -255,3 +255,24 @@ fn model_change_keeps_draft_and_rejects_inputs_for_previous_pane() {
     let view = invoke(&mut app, json!({"op":"send","text":"stale","expected":old}));
     assert!(!view["error"].as_str().unwrap().is_empty());
 }
+
+#[test]
+fn model_change_while_phone_stopped_keeps_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = session("codex");
+    p.id.address = "t1".into();
+    {
+        let mut app = Mobile::new(dir.path().into(), "Phone");
+        app.reconcile(vec![p.clone()], vec![]);
+        app.command(Command::Draft {
+            text: "unsent".into(),
+        });
+    }
+    p.previous = Some(p.id.clone());
+    p.id.created_ms += 1;
+    p.id.address = "t2".into();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    assert_eq!(app.local.panes.values().next().unwrap().draft, "unsent");
+    app.reconcile(vec![p], vec![]);
+    assert_eq!(app.local.panes[&app.data.active].draft, "unsent");
+}

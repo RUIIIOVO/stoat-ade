@@ -37,7 +37,7 @@ internal fun ChatInput(
     val session = w.current ?: return
     var draft by
         remember(w.active) { mutableStateOf(TextFieldValue(w.draft, TextRange(w.draft.length))) }
-    var pending by remember(w.active) { mutableStateOf<String?>(null) }
+    var pending by remember(w.active) { mutableStateOf(if (w.busy) w.draft else null) }
     var focus by remember { mutableStateOf(false) }
     LaunchedEffect(w.draft, w.busy, w.active, w.error) {
         if (!w.busy && pending != null) {

@@ -53,6 +53,7 @@ impl App {
     }
     fn from_context(ctx: &Context) -> Self {
         let (storage, mut state, warning) = Storage::load();
+        state.recover_messages();
         state.settings.apply_theme(ctx);
         visual::install(ctx);
         if !state.settings.restore {
@@ -390,10 +391,16 @@ impl App {
             );
             return;
         };
+        let target = self.target(p);
+        let ticket = self.state.next_id();
+        self.state.pending_messages.insert(ticket, model::Unsent {
+            source:id, recipient, text:text.clone(),
+            error:self.state.settings.t("发送结果未知，请核对会话后再决定是否重发。","Delivery unknown. Check the conversation before resending.").into(),
+        });
+        self.save_workspace();
         self.backend.request(Request::Send {
-            source: id,
-            recipient,
-            target: self.target(p),
+            ticket,
+            target,
             expected_editor,
             text,
         });
@@ -587,7 +594,7 @@ impl App {
                 let modal = Modal::new(Id::new("recover-unsent")).show(ctx, |ui| {
                     ui.set_width(380.);
                     ui.spacing_mut().item_spacing.y = crate::spacing::ITEM_GAP;
-                    ui.heading(t("消息未发出", "Message not sent"));
+                    ui.heading(t("请核对消息", "Check message delivery"));
                     if let Some(p) = pane {
                         let host = self
                             .host(p.host)
@@ -644,7 +651,7 @@ impl App {
                         if ui
                             .button(format!(
                                 "{} · {}",
-                                t("未发送", "Unsent"),
+                                t("待处理", "Review"),
                                 self.state.unsent.len()
                             ))
                             .clicked()

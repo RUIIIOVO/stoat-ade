@@ -333,6 +333,9 @@ pub struct Attachment {
 impl Attachment {
     pub fn write(&self, data: &[u8]) -> Result<(), String> {
         for chunk in data.chunks(32 * 1024) {
+            if !self.conn.routes.lock().unwrap().streams.contains_key(&self.channel) {
+                return Err("detached: terminal stream closed".into());
+            }
             self.conn.frame(self.channel, DATA, chunk)?;
         }
         Ok(())

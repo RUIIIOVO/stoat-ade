@@ -78,8 +78,7 @@ pub enum Request {
     Discover(u64, Option<String>),
     Launch(Launch),
     Send {
-        source: u64,
-        recipient: Option<u64>,
+        ticket: u64,
         target: Target,
         expected_editor: Option<String>,
         text: String,
@@ -104,7 +103,7 @@ pub enum Input {
 pub enum Event {
     Choices(String, u64, stoat_link::Choices),
     Configured(u64),
-    Submitted(u64, u64),
+    Submitted(u64, u64, bool),
     Snapshot(Snapshot),
     Transcript(String, u64, Vec<crate::conversation::Entry>),
     Agents(u64, Vec<Kind>),
@@ -115,7 +114,7 @@ pub enum Event {
     InvalidPath(String),
     Failed(String),
     Offline(String),
-    Rejected(u64, Option<u64>, String, String),
+    Rejected(u64, String),
     Attached(u64, u16, u16),
     Detached(u64),
     Output(u64, Vec<u8>),
@@ -278,8 +277,7 @@ fn transcripts(rx: Receiver<Snapshot>, sink: Sink) {
 
 struct Message {
     client: Client,
-    source: u64,
-    recipient: Option<u64>,
+    ticket: u64,
     target: Target,
     expected_editor: Option<String>,
     text: String,
@@ -296,14 +294,9 @@ fn send_queue(rx: Receiver<Message>, sink: Sink) {
                 .send_message(&terminal, &message.text, message.target.shell, message.expected_editor.as_deref())
         });
         if let Err(e) = result {
-            sink.emit(Event::Rejected(
-                message.source,
-                message.recipient,
-                message.text,
-                e,
-            ));
-        } else if message.expected_editor.is_some() {
-            sink.emit(Event::Submitted(message.source, message.target.created_ms));
+            sink.emit(Event::Rejected(message.ticket, e));
+        } else {
+            sink.emit(Event::Submitted(message.ticket, message.target.created_ms, message.expected_editor.is_some()));
         }
     }
 }
@@ -398,12 +391,7 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
         let Some(client) = client.as_ref() else {
             let reason = "Herdr is offline".to_owned();
             match request {
-                Request::Send {
-                    source,
-                    recipient,
-                    text,
-                    ..
-                } => sink.emit(Event::Rejected(source, recipient, text, reason)),
+                Request::Send {ticket, ..} => sink.emit(Event::Rejected(ticket,reason)),
                 Request::Configure(id, ..) => {
                     sink.emit(Event::Configured(id));
                     sink.emit(Event::Failed(reason));
@@ -431,7 +419,6 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
                 invalidate = false;
                 client
                     .agents(target.as_deref())
-                    .inspect_err(|_| sink.emit(Event::Agents(host, vec![])))
                     .map(|list| {
                         sink.emit(Event::Agents(
                             host,
@@ -454,20 +441,20 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
                     .map(|t| sink.emit(Event::Created(spec, Box::new(t))))
             }
             Request::Send {
-                source,
-                recipient,
+                ticket,
                 target,
                 expected_editor,
                 text,
             } => {
-                let _ = messages.send(Message {
+                if messages.send(Message {
                     client: client.clone(),
-                    source,
-                    recipient,
+                    ticket,
                     target,
                     expected_editor,
                     text,
-                });
+                }).is_err() {
+                    sink.emit(Event::Rejected(ticket,"Message queue offline".into()));
+                }
                 Ok(())
             }
             Request::Rename(target, title) => target

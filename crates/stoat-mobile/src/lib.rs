@@ -23,12 +23,10 @@ use zeroize::{Zeroize, Zeroizing};
 const MAX_MESSAGE: usize = 96 * 1024;
 const MAX_INPUT: usize = 512 * 1024;
 fn key(p: &Pane) -> String {
-    format!(
-        "{}:{}:{}",
-        p.id.address,
-        p.id.created_ms,
-        p.agent.as_deref().unwrap_or("terminal")
-    )
+    pane_key(&p.id, p.agent.as_deref())
+}
+fn pane_key(id:&PaneId, agent:Option<&str>) -> String {
+    format!("{}:{}:{}",id.address,id.created_ms,agent.unwrap_or("terminal"))
 }
 fn host(p: &PaneId) -> &str {
     p.address.split_once('/').map_or("", |(name, _)| name)
@@ -685,16 +683,16 @@ impl Mobile {
         let mut dirty = false;
         for p in panes {
             let id = key(&p);
-            if let Some(prior) = &p.previous
-                && let Some((old, _)) = self.panes.iter().find(|(_, v)| *v == prior)
-                && let Some(meta) = self.local.panes.remove(old)
+            if let Some(old) = p.previous.as_ref().map(|prior| pane_key(prior,p.agent.as_deref()))
+                && !self.local.panes.contains_key(&id)
+                && let Some(meta) = self.local.panes.remove(&old)
             {
                 self.local.panes.insert(id.clone(), meta);
-                if self.local.active == *old {
+                if self.local.active == old {
                     self.local.active = id.clone();
                 }
                 for other in self.local.panes.values_mut() {
-                    if other.recipient == *old {
+                    if other.recipient == old {
                         other.recipient = id.clone();
                     }
                 }
@@ -1031,6 +1029,8 @@ impl Mobile {
                 }
             }
             Disconnect => {
+                // Consume a queued acknowledgement before dropping its receiver.
+                self.receive();
                 if matches!(
                     self.data.connection.as_str(),
                     "pairing" | "relay_confirmation"

@@ -33,6 +33,9 @@ pub struct Device {
     pub name: String,
     #[serde(skip)]
     pub online: bool,
+    // A persisted timestamp may predate a crash. Only show observations
+    // from this process instead of presenting pairing time as last activity.
+    #[serde(skip)]
     pub last_seen: u64,
 }
 
@@ -167,6 +170,19 @@ impl State {
         }
         self.unsaved.clear();
         Ok(())
+    }
+    fn end_connections(&mut self) {
+        let seen = now();
+        if let Some(vault) = &mut self.vault {
+            for device in &mut vault.devices {
+                if self.connections.contains_key(&device.id) {
+                    device.last_seen = seen;
+                }
+            }
+        }
+        for (_, link) in self.connections.drain() {
+            link.disconnect();
+        }
     }
     fn cancel(&mut self) {
         self.invite = None;
@@ -384,9 +400,7 @@ impl Server {
                     state.alive = false;
                     state.owner = None;
                     state.cancel();
-                    for (_, link) in state.connections.drain() {
-                        link.disconnect();
-                    }
+                    state.end_connections();
                 }
                 (shared.notify)();
                 endpoint.close().await;
@@ -405,9 +419,7 @@ impl Server {
             state.owner = None;
             state.custom = false;
             state.cancel();
-            for (_, link) in state.connections.drain() {
-                link.disconnect();
-            }
+            state.end_connections();
         }
         if let Some(ep) = self.endpoint.lock().unwrap().take() {
             runtime()?.block_on(ep.close());

@@ -37,7 +37,21 @@ impl Storage {
         let path = dir.join(format!("workspace{suffix}.json"));
         let mut last = Vec::new();
         let mut warning = None;
-        let mut writable = true;
+        // Lock a stable sibling: saving atomically replaces the JSON inode.
+        let lock = fs::create_dir_all(&dir).and_then(|_| {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path.with_extension("lock"))?;
+            file.try_lock().map_err(io::Error::from)?;
+            Ok(file)
+        });
+        let mut writable = lock.is_ok();
+        if let Err(e) = &lock {
+            warning = Some(format!("{}: {e}", path.display()));
+        }
         let state = match fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<State>(&bytes) {
                 Ok(state) => {
@@ -47,7 +61,7 @@ impl Storage {
                 Err(e) => {
                     let backup = path.with_extension(format!("invalid-{}", std::process::id()));
                     warning = Some(format!("{}: {e}", path.display()));
-                    writable = !backup.exists() && fs::rename(&path, backup).is_ok();
+                    writable = writable && !backup.exists() && fs::rename(&path, backup).is_ok();
                     State::default()
                 }
             },
@@ -68,6 +82,7 @@ impl Storage {
         let (sender, rx) = std::sync::mpsc::channel::<Option<Vec<u8>>>();
         let (err, errors) = std::sync::mpsc::channel();
         let worker = Some(std::thread::spawn(move || {
+            let _lease = lock;
             while let Ok(Some(bytes)) = rx.recv() {
                 if !writable {
                     continue;

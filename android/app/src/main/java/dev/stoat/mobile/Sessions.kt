@@ -442,7 +442,7 @@ internal fun NewSession(
     create: (String, String, String, Boolean) -> Unit,
 ) {
     val hosts = w.hosts.filter { it.online }.ifEmpty { listOf(Host("", true, w.agents)) }
-    var host by remember(hosts.map { it.name }) {
+    var host by remember(initial) {
         val preferred = initial?.first ?: w.current?.host.orEmpty()
         mutableStateOf(hosts.firstOrNull { it.name == preferred }?.name ?: hosts.first().name)
     }
@@ -474,7 +474,7 @@ internal fun NewSession(
                 var hostMenu by remember { mutableStateOf(false) }
                 Box {
                     TextButton(onClick = { hostMenu = true }) {
-                        Text(hostName(w, host))
+                        Text(hostName(w, host) + if (hosts.none { it.name == host }) t("（离线）", " (offline)") else "")
                         Glyph(R.drawable.ic_chevron_down, 14)
                     }
                     DropdownMenu(expanded = hostMenu, onDismissRequest = { hostMenu = false }) {

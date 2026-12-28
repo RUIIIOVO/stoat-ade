@@ -551,12 +551,18 @@ impl Session {
                 });
             }
             Request::Configure {
-                pane: id,
+                pane,
                 model,
                 effort,
             } => {
-                let t = target(&snapshot, &id)?;
-                models::configure(&client, &t, &model, &effort)
+                let t = target(&snapshot, &pane)?;
+                // Once the old process stops, promotion or recovery must survive
+                // closing the phone connection. Use a desktop-owned transport.
+                let switch = Client::connect().map_err(|_| "offline: Herdr Core unavailable")?;
+                if !state.state.lock().unwrap().can_request(id, connection) {
+                    return Err("revoked".into());
+                }
+                models::configure(&switch, &t, &model, &effort)
                     .map_err(|e| format!("configure: {e}"))?;
             }
             Request::Send {

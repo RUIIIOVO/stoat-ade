@@ -53,6 +53,8 @@ val rust by tasks.registering(Exec::class) {
         include("**/*.rs", "**/Cargo.toml", "**/*.proto")
     }, "build.gradle.kts", "../rust.py", workspace.resolve("Cargo.lock"), workspace.resolve("Cargo.toml"))
     inputs.property("abis", abis)
+    inputs.property("relayUrl", providers.environmentVariable("STOAT_RELAY_URL")
+        .map { "set:$it" }.orElse("unset"))
     outputs.dir(rustLibs)
     val python = if (System.getProperty("os.name").startsWith("Windows")) "python" else "python3"
     val ndk = System.getenv("ANDROID_NDK_HOME") ?: android.sdkDirectory.resolve("ndk/" + android.ndkVersion).path
