@@ -1,8 +1,10 @@
+import concurrent.futures
 import os
+from pathlib import Path
 import secrets
 import tempfile
+import time
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 os.environ["STOAT_MASTER"] = secrets.token_urlsafe(32)
@@ -11,46 +13,157 @@ import identity as auth
 
 class IdentityTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.db = patch.object(auth, "DB", Path(self.temp.name)/"db")
-        self.db.start()
-        self.addCleanup(self.db.stop)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        db = patch.object(auth, "DB", Path(temp.name)/"db")
+        db.start()
+        self.addCleanup(db.stop)
         auth.initialize()
 
-    def login(self, provider, subject, email, verified=False):
-        return auth.approve(secrets.token_hex(32),provider,subject,email,verified)
+    def approve(self, claim, verified=False):
+        return auth.approve(secrets.token_hex(32), claim, verified)
 
     def test_same_email_cannot_silently_link_existing_account(self):
-        user = self.login(None,None,"Person@Example.com",True)
-        self.assertEqual(auth.needs_code("google","g","person@example.com",True),("person@example.com",True))
+        user = self.approve(auth.Claim("Person@Example.com"), True)
+        google = auth.propose("google", "g", "person@example.com", True)
+        self.assertTrue(google.needs_code)
         with self.assertRaises(auth.Denied):
-            self.login("google","g","person@example.com")
-        self.assertEqual(user,self.login("google","g","person@example.com",True))
-        self.assertEqual(auth.needs_code("google","g","changed@example.org",True),("person@example.com",False))
-        self.assertEqual(user,self.login("github","123","person@example.com",True))
+            self.approve(google)
+        self.assertEqual(user, self.approve(google, True))
+        self.approve(auth.Claim("changed@example.org"), True)
+        changed = auth.propose("google", "g", "changed@example.org", True)
+        self.assertEqual(changed.email, "person@example.com")
+        self.assertEqual(user, self.approve(changed))
+        self.assertEqual(user, self.approve(auth.propose("github", "123", "person@example.com", True), True))
         with self.assertRaises(auth.Denied):
-            self.login("github","456","person@example.com",True)
+            self.approve(auth.propose("github", "456", "person@example.com", True), True)
 
     def test_social_first_then_mail_and_racing_signup(self):
-        email="p@gmail.com"
-        self.assertFalse(auth.needs_code("google","1",email,True)[1])
-        user=self.login("google","1",email)
-        self.assertEqual(self.login(None,None,email,True),user)
+        email = "p@gmail.com"
+        google = auth.propose("google", "1", email, True)
+        self.assertFalse(google.needs_code)
+        competing = auth.propose("github", "123", email, True)
+        user = self.approve(google)
+        self.assertEqual(self.approve(auth.Claim(email), True), user)
         with self.assertRaises(auth.Denied):
-            self.login("github","aaa",email)
-        self.assertTrue(auth.needs_code("google","2","user@example.org",False)[1])
-        self.assertNotEqual(user,self.login(None,None,"p+other@gmail.com",True))
+            self.approve(competing)
+        self.assertTrue(auth.propose("google", "2", "user@example.org", False).needs_code)
+        self.assertNotEqual(user, self.approve(auth.Claim("p+other@gmail.com"), True))
+
+    def test_concurrent_email_registrations_share_one_user(self):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            users = list(pool.map(lambda _: self.approve(auth.Claim("u@example.org"), True), range(5)))
+        self.assertEqual(len(set(users)), 1)
+        with auth.transaction() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM accounts").fetchone()[0], 1)
+
+    def test_subject_cannot_rebind_between_callback_and_approval(self):
+        one = auth.propose("github", "123", "first@example.org", True)
+        two = auth.propose("github", "123", "second@example.org", True)
+        user = self.approve(one)
+        with self.assertRaises(auth.Denied):
+            self.approve(two, True)
+        self.assertEqual(user, self.approve(auth.propose("github", "123", "", False)))
+
+    def test_untrusted_claim_requires_current_mailbox_proof(self):
+        for claim in [auth.Claim("u@example.com"), auth.propose("google", "s", "u@example.com", False)]:
+            with self.assertRaises(auth.Denied):
+                self.approve(claim)
+        self.assertIsNone(auth.propose("github", "1", "a@users.noreply.github.com", True))
+        self.assertIsNone(auth.propose("github", "1", "", False))
 
     def test_grant_is_one_use_and_bound_to_device(self):
-        proof=secrets.token_urlsafe(32)
-        user=auth.approve(auth.digest(proof),None,None,"user@example.com",True)
+        proof = secrets.token_urlsafe(32)
+        user = auth.approve(auth.digest(proof), auth.Claim("user@example.com"), True)
         self.assertIsNone(auth.redeem(secrets.token_urlsafe(32)))
-        token=auth.redeem(proof)["token"]
-        self.assertIsNone(auth.redeem(proof))
-        self.assertEqual(auth.identify(token),user)
-        auth.identify(token,logout=True)
-        self.assertIsNone(auth.identify(token))
+        issued = auth.redeem(proof)
+        with self.assertRaises(auth.Denied):
+            auth.redeem(proof)
+        with self.assertRaises(auth.Denied):
+            auth.approve(auth.digest(proof), auth.Claim("other@example.com"), True)
+        with auth.transaction() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM accounts").fetchone()[0], 1)
+        restored = auth.restore(issued["token"])
+        self.assertEqual(restored["profile"]["id"], user)
+        self.assertEqual(restored["profile"]["email_hint"], "u***@example.com")
+        self.assertNotIn("token", restored)
+        self.assertNotIn("ticket", restored)
+        self.assertEqual(restored["key"], issued["key"])
+        self.assertEqual(restored["ticket_hash"], auth.digest(issued["ticket"]))
+        self.assertIsNone(auth.restore(issued["ticket"]))
+        auth.revoke(issued["ticket"], by_ticket=True)
+        self.assertIsNone(auth.restore(issued["token"]))
+        auth.revoke(issued["ticket"], by_ticket=True)
+
+    def test_sessions_are_independent_and_expiry_is_absolute(self):
+        now = int(time.time())
+        with patch.object(auth.time, "time", return_value=now):
+            sessions = []
+            for _ in range(2):
+                proof = secrets.token_urlsafe(32)
+                auth.approve(auth.digest(proof), auth.Claim("test@example.org"), True)
+                sessions.append(auth.redeem(proof))
+        first, second = sessions
+        self.assertEqual(first["key"], second["key"])
+        self.assertNotEqual(first["ticket"], second["ticket"])
+        auth.revoke(first["token"])
+        self.assertIsNone(auth.restore(first["token"]))
+        expires = now + auth.SESSION_TTL
+        with patch.object(auth.time, "time", return_value=expires-1):
+            self.assertEqual(auth.restore(second["token"])["expires_in"], 1)
+        with patch.object(auth.time, "time", return_value=expires):
+            self.assertIsNone(auth.restore(second["token"]))
+            self.approve(auth.Claim("other@example.org"), True)
+        with auth.transaction() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM revocations").fetchone()[0], 0)
+
+    def test_legacy_sessions_and_settings_survive_upgrade(self):
+        token = secrets.token_urlsafe(32)
+        with auth.transaction() as db:
+            db.execute("DROP TABLE revocations")
+            db.execute("DROP TABLE finished_logins")
+            db.execute("INSERT INTO accounts VALUES ('legacy','old@example.com')")
+            db.execute("INSERT INTO sessions VALUES (?,?,?)", (auth.digest(token), "legacy", int(time.time())+100))
+            db.execute("INSERT INTO snapshots VALUES ('legacy',7,?)", (b"opaque",))
+        auth.initialize()
+        auth.initialize()
+        self.assertLessEqual(auth.restore(token)["expires_in"], 100)
+        with auth.transaction() as db:
+            self.assertEqual(auth.identify(db,token), "legacy")
+            self.assertEqual(db.execute("SELECT revision,ciphertext FROM snapshots").fetchone(), (7,b"opaque"))
+        auth.revoke(token)
+        self.assertIsNone(auth.restore(token))
+
+    @patch.object(auth, "_google_claims")
+    def test_google_nonce_and_mail_authority(self, verify):
+        nonce = secrets.token_urlsafe(32)
+        claims = dict(sub="sub", email="person@other.org", email_verified=True, nonce=nonce)
+        verify.return_value = claims
+        self.assertEqual(auth.google_profile("token",nonce,"app"), ("sub","person@other.org",False))
+        verify.assert_called_once_with("token","app")
+        claims["hd"] = "other.org"
+        self.assertTrue(auth.google_profile("token",nonce,"app")[2])
+        claims["email_verified"] = False
+        self.assertFalse(auth.google_profile("token",nonce,"app")[2])
+        with self.assertRaises(auth.Denied):
+            auth.google_profile("token","different","app")
+        claims["azp"] = "unrelated"
+        with self.assertRaises(auth.Denied):
+            auth.google_profile("token",nonce,"app")
+
+    @patch.object(auth, "_github_get")
+    def test_github_private_primary_and_missing_address(self, get):
+        user = {"id":123,"login":"renamable","email":"profile@example.com"}
+        rows = [{"email":"secondary@example.org","primary":False,"verified":True},
+                {"email":"private@example.org","primary":True,"verified":True,"visibility":"private"}]
+        get.side_effect = [user, rows]
+        self.assertEqual(auth.github_profile("access"), ("123","private@example.org",True))
+        rows[1]["verified"] = False
+        get.side_effect = [user,rows]
+        self.assertEqual(auth.github_profile("access"), ("123","",False))
+        self.approve(auth.Claim("target@example.org","github","123"), True)
+        get.side_effect = [user]
+        self.assertEqual(auth.github_profile("access"), ("123","",False))
 
 
 if __name__=="__main__":

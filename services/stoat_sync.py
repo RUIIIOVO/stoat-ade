@@ -29,9 +29,9 @@ class Preferences(BaseHTTPRequestHandler):
         self.request.settimeout(5)
         super().setup()
 
-    def respond(self, status, version=None, data=b""):
+    def respond(self, status, version=None, data=b"", mime="application/octet-stream"):
         self.send_response(status)
-        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Type", mime)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(data)))
         if version is not None:
@@ -45,7 +45,7 @@ class Preferences(BaseHTTPRequestHandler):
         except sqlite3.Error:
             self.respond(503)
 
-    def account(self):
+    def account(self, db):
         # The relay-only listener has no account API.
         self.respond(404)
         return None
@@ -73,19 +73,17 @@ class Preferences(BaseHTTPRequestHandler):
         self.respond(204)
 
     def do_GET(self):
-        account = self.account()
-        if not account:
-            return
         with closing(sqlite3.connect(DATABASE)) as db:
+            db.execute("BEGIN")
+            account = self.account(db)
+            if not account:
+                return
             row = db.execute("SELECT revision,ciphertext FROM snapshots WHERE account=?", (account,)).fetchone()
         if row is None:
             return self.respond(404)
         self.respond(200, *row)
 
     def do_PUT(self):
-        account = self.account()
-        if not account:
-            return
         size = self.headers.get("Content-Length", "")
         if not re.fullmatch("[0-9]{1,5}", size) or not 28 < int(size) <= MAX_BYTES:
             return self.respond(413)
@@ -98,6 +96,11 @@ class Preferences(BaseHTTPRequestHandler):
             return self.respond(400)
         with closing(sqlite3.connect(DATABASE)) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            # Revalidate after the body arrives. Sign-out and mutation must
+            # be serialized even when a previously issued upload was delayed.
+            account = self.account(db)
+            if not account:
+                return
             if create:
                 if db.execute("SELECT count(*) FROM snapshots").fetchone()[0] >= MAX_ACCOUNTS:
                     return self.respond(503)

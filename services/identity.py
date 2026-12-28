@@ -1,5 +1,9 @@
-"""Account store for Stoat. OAuth subjects are stable. An email match alone cannot link a provider."""
+"""Email ownership, linked OAuth subjects and device sessions for Stoat."""
 import base64
+from contextlib import contextmanager
+from dataclasses import dataclass
+from email.message import EmailMessage
+from functools import partial
 import hashlib
 import hmac
 import os
@@ -10,11 +14,9 @@ import smtplib
 import sqlite3
 import ssl
 import time
+from urllib.parse import urlencode
 
 import tencent_mail
-from contextlib import contextmanager
-from email.message import EmailMessage
-from urllib.parse import urlencode
 
 ORIGIN = "https://api.stoatade.com"
 DB = Path(os.environ.get("STATE_DIRECTORY", ".")) / "accounts.sqlite3"
@@ -23,10 +25,14 @@ PROVIDERS = {
     "github": ("https://github.com/login/oauth/authorize", "https://github.com/login/oauth/access_token", "user:email"),
     "google": ("https://accounts.google.com/o/oauth2/v2/auth", "https://oauth2.googleapis.com/token", "openid email"),
 }
+LOGIN_TTL = 600
+GRANT_TTL = 90
+SESSION_TTL = 30 * 86400
+TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 
 
 class Denied(Exception):
-    pass
+    """Only fixed, user-facing messages may leave the login service."""
 
 
 def digest(data):
@@ -40,17 +46,23 @@ def b64(data):
 def email_key(raw):
     value = raw.strip()
     if not value.isascii() or len(value) > 254 or ".." in value:
-        raise Denied("请输入有效的邮箱地址")
-    local, sep, domain = value.rpartition("@")
-    if (not sep or not re.fullmatch(r"[a-zA-Z0-9_+.%'-]{1,64}", local)
+        raise Denied("请输入有效的邮箱地址。")
+    local, _, domain = value.rpartition("@")
+    if (not re.fullmatch(r"[a-zA-Z0-9_+.%'-]{1,64}", local)
             or local.startswith(".") or local.endswith(".") or "." not in domain
             or any(not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", x) for x in domain.split("."))):
-        raise Denied("请输入有效的邮箱地址")
-    # No provider-specific alias rewriting. Keep dots and plus tags.
+        raise Denied("请输入有效的邮箱地址。")
+    # Keep the existing account normalization. Never fold dots or plus tags.
     return value.lower()
 
 
+def email_hint(email):
+    local, domain = email.split("@")
+    return local[:1] + "***@" + domain
+
+
 def initialize():
+    # Only additive changes. Existing sessions retain their original deadline.
     with transaction() as db:
         db.executescript("""
             CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL);
@@ -60,6 +72,10 @@ def initialize():
             CREATE TABLE IF NOT EXISTS grants(challenge TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES accounts(id), expires INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS sent(email TEXT, at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS snapshots(account TEXT PRIMARY KEY REFERENCES accounts(id), revision INTEGER NOT NULL, ciphertext BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS revocations(
+                ticket TEXT PRIMARY KEY, session TEXT NOT NULL UNIQUE REFERENCES sessions(token) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS finished_logins(challenge TEXT PRIMARY KEY, expires INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS session_expiry ON sessions(expires);
         """)
 
 
@@ -80,66 +96,157 @@ def linked(db, provider, subject):
                       "WHERE provider=? AND subject=?", (provider, subject)).fetchone()
 
 
-def needs_code(provider, subject, email, authoritative):
+@dataclass(frozen=True)
+class Claim:
+    """Only the provider callback or the verified mailbox can propose a login."""
+    email: str
+    provider: str = ""
+    subject: str = ""
+    authoritative: bool = False
+    linked_account: str = ""
+    existing: bool = False
+
+    @property
+    def needs_code(self):
+        return not self.linked_account and (self.existing or not self.authoritative)
+
+
+def propose(provider, subject, address, authoritative):
+    """No link or account is created until the device confirmation is accepted."""
+    if provider not in PROVIDERS or not subject:
+        raise Denied("请重新选择登录方式。")
     with transaction() as db:
-        existing = linked(db, provider, subject)
-        if existing:
-            return existing[1], False
-        email = email_key(email)
-        occupied = db.execute("SELECT 1 FROM accounts WHERE email=?", (email,)).fetchone()
-        return email, bool(occupied) or not authoritative
+        current = linked(db, provider, subject)
+        if current:
+            # Provider email changes must not move settings to another account.
+            user, email = current
+            return Claim(email, provider, subject, linked_account=user)
+        if not address or address.lower().endswith("@users.noreply.github.com"):
+            return None
+        try:
+            email = email_key(address)
+        except Denied:
+            return None
+        existing = db.execute("SELECT 1 FROM accounts WHERE email=?", (email,)).fetchone()
+        return Claim(email, provider, subject, authoritative, existing=bool(existing))
 
 
-def approve(challenge, provider, subject, email, mailbox_verified):
+def _user(db, claim, verified):
+    if claim.needs_code and not verified:
+        raise Denied("请先完成邮箱验证。")
+    if claim.provider:
+        current = linked(db, claim.provider, claim.subject)
+        if current:
+            if current[1] != claim.email or claim.linked_account not in ("", current[0]):
+                raise Denied("此登录方式已绑定其他账号。请使用原登录方式。")
+            return current[0]
+        if claim.linked_account:
+            raise Denied("账号的登录方式已变更，请重新登录。")
+
+    # Check again under the same write lock as account creation. An email may
+    # have been registered by a different device since the OAuth callback.
+    email = email_key(claim.email)
+    row = db.execute("SELECT id FROM accounts WHERE email=?", (email,)).fetchone()
+    if row:
+        if not verified:
+            raise Denied("此邮箱已有账号。请重新登录并验证邮箱后再绑定。")
+        user = row[0]
+    else:
+        user = secrets.token_hex(16)
+        db.execute("INSERT INTO accounts VALUES (?,?)", (user, email))
+    if claim.provider:
+        try:
+            db.execute("INSERT INTO identities VALUES (?,?,?)", (claim.provider, claim.subject, user))
+        except sqlite3.IntegrityError:
+            raise Denied("此账号已绑定另一身份，请使用原登录方式。两个账号不会自动合并。") from None
+    return user
+
+
+def approve(challenge, claim, mailbox_verified):
     now = int(time.time())
     with transaction() as db:
-        existing = linked(db, provider, subject) if provider else None
-        if existing:
-            if existing[1] != email:
-                raise Denied("身份绑定已变化，请重新登录")
-            user = existing[0]
-        else:
-            email = email_key(email)
-            current = db.execute("SELECT id FROM accounts WHERE email=?", (email,)).fetchone()
-            if (current or not provider) and not mailbox_verified:
-                raise Denied("请先用邮箱验证码登录，再绑定新的登录方式")
-            if current:
-                user = current[0]
-            else:
-                user = secrets.token_hex(16)
-                db.execute("INSERT INTO accounts VALUES (?,?)", (user, email))
-            if provider:
-                try:
-                    db.execute("INSERT INTO identities VALUES (?,?,?)", (provider, subject, user))
-                except sqlite3.IntegrityError:
-                    raise Denied("此邮箱已绑定其他第三方身份，请使用原登录方式。账号不会自动合并。") from None
         db.execute("DELETE FROM grants WHERE expires<=?", (now,))
         db.execute("DELETE FROM sessions WHERE expires<=?", (now,))
-        db.execute("INSERT INTO grants VALUES (?,?,?)", (challenge, user, now + 90))
+        db.execute("DELETE FROM finished_logins WHERE expires<=?", (now,))
+        if (db.execute("SELECT 1 FROM grants WHERE challenge=?", (challenge,)).fetchone()
+                or db.execute("SELECT 1 FROM finished_logins WHERE challenge=?", (challenge,)).fetchone()):
+            raise Denied("这次登录已经确认。请回到 Stoat，或重新发起登录。")
+        user = _user(db, claim, mailbox_verified)
+        db.execute("INSERT INTO grants VALUES (?,?,?)", (challenge, user, now + GRANT_TTL))
+        # Retain a short-lived marker even after redemption. Reopening the
+        # same browser link cannot bind another identity to a consumed grant.
+        db.execute("INSERT INTO finished_logins VALUES (?,?)", (challenge, now + LOGIN_TTL))
         return user
 
 
+def _session(db, token, now):
+    row = db.execute(
+        "SELECT a.id,a.email,s.expires,r.ticket FROM sessions s "
+        "JOIN accounts a ON a.id=s.user_id LEFT JOIN revocations r ON r.session=s.token "
+        "WHERE s.token=? AND s.expires>?", (digest(token), now)
+    ).fetchone()
+    if not row:
+        return None
+    user, email, expires, ticket_hash = row
+    providers = [p[0] for p in db.execute(
+        "SELECT provider FROM identities WHERE user_id=? ORDER BY provider", (user,)
+    )]
+    key = hmac.digest(MASTER, b"stoat/settings/v1/" + user.encode(), "sha256")
+    return {
+        "key": b64(key),
+        "ticket_hash": ticket_hash,
+        "expires_in": expires - now,
+        "profile": {
+            "id": user, "email_hint": email_hint(email), "providers": providers,
+            "email_enabled": configured("email"), "expires_at": expires,
+        },
+    }
+
+
 def redeem(proof):
-    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", proof):
-        raise Denied("无效的登录请求")
+    if not TOKEN.fullmatch(proof):
+        raise Denied("登录请求无效。")
+    now = int(time.time())
+    challenge = digest(proof)
     with transaction() as db:
         row = db.execute("DELETE FROM grants WHERE challenge=? AND expires>? RETURNING user_id",
-                         (digest(proof), int(time.time()))).fetchone()
+                         (challenge, now)).fetchone()
         if not row:
+            if db.execute("SELECT 1 FROM finished_logins WHERE challenge=? AND expires>?",
+                          (challenge, now)).fetchone():
+                raise Denied("此次登录已结束，请重新登录。")
             return None
         token = secrets.token_urlsafe(32)
-        db.execute("INSERT INTO sessions VALUES (?,?,?)", (digest(token), row[0], int(time.time()) + 86400))
-        key = hmac.digest(MASTER, b"stoat/settings/v1/" + row[0].encode(), "sha256")
-        return {"token": token, "key": b64(key)}
+        # An offline sign-out can keep just this separate, delete-only ticket.
+        # Neither it nor its digest grants permission to fetch the session key.
+        ticket = secrets.token_urlsafe(32)
+        db.execute("INSERT INTO sessions VALUES (?,?,?)", (digest(token), row[0], now + SESSION_TTL))
+        db.execute("INSERT INTO revocations VALUES (?,?)", (digest(ticket), digest(token)))
+        return dict(_session(db, token, now), token=token, ticket=ticket)
 
 
-def identify(token, logout=False):
+def restore(token):
+    if not TOKEN.fullmatch(token):
+        return None
     with transaction() as db:
-        if logout:
-            db.execute("DELETE FROM sessions WHERE token=?", (digest(token),))
-            return None
-        row = db.execute("SELECT user_id FROM sessions WHERE token=? AND expires>?", (digest(token), int(time.time()))).fetchone()
-        return row[0] if row else None
+        return _session(db, token, int(time.time()))
+
+
+def identify(db, token):
+    row = db.execute("SELECT user_id FROM sessions WHERE token=? AND expires>?",
+                     (digest(token), int(time.time()))).fetchone()
+    return row[0] if row else None
+
+
+def revoke(value, *, by_ticket=False):
+    if not TOKEN.fullmatch(value):
+        raise Denied("登录请求无效。")
+    with transaction() as db:
+        if by_ticket:
+            db.execute("DELETE FROM sessions WHERE token=(SELECT session FROM revocations WHERE ticket=?)",
+                       (digest(value),))
+        else:
+            db.execute("DELETE FROM sessions WHERE token=?", (digest(value),))
 
 
 def configured(provider):
@@ -150,48 +257,85 @@ def configured(provider):
     return all(os.environ.get(provider.upper() + suffix) for suffix in ("_ID", "_SECRET"))
 
 
-def oauth_params(provider, verifier, state):
-    return dict(client_id=os.environ[provider.upper()+"_ID"], response_type="code",
-                redirect_uri=f"{ORIGIN}/oauth/{provider}/callback", scope=PROVIDERS[provider][2],
-                state=state, code_challenge_method="S256", code_challenge=b64(hashlib.sha256(verifier.encode()).digest()))
+def redirect_uri(provider):
+    return f"{ORIGIN}/oauth/{provider}/callback"
 
 
-def oauth_url(provider, verifier, state):
-    return PROVIDERS[provider][0] + "?" + urlencode(oauth_params(provider, verifier, state))
-
-
-def profile(provider, code, verifier):
-    import requests
-    params = oauth_params(provider, verifier, "")
-    # Only server-to-server exchange. Never accept browser-supplied profile claims.
-    r = requests.post(PROVIDERS[provider][1], timeout=8, allow_redirects=False,
-                      headers={"Accept":"application/json"},
-                      data=dict(client_id=params["client_id"],client_secret=os.environ[provider.upper()+"_SECRET"],
-                                code=code, code_verifier=verifier, redirect_uri=params["redirect_uri"],
-                                grant_type="authorization_code"))
-    r.raise_for_status()
-    token = r.json()["access_token"]
-
-    def get(url):
-        response = requests.get(url, timeout=8, allow_redirects=False,
-                                headers={"Authorization":"Bearer "+token, "Accept":"application/json"})
-        response.raise_for_status()
-        return response.json()
-
+def oauth_url(provider, verifier, state, nonce):
+    params = dict(client_id=os.environ[provider.upper()+"_ID"], response_type="code",
+                  redirect_uri=redirect_uri(provider), scope=PROVIDERS[provider][2],
+                  state=state, code_challenge_method="S256", code_challenge=b64(hashlib.sha256(verifier.encode()).digest()))
     if provider == "google":
-        data = get("https://openidconnect.googleapis.com/v1/userinfo")
-        subject = data["sub"]
-        address = data.get("email", "")
-        verified = data.get("email_verified") is True and (
-            address.lower().endswith("@gmail.com") or bool(data.get("hd")))
+        params["nonce"] = nonce
+    return PROVIDERS[provider][0] + "?" + urlencode(params)
+
+
+def _google_claims(token, audience):
+    from google.auth.transport.requests import Request
+    from google.oauth2.id_token import verify_oauth2_token
+
+    # Google verifies the signed ID token, issuer, audience, iat and expiration.
+    # The per-request nonce binds these claims to this browser flow.
+    return verify_oauth2_token(token, partial(Request(), timeout=8), audience)
+
+
+def google_profile(token, nonce, audience):
+    claims = _google_claims(token, audience)
+    actual = claims.get("nonce")
+    if (not isinstance(actual, str) or not actual.isascii() or not nonce
+            or not secrets.compare_digest(actual, nonce) or claims.get("azp", audience) != audience):
+        raise Denied("Google 授权与本次请求不匹配，请重新登录。")
+    address = claims.get("email") or ""
+    trusted = claims.get("email_verified") is True and (
+        address.lower().endswith("@gmail.com") or bool(claims.get("hd")))
+    return claims["sub"], address, trusted
+
+
+def _github_get(path, token):
+    import requests
+
+    response = requests.get("https://api.github.com"+path, timeout=8, allow_redirects=False,
+                            headers={"Authorization":"Bearer "+token, "Accept":"application/vnd.github+json"})
+    if response.status_code != 200:
+        raise Denied("未能读取 GitHub 身份，请重新登录。")
+    return response.json()
+
+
+def github_profile(token):
+    user_id = _github_get("/user", token)["id"]
+    if type(user_id) is not int or user_id <= 0:
+        raise Denied("GitHub 身份无效。")
+    subject = str(user_id)
+    with transaction() as db:
+        if linked(db, "github", subject):
+            return subject, "", False
+    # A private primary address can still be verified. Never take the first
+    # secondary address, the public profile email or a noreply placeholder.
+    rows = _github_get("/user/emails?per_page=100", token)
+    address = next((x["email"] for x in rows if x["primary"] is True and x["verified"] is True), "")
+    return subject, address, bool(address)
+
+
+def profile(provider, code, verifier, nonce):
+    import requests
+
+    client_id = os.environ[provider.upper()+"_ID"]
+    response = requests.post(
+        PROVIDERS[provider][1], timeout=8, allow_redirects=False,
+        headers={"Accept":"application/json"},
+        data=dict(client_id=client_id, client_secret=os.environ[provider.upper()+"_SECRET"],
+                  code=code, code_verifier=verifier, redirect_uri=redirect_uri(provider),
+                  grant_type="authorization_code"))
+    if response.status_code != 200:
+        raise Denied("第三方授权未完成，请重新登录。")
+    result = response.json()
+    if provider == "google":
+        identity = google_profile(result["id_token"], nonce, client_id)
     else:
-        subject = str(int(get("https://api.github.com/user")["id"]))
-        rows = get("https://api.github.com/user/emails")
-        address = next((x["email"] for x in rows if x["primary"] and x["verified"]), "")
-        verified = bool(address) and not address.lower().endswith("@users.noreply.github.com")
-    if not subject or len(subject)>255:
-        raise Denied("第三方身份无效")
-    return subject, address, verified
+        identity = github_profile(result["access_token"])
+    if not isinstance(identity[0], str) or not 0 < len(identity[0]) <= 255:
+        raise Denied("第三方身份无效。")
+    return identity
 
 
 def send_otp(email):
