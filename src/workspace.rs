@@ -77,6 +77,9 @@ pub struct WorkspaceUi {
     dialog: Option<popup::Dialog>,
     welcome: Option<popup::Dialog>,
     picker: Option<picker::Picker>,
+    // Capture the whole pointer gesture, even after Escape cancels the
+    // drag payload. The terminal must not see a release it never started.
+    pub(crate) session_pointer: bool,
     pane_rects: Vec<(u64, Rect)>,
     split_buttons: HashMap<u64, Rect>,
     resize: Option<u64>,
@@ -530,6 +533,9 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         }
     }
     dock::show(ui, app, bounds, stage, rail, &c);
+    if !ui.input(|i| i.pointer.primary_down() && i.focused) {
+        app.workspace_ui.session_pointer = false;
+    }
     popup::show(ui, app, bounds, rail, &c);
     picker::show(ui.ctx(), app, &c);
 }
@@ -1044,6 +1050,7 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, reveal: f32, multi: boo
     let native = cli || kind == Kind::Terminal;
     if ui.is_enabled()
         && !app.workspace_ui.drawer
+        && !app.workspace_ui.session_pointer
         && !app.workspace_ui.modal_open()
         && !egui::Popup::is_any_open(ui.ctx())
         && ui.rect_contains_pointer(area)

@@ -244,7 +244,10 @@ impl Terminal {
                 ((p.x / cell_size.x) as u16).min(cols - 1),
             )
         };
-        if allowed && (response.hovered() || response.dragged() || response.drag_stopped()) {
+        if allowed
+            && !app.workspace_ui.session_pointer
+            && (response.hovered() || response.dragged() || response.drag_stopped())
+        {
             let mode = self.parser.screen().mouse_protocol_mode();
             let encoding = self.parser.screen().mouse_protocol_encoding();
             let report = mode != MouseProtocolMode::None && !ui.input(|i| i.modifiers.shift);

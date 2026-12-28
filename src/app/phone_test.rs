@@ -54,8 +54,12 @@ impl Desktop {
         );
     }
     fn click(&mut self, labels: &[&str]) {
+        let pos = self.position(labels);
+        self.tap(pos);
+    }
+    fn position(&mut self, labels: &[&str]) -> Pos2 {
         let deadline = Instant::now() + Duration::from_secs(5);
-        let pos = loop {
+        loop {
             self.render(vec![]);
             let found = self.frame.shapes.iter().rev().find_map(|item| {
                 if let Shape::Text(shape) = &item.shape
@@ -69,12 +73,11 @@ impl Desktop {
                 None
             });
             if let Some(pos) = found {
-                break pos;
+                return pos;
             }
             assert!(Instant::now() < deadline, "Missing control: {labels:?}");
             sleep(Duration::from_millis(20));
-        };
-        self.tap(pos);
+        }
     }
     fn tap(&mut self, pos: Pos2) {
         self.render(vec![Event::PointerMoved(pos)]);
@@ -437,4 +440,140 @@ fn mobile_splits_keep_desktop_focus() {
     d.app.phone.stop();
     d.until(|a| !a.phone.view().enabled);
     core.kill(&address).unwrap();
+}
+
+#[test]
+#[ignore = "requires a fresh isolated sqa-phone-* workspace with STOAT_LINK_LOOPBACK=1"]
+fn sidebar_drop_moves_live_panes_without_sending_mouse_input() {
+    let _lease = EXCLUSIVE.lock().unwrap();
+    let dir = environment();
+    let core = stoat_herdr::Client::connect().unwrap();
+    assert!(core.list().unwrap().terminals.is_empty());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desktop::new();
+    let mut open = |title: &str| {
+        let n = d.app.state.panes.len();
+        d.app
+            .open(0, dir.to_string_lossy().into_owned(), Kind::Terminal);
+        d.until(|a| {
+            a.state.panes.len() > n && a.state.active.is_some_and(|id| a.attached.contains(&id))
+        });
+        let id = d.app.state.active.unwrap();
+        d.app.rename(id, title.into());
+        id
+    };
+    let source = open("Move this");
+    let target = open("Keep this");
+    let original_address = d.app.state.panes[&source].address.clone();
+    d.app.state.panes.get_mut(&source).unwrap().draft = "keep draft".into();
+    let pointer = |pos, button, pressed| Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let primary = PointerButton::Primary;
+    // A receiver with real mouse reporting catches spurious button releases.
+    let capture = dir.join("mouse-data");
+    assert!(!capture.exists());
+    let path = shlex::try_quote(capture.to_str().unwrap()).unwrap();
+    let command =
+        format!("set -C; stty raw -echo; printf '\\033[?1000h\\033[?1006h'; cat > {path}\r");
+    d.app.write(target, command.into_bytes());
+    d.until(|_| capture.exists());
+    let middle = pos2(830., 430.);
+    d.tap(middle);
+    d.app.write(target, b"!".to_vec());
+    d.until(|_| std::fs::read(&capture).unwrap().ends_with(b"!"));
+    let control = std::fs::read(&capture).unwrap();
+    assert!(
+        control.starts_with(b"\x1b[<0;") && control.ends_with(b"m!"),
+        "{control:?}"
+    );
+
+    let drag = |d: &mut Desktop, dest: Pos2| {
+        let row = d.position(&["Move this"]);
+        d.render(vec![Event::PointerMoved(row)]);
+        d.render(vec![pointer(row, primary, true)]);
+        d.render(vec![Event::PointerMoved(dest)]);
+        assert!(egui::DragAndDrop::has_any_payload(&d.ctx));
+        row
+    };
+    let right = pos2(1350., 450.);
+    let row = drag(&mut d, right);
+    d.render(vec![Event::PointerMoved(row)]);
+    d.render(vec![pointer(row, primary, false)]);
+    assert_eq!(d.app.layout().unwrap().leaves(), [target]);
+    drag(&mut d, right);
+    d.render(vec![Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    }]);
+    d.render(vec![pointer(right, primary, false)]);
+    assert_eq!(d.app.layout().unwrap().leaves(), [target]);
+    for (dest, expected_axis, before) in [
+        (right, Axis::X, false),
+        (pos2(856., 70.), Axis::Y, true),
+        (pos2(300., 450.), Axis::X, true),
+        (pos2(856., 860.), Axis::Y, false),
+    ] {
+        drag(&mut d, dest);
+        let preview = d
+            .frame
+            .shapes
+            .iter()
+            .find_map(|item| {
+                if let Shape::Rect(shape) = &item.shape
+                    && shape.stroke.width == 2.
+                    && shape.rect.width() > 250.
+                    && shape.rect.height() > 250.
+                {
+                    return Some(shape.rect.expand(4.));
+                }
+                None
+            })
+            .expect("drag preview");
+        d.render(vec![pointer(dest, primary, false)]);
+        assert_eq!(d.app.state.active, Some(source));
+        let layout = d.app.layout().unwrap();
+        assert!(matches!(layout,Layout::Split{axis,..} if axis==expected_axis));
+        assert_eq!(
+            layout.leaves(),
+            if before {
+                [source, target]
+            } else {
+                [target, source]
+            }
+        );
+        d.until(|a| a.attached.len() == 2 && a.last_focus == Some(source));
+        let terminal = d.ctx.read_response(Id::new(("terminal", source))).unwrap();
+        assert!(terminal.has_focus());
+        let mut actual = terminal.rect;
+        actual.min.y -= crate::spacing::BAR;
+        assert_eq!(preview, actual);
+        for pressed in [true, false] {
+            d.render(vec![pointer(dest, PointerButton::Secondary, pressed)]);
+        }
+        d.click(&["移回独立标签页", "Move to separate tab"]);
+        d.until(|a| {
+            a.last_focus == Some(source) && a.layout().is_some_and(|l| l.leaves() == [source])
+        });
+        assert_eq!(d.app.state.panes[&source].draft, "keep draft");
+        assert_eq!(d.app.state.panes[&source].address, original_address);
+        assert_eq!(core.list().unwrap().terminals.len(), 2);
+        d.app.activate(target);
+        d.until(|a| a.attached.contains(&target) && a.last_focus == Some(target));
+    }
+    d.app.write(target, b"?".to_vec());
+    d.until(|_| std::fs::read(&capture).unwrap().ends_with(b"?"));
+    assert_eq!(
+        std::fs::read(&capture).unwrap(),
+        [control, b"?".to_vec()].concat()
+    );
+    core.kill(&d.app.state.panes[&target].address).unwrap();
+    core.kill(&original_address).unwrap();
+    std::fs::remove_file(capture).unwrap();
 }
