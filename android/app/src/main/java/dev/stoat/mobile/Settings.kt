@@ -118,7 +118,7 @@ internal fun Settings(
                     ThemePreview(prefs.theme) { controller.prefs(prefs.copy(theme = it)) }
                     Spacer(Modifier.height(Spacing.settingsGap))
                     Group(t("文字", "Text")) {
-                        Stepper(t("对话字号", "Chat size"), prefs.chatSize) {
+                        Stepper(t("对话字号", "Chat size"), prefs.chatSize, Preferences.chatSizes) {
                             controller.prefs(prefs.copy(chatSize = it))
                         }
                     }
@@ -179,7 +179,7 @@ internal fun Settings(
                             Text("JetBrains Mono", fontSize = 14.sp, fontFamily = mono)
                         }
                         Rule()
-                        Stepper(t("字号", "Size"), prefs.terminalSize) {
+                        Stepper(t("字号", "Size"), prefs.terminalSize, Preferences.terminalSizes) {
                             controller.prefs(prefs.copy(terminalSize = it))
                         }
                         Rule()
@@ -271,10 +271,8 @@ internal fun Settings(
 
 @Composable
 private fun SyncSettings(w: Workspace, controller: MobileController) {
-    var json by remember { mutableStateOf("") }
     val busy = w.syncStatus == "busy"
     val preview = w.syncPreview.isNotEmpty()
-    val context = androidx.compose.ui.platform.LocalContext.current
     fun act(action: String, value: String = "") =
         controller.dispatch("sync_settings", "action" to action, "value" to value)
 
@@ -314,34 +312,18 @@ private fun SyncSettings(w: Workspace, controller: MobileController) {
     if (label.isNotEmpty()) {
         Text(label, color = colors.muted, fontSize = 14.sp, modifier = Modifier.padding(bottom = Spacing.itemGap))
     }
-    if (preview) {
-        Group(if (w.syncStatus == "export") t("本机设置", "Local settings") else t("待应用设置", "Review settings")) {
+    if (preview && w.syncStatus == "preview") {
+        Group(t("待应用设置", "Review settings")) {
             Column(Modifier.padding(Spacing.settingsInset)) {
                 Text(w.syncPreview, fontFamily = mono, fontSize = 13.sp)
-                if (w.syncStatus == "export") {
-                    TextButton(onClick = {
-                        context.getSystemService(android.content.ClipboardManager::class.java)
-                            ?.setPrimaryClip(android.content.ClipData.newPlainText("Stoat", w.syncPreview))
-                    }) { Text(t("复制 JSON", "Copy JSON")) }
-                } else {
-                    Button(onClick = { act("apply") }) { Text(t("替换本机偏好", "Replace local preferences")) }
-                    if (w.syncStatus == "preview") TextButton(onClick = { act("keep") }) {
-                        Text(t("保留本机设置", "Keep local settings"))
-                    }
-                }
+                Button(onClick = { act("apply") }) { Text(t("替换本机偏好", "Replace local preferences")) }
+                TextButton(onClick = { act("keep") }) { Text(t("保留本机设置", "Keep local settings")) }
                 TextButton(onClick = { act("cancel") }) { Text(t("关闭", "Close")) }
             }
         }
     } else if (!busy && w.syncLogin.isEmpty()) {
         Group(t("本地配置", "Local settings")) {
-            Column(Modifier.padding(Spacing.settingsInset)) {
-                TextButton(onClick = { act("export") }) { Text(t("导出 JSON", "Export JSON")) }
-                OutlinedTextField(json, { if (it.length <= 16384) json = it }, maxLines = 4,
-                    label = { Text(t("粘贴设置 JSON", "Paste settings JSON")) }, modifier = Modifier.fillMaxWidth())
-                TextButton(enabled = json.isNotBlank(), onClick = { act("import", json); json = "" }) {
-                    Text(t("预览导入", "Review import"))
-                }
-            }
+            SettingsFiles(w, controller.settingsFiles, ::act)
         }
     }
 }
@@ -455,7 +437,7 @@ private fun Choice(
 }
 
 @Composable
-private fun Stepper(label: String, value: Int, set: (Int) -> Unit) {
+private fun Stepper(label: String, value: Int, range: IntRange, set: (Int) -> Unit) {
     Setting(label) {
         Row(
             Modifier.width(Spacing.settingsField)
@@ -464,11 +446,11 @@ private fun Stepper(label: String, value: Int, set: (Int) -> Unit) {
                 .border(1.dp, colors.line, RoundedCornerShape(8.dp)),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Tool(R.drawable.ic_minus, t("减小", "Decrease"), value > 12) { set(value - 1) }
+            Tool(R.drawable.ic_minus, t("减小", "Decrease"), value > range.first) { set(value - 1) }
             Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
                 Text(value.toString(), fontSize = 15.sp)
             }
-            Tool(R.drawable.ic_plus, t("增大", "Increase"), value < 18) { set(value + 1) }
+            Tool(R.drawable.ic_plus, t("增大", "Increase"), value < range.last) { set(value + 1) }
         }
     }
 }

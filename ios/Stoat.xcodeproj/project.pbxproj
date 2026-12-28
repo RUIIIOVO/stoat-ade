@@ -27,6 +27,7 @@
 		7064E0ADA7364D938E096D66 /* LICENSE-AgentsMD.txt in Resources */ = {isa = PBXBuildFile; fileRef = 481F113BC66CFBB987A8EFD4 /* LICENSE-AgentsMD.txt */; };
 		747E5441D327FF680FC16ECE /* LICENSE-JetBrainsMono.txt in Resources */ = {isa = PBXBuildFile; fileRef = A4404022968F79D08C469A59 /* LICENSE-JetBrainsMono.txt */; };
 		7576E531E224D2CEE244B6DA /* LICENSE-Kubai.txt in Resources */ = {isa = PBXBuildFile; fileRef = 22CF8ADFB8C710CE64EC58F4 /* LICENSE-Kubai.txt */; };
+		7D3E11B8E33F2EB39740F72F /* SettingsFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2638646732CC8B8D75230D04 /* SettingsFiles.swift */; };
 		9C4F4637875F263AFCAC463B /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = F4D6401A062FD18A738381BD /* InfoPlist.strings */; };
 		9DE7FFFA8B89B944DAE274AB /* Spacing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02BE672B6580FB9405AEDED8 /* Spacing.swift */; };
 		9E4CF67704C51C1C3E4208D1 /* TerminalKeyboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AD2DB80D9D1AE1AE024A95E /* TerminalKeyboard.swift */; };
@@ -68,6 +69,7 @@
 		22CF8ADFB8C710CE64EC58F4 /* LICENSE-Kubai.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "LICENSE-Kubai.txt"; sourceTree = "<group>"; };
 		2380408CFBE05A927800C769 /* TerminalView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalView.swift; sourceTree = "<group>"; };
 		2584A6E8477400E5E230E303 /* JetBrainsMono-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "JetBrainsMono-Regular.ttf"; sourceTree = "<group>"; };
+		2638646732CC8B8D75230D04 /* SettingsFiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsFiles.swift; sourceTree = "<group>"; };
 		37C9041971D6F8C059B5ED2C /* Sessions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sessions.swift; sourceTree = "<group>"; };
 		3CA4283B89E788B75D3E1005 /* ConnectComputer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectComputer.swift; sourceTree = "<group>"; };
 		44AED76F96DA71D3EBC7CDC2 /* Localizable.strings */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = Localizable.strings; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
@@ -192,6 +194,7 @@
 				6C1B11169A7112845C915D9B /* PaneMenu.swift */,
 				EA35BB39DCFDC8F1CA44C6D5 /* PreferencesView.swift */,
 				37C9041971D6F8C059B5ED2C /* Sessions.swift */,
+				2638646732CC8B8D75230D04 /* SettingsFiles.swift */,
 				02BE672B6580FB9405AEDED8 /* Spacing.swift */,
 				2380408CFBE05A927800C769 /* TerminalView.swift */,
 				C5C79FE9E9CF2DF5B1082ACD /* Theme.swift */,
@@ -392,6 +395,7 @@
 				626507043A30019A303A5782 /* RelayControl.swift in Sources */,
 				14FC439B7C873C108B521236 /* ScannerView.swift in Sources */,
 				C37E87E3A8A45BEA8EF0989F /* Sessions.swift in Sources */,
+				7D3E11B8E33F2EB39740F72F /* SettingsFiles.swift in Sources */,
 				9DE7FFFA8B89B944DAE274AB /* Spacing.swift in Sources */,
 				3A278E6BECC302DCA4E69877 /* StoatApp.swift in Sources */,
 				9E4CF67704C51C1C3E4208D1 /* TerminalKeyboard.swift in Sources */,

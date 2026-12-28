@@ -122,6 +122,12 @@ internal data class Preferences(
     val startTerminal: Boolean = false,
     val defaultAgents: Map<String, String> = emptyMap(),
 ) {
+    companion object {
+        // Must match the portable v1 settings document on every platform.
+        val chatSizes = 12..24
+        val terminalSizes = 10..22
+    }
+
     fun json(): JSONObject =
         JSONObject()
             .put("language", language)
@@ -348,8 +354,8 @@ internal data class Workspace(
                     Preferences(
                         prefs.getString("language"),
                         prefs.getString("theme"),
-                        prefs.getInt("chat_size").coerceIn(12, 18),
-                        prefs.getInt("terminal_size").coerceIn(12, 18),
+                        prefs.getInt("chat_size").coerceIn(Preferences.chatSizes),
+                        prefs.getInt("terminal_size").coerceIn(Preferences.terminalSizes),
                         prefs.getBoolean("send_on_enter"),
                         prefs.optDouble("line_height", 1.5).toFloat(),
                         prefs.optString("cursor", "block"),

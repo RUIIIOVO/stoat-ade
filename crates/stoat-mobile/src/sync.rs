@@ -6,6 +6,8 @@ use stoat_link::{
 };
 use zeroize::Zeroizing;
 
+mod files;
+
 #[derive(Default)]
 pub(super) struct Sync {
     remote_keys: stoat_link::preferences::Shortcuts,
@@ -42,11 +44,22 @@ impl Mobile {
     // Dropping the receiver never replays a write. Ignore late results for
     // the old account and invalidate its version before another login.
     fn clear_cloud(&mut self) {
-        self.sync = Sync::default();
+        let local = self.showing_local_file();
+        let preview = self
+            .sync
+            .preview
+            .take()
+            .filter(|(_, revision)| revision.is_none());
+        self.sync = Sync {
+            preview,
+            ..Default::default()
+        };
         self.data.sync_ready = false;
         self.data.sync_version = 0;
-        self.data.sync_preview.clear();
-        self.data.sync_status.clear();
+        if !local {
+            self.data.sync_preview.clear();
+            self.data.sync_status.clear();
+        }
     }
 
     pub(super) fn account_complete(&mut self, id: u64, ok: bool, bytes: &[u8]) {
@@ -63,6 +76,9 @@ impl Mobile {
     }
 
     pub(super) fn sync_command(&mut self, action: &str, value: Zeroizing<String>) {
+        if self.local_file_command(action, &value) {
+            return;
+        }
         if self.account.account().is_some_and(|a| !a.is_active()) {
             self.account.expire();
             self.clear_cloud();
@@ -111,21 +127,6 @@ impl Mobile {
                 }
                 self.data.sync_preview.clear();
                 self.data.sync_status = if action == "apply" { "applied" } else { "" }.into();
-                return;
-            }
-            "import" => {
-                if let Some(p) = Shared::parse(value.as_bytes()) {
-                    self.data.sync_preview = p.json();
-                    self.sync.preview = Some((p, None));
-                    self.data.sync_status = "import".into();
-                } else {
-                    self.data.sync_status = "invalid".into();
-                }
-                return;
-            }
-            "export" => {
-                self.data.sync_status = "export".into();
-                self.data.sync_preview = self.local.prefs.shared().json();
                 return;
             }
             _ => return,
