@@ -227,6 +227,7 @@ enum Action {
     QuickSplit(u64, Axis, Kind),
     Reconnect(u64),
     Zoom(u64),
+    Undock(u64),
 }
 
 impl Action {
@@ -286,14 +287,21 @@ impl Menu {
                         Action::QuickSplit(id, Axis::Y, p.kind),
                     ));
                 }
-                if app.state.zoom == Some(id) {
+                if matches!(app.state.layout(id), Some(Layout::Split { .. })) {
+                    out.push(if app.state.zoom == Some(id) {
+                        (
+                            "shrink",
+                            tr(app, "还原窗格", "Restore pane"),
+                            Action::Zoom(id),
+                        )
+                    } else {
+                        ("expand", tr(app, "放大窗格", "Zoom pane"), Action::Zoom(id))
+                    });
                     out.push((
-                        "shrink",
-                        tr(app, "还原窗格", "Restore pane"),
-                        Action::Zoom(id),
+                        "external-link",
+                        tr(app, "移回独立标签页", "Move to separate tab"),
+                        Action::Undock(id),
                     ));
-                } else if matches!(app.state.layout(id), Some(Layout::Split { .. })) {
-                    out.push(("expand", tr(app, "放大窗格", "Zoom pane"), Action::Zoom(id)));
                 }
                 if app.online(p.host) {
                     out.push(("x", tr(app, "关闭窗格", "Close pane"), Action::Close(id)));
@@ -607,6 +615,13 @@ impl Menu {
             Action::View(id) => {
                 app.workspace_ui.close_tree();
                 app.toggle_view(id);
+            }
+            Action::Undock(id) => {
+                if app.state.undock_pane(id) {
+                    app.workspace_ui.close_tree();
+                    app.activate(id);
+                    ctx.request_repaint();
+                }
             }
             Action::Zoom(id) => {
                 app.workspace_ui.close_tree();

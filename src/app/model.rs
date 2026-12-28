@@ -206,16 +206,16 @@ impl State {
         let (s, t) = self.locate(id)?;
         Some(&self.spaces[s].tabs[t])
     }
-    pub fn resize_split(&mut self, branch: u64, ratio: f32) {
-        for tab in self
-            .docked
+    fn layouts_mut(&mut self) -> impl Iterator<Item = &mut Layout> {
+        self.docked
             .iter_mut()
             .chain(self.spaces.iter_mut().flat_map(|s| &mut s.tabs))
-        {
-            if tab.set_ratio(branch, ratio) {
-                break;
-            }
-        }
+    }
+    pub fn resize_split(&mut self, branch: u64, ratio: f32) {
+        self.layouts_mut().any(|tab| tab.set_ratio(branch, ratio));
+    }
+    pub fn equalize_split(&mut self, branch: u64) {
+        self.layouts_mut().any(|tab| tab.equalize(branch));
     }
 
     pub fn tabs_in(&self, space: usize) -> Vec<Vec<u64>> {
@@ -291,6 +291,18 @@ impl State {
             self.docked.push(rest);
         }
     }
+    /// Detach the original pane without closing its terminal or moving
+    /// its sidebar entry to a different folder or host.
+    pub fn undock_pane(&mut self, id: u64) -> bool {
+        if !matches!(self.layout(id), Some(Layout::Split { .. })) {
+            return false;
+        }
+        self.promote(id);
+        self.detach_from_dock(id);
+        self.zoom = None;
+        true
+    }
+
     pub fn dock_pane(&mut self, source: u64, target: u64, axis: Axis, before: bool) -> bool {
         let Some(new) = self.drop_layout(source, target, axis, before) else {
             return false;
@@ -426,6 +438,45 @@ mod tests {
         state.forget(other);
         assert_eq!(state.active, Some(remote));
         assert_eq!(state.spaces.len(), 1);
+    }
+
+    #[test]
+    fn move_across_hosts_then_undock_keeps_the_original_sessions() {
+        let mut s = State::default();
+        let local = terminal(&mut s, 0, None);
+        let remote = terminal(&mut s, 23, None);
+        let sibling = terminal(&mut s, 23, Some((remote, Axis::Y)));
+        let original = s.panes.get_mut(&remote).unwrap();
+        original.draft = "unsent".into();
+        original.recipient = Some(local);
+        let remote_folder = s.locate(remote).unwrap().0;
+        assert!(s.dock_pane(remote, local, Axis::X, true));
+        assert_eq!(s.layout(local).unwrap().leaves(), [remote, local]);
+        assert_eq!(s.layout(sibling).unwrap().leaves(), [sibling]);
+        let other = terminal(&mut s, 0, Some((local, Axis::X)));
+        assert_eq!(s.layout(local).unwrap().leaves(), [remote, local, other]);
+        assert!(s.dock_pane(local, remote, Axis::X, true));
+        assert_eq!(s.layout(other).unwrap().leaves(), [local, remote, other]);
+        assert_eq!(s.tabs_in(s.locate(local).unwrap().0).len(), 1);
+        s.active = Some(remote);
+        s.zoom = Some(remote);
+        let mut s: State = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert!(s.undock_pane(remote));
+        assert!(!s.undock_pane(remote));
+        assert_eq!(s.active, Some(remote));
+        assert_eq!(s.zoom, None);
+        assert_eq!(s.panes.len(), 4);
+        assert_eq!(s.locate(remote).unwrap().0, remote_folder);
+        assert_eq!(s.tabs_in(remote_folder), [vec![remote], vec![sibling]]);
+        assert_eq!(s.panes[&remote].host, 23);
+        assert_eq!(s.panes[&remote].address, format!("t{remote}"));
+        assert_eq!(s.panes[&remote].draft, "unsent");
+        assert_eq!(s.panes[&remote].recipient, Some(local));
+        assert_eq!(s.layout(remote).unwrap().leaves(), [remote]);
+        assert_eq!(s.layout(other).unwrap().leaves(), [local, other]);
+        s.forget(local);
+        assert_eq!(s.layout(other).unwrap().leaves(), [other]);
+        assert!(s.docked.is_empty());
     }
 
     #[test]

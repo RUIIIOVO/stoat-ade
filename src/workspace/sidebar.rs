@@ -690,6 +690,9 @@ fn entry(ui: &mut Ui, app: &mut App, row: Row, area: Rect, c: &Palette, key: Opt
                 Sense::click_and_drag(),
             )
             .on_hover_cursor(CursorIcon::Grab);
+        if response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()) {
+            app.workspace_ui.session_pointer = true;
+        }
         if response.drag_started_by(egui::PointerButton::Primary) {
             response.dnd_set_drag_payload(dock::Session(id));
         }

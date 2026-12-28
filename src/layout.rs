@@ -40,8 +40,6 @@ impl Layout {
         }
     }
     pub fn split(&mut self, target: u64, new: u64, branch: u64, axis: Axis) -> bool {
-        // A perpendicular split starts a separate row/column. Rebalance
-        // only the contiguous group containing the new pane, once.
         self.split_at(target, new, branch, axis, false)
     }
     pub fn split_at(
@@ -53,16 +51,9 @@ impl Layout {
         before: bool,
     ) -> bool {
         let pair = if before { [new, target] } else { [target, new] };
-        self.insert(target, pair, branch, axis, None)
+        self.insert(target, pair, branch, axis) && self.equalize(branch)
     }
-    fn insert(
-        &mut self,
-        target: u64,
-        pair: [u64; 2],
-        branch: u64,
-        axis: Axis,
-        parent: Option<Axis>,
-    ) -> bool {
+    fn insert(&mut self, target: u64, pair: [u64; 2], branch: u64, axis: Axis) -> bool {
         match self {
             Self::Pane(id) if *id == target => {
                 *self = Self::Split {
@@ -75,27 +66,51 @@ impl Layout {
                 true
             }
             Self::Pane(_) => false,
-            Self::Split {
-                a, b, axis: here, ..
-            } => {
-                let here = *here;
-                let changed = a.insert(target, pair, branch, axis, Some(here))
-                    || b.insert(target, pair, branch, axis, Some(here));
-                if changed && here == axis && parent != Some(axis) && self.in_group(target, axis) {
-                    self.balance(axis);
-                }
-                changed
+            Self::Split { a, b, .. } => {
+                a.insert(target, pair, branch, axis) || b.insert(target, pair, branch, axis)
             }
         }
     }
-    fn in_group(&self, id: u64, axis: Axis) -> bool {
-        match self {
-            Self::Pane(p) => *p == id,
-            Self::Split {
-                axis: here, a, b, ..
-            } => *here == axis && (a.in_group(id, axis) || b.in_group(id, axis)),
+    // Treat a contiguous row/column as a single group, even when its
+    // dividers are stored at different depths in the binary tree.
+    pub fn equalize(&mut self, branch: u64) -> bool {
+        self.equalize_from(branch, None)
+    }
+
+    fn equalize_from(&mut self, branch: u64, parent: Option<Axis>) -> bool {
+        let Self::Split { id, axis, a, b, .. } = self else {
+            return false;
+        };
+        let axis = *axis;
+        if parent != Some(axis)
+            && (*id == branch
+                || a.includes_divider(branch, axis)
+                || b.includes_divider(branch, axis))
+        {
+            self.balance(axis);
+            true
+        } else {
+            a.equalize_from(branch, Some(axis)) || b.equalize_from(branch, Some(axis))
         }
     }
+
+    fn includes_divider(&self, branch: u64, axis: Axis) -> bool {
+        match self {
+            Self::Split {
+                id,
+                axis: here,
+                a,
+                b,
+                ..
+            } if *here == axis => {
+                *id == branch
+                    || a.includes_divider(branch, axis)
+                    || b.includes_divider(branch, axis)
+            }
+            _ => false,
+        }
+    }
+
     fn balance(&mut self, axis: Axis) -> usize {
         if let Self::Split {
             axis: here,
@@ -128,26 +143,47 @@ impl Layout {
     }
     /// Remove a leaf and promote the adjacent subtree. A lone leaf closes its tab.
     pub fn remove(self, id: u64) -> Option<Self> {
+        self.prune(id, None).0
+    }
+
+    // Bubble a missing slot only through dividers with its own axis.
+    // At the group root, redistribute the remaining slots exactly once.
+    fn prune(self, id: u64, parent: Option<Axis>) -> (Option<Self>, bool) {
         match self {
-            Self::Pane(v) => (v != id).then_some(Self::Pane(v)),
+            Self::Pane(v) => ((v != id).then_some(Self::Pane(v)), false),
             Self::Split {
                 id: branch,
                 axis,
                 ratio,
                 a,
                 b,
-            } => match (a.remove(id), b.remove(id)) {
-                (Some(a), Some(b)) => Some(Self::Split {
-                    id: branch,
-                    axis,
-                    ratio,
-                    a: Box::new(a),
-                    b: Box::new(b),
-                }),
-                (one, None) | (None, one) => one,
-            },
+            } => {
+                let (a, left) = a.prune(id, Some(axis));
+                let (b, right) = b.prune(id, Some(axis));
+                let (mut remaining, changed) = match (a, b) {
+                    (Some(a), Some(b)) => (
+                        Some(Self::Split {
+                            id: branch,
+                            axis,
+                            ratio,
+                            a: Box::new(a),
+                            b: Box::new(b),
+                        }),
+                        left || right,
+                    ),
+                    (one, None) | (None, one) => (one, true),
+                };
+                if changed && parent != Some(axis) {
+                    if let Some(node) = &mut remaining {
+                        node.balance(axis);
+                    }
+                    return (remaining, false);
+                }
+                (remaining, changed)
+            }
         }
     }
+
     fn bounds(&self, p: [f32; 4], out: &mut Vec<(u64, [f32; 4])>) {
         match self {
             Self::Pane(id) => out.push((*id, p)),
@@ -216,6 +252,60 @@ mod tests {
                 .remove(1)
                 .is_none()
         );
+    }
+
+    fn spans(root: &Layout, axis: Axis) -> Vec<f32> {
+        let mut cells = Vec::new();
+        root.bounds([0., 0., 1., 1.], &mut cells);
+        let k = usize::from(axis == Axis::Y);
+        cells.iter().map(|(_, r)| r[k + 2] - r[k]).collect()
+    }
+
+    #[test]
+    fn removing_any_column_or_row_balances_the_remaining_siblings() {
+        for axis in [Axis::X, Axis::Y] {
+            let mut root = Layout::Pane(1);
+            assert!(root.split(1, 2, 10, axis));
+            assert!(root.split(2, 3, 11, axis));
+            for pane in [1, 2, 3] {
+                let rest = root.clone().remove(pane).unwrap();
+                assert_eq!(spans(&rest, axis), [0.5, 0.5]);
+            }
+        }
+    }
+
+    #[test]
+    fn resizing_perpendicular_branches_survives_removing_a_column() {
+        let mut root = Layout::Pane(1);
+        root.split(1, 2, 10, Axis::X);
+        root.split(2, 3, 11, Axis::X);
+        root.split(1, 4, 12, Axis::Y);
+        root.set_ratio(12, 0.25);
+        let rest = root.remove(2).unwrap();
+        assert_eq!(spans(&rest, Axis::X), [0.5, 0.5, 0.5]);
+        assert_eq!(spans(&rest, Axis::Y), [0.25, 0.75, 1.]);
+    }
+
+    #[test]
+    fn equalizing_an_inner_divider_does_not_touch_orthogonal_groups() {
+        let mut root = Layout::Pane(1);
+        root.split(1, 2, 10, Axis::X);
+        root.split(2, 3, 11, Axis::Y);
+        root.split(3, 4, 12, Axis::Y);
+        root.set_ratio(10, 0.75);
+        root.set_ratio(11, 0.75);
+        root.set_ratio(12, 0.25);
+        assert!(root.equalize(12));
+        assert_eq!(spans(&root, Axis::X), [0.75, 0.25, 0.25, 0.25]);
+        assert!(
+            spans(&root, Axis::Y)[1..]
+                .iter()
+                .all(|v| (v - 1. / 3.).abs() < 0.0001)
+        );
+        // Branch 11 disappears when pane 2 closes. The root X ratio is unaffected.
+        let root = root.remove(2).unwrap();
+        assert_eq!(spans(&root, Axis::X), [0.75, 0.25, 0.25]);
+        assert_eq!(spans(&root, Axis::Y), [1., 0.5, 0.5]);
     }
 
     #[test]
