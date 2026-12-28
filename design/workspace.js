@@ -220,8 +220,11 @@ function composer(p) {
     <textarea rows="1" data-draft="${id}" aria-label="${t('消息', 'Message')}" placeholder="${peer ? t('输入要转发的消息', 'Write a message') : t('发消息给 ', 'Message ') + program[p.kind]}">${e(p.draft)}</textarea>
     <div class="composeBar">
       ${ib('attach:' + id, 'plus', t('附件与智能体', 'Attach or mention'))}
-      ${op('model:' + id, text(p.model) + icon('chevron-down', 'small'), 'model', t('模型', 'Model'))}
-      ${op('level:' + id, text(levels()[p.level]) + icon('chevron-down', 'small'), 'model', t('推理强度', 'Reasoning effort'))}
+      ${peer ? '' : `<div class="composeOptions">
+        ${op('model:' + id, text(p.model) + icon('chevron-down', 'small'), 'model', t('模型', 'Model') + ' · ' + p.model)}
+        ${op('level:' + id, '<span class="effortLabel">' + t('推理', 'Reasoning') + '</span>' +
+          text(levels()[p.level]) + icon('chevron-down', 'small'), 'model', t('推理强度', 'Reasoning effort') + ' · ' + levels()[p.level])}
+      </div>`}
       ${p.status === 'running' ? ib('stop:' + id, 'stop', t('停止', 'Stop'), 'end send') : ib('send:' + id, 'arrow-up', t('发送', 'Send'), 'end send', canSend(p) ? '' : 'disabled')}
     </div>
   </div></div>`;

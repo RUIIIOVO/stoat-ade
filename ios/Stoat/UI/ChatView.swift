@@ -174,18 +174,23 @@ struct ChatView: View {
                 store.call("draft", ["text": text])
             }
         })
-        return VStack(alignment: .leading, spacing: Spacing.controlGap) {
+        return VStack(alignment: .leading, spacing: Spacing.composerRowGap - Spacing.detailGap) {
             if recipientMode {
                 contact(compact: compact)
             }
             DraftEditor(text: draft, editing: $editing, fontSize: CGFloat(state.prefs.chatSize),
                         hint: placeholder, maxLines: compact ? 2 : 5, sendOnEnter: state.prefs.sendOnEnter,
                         onSend: send)
-                .frame(minHeight: 32).padding(.horizontal, Spacing.controlGap)
-            HStack(spacing: Spacing.detailGap) {
+                .frame(minHeight: Spacing.composerLine + 2 * Spacing.detailGap)
+                .padding(.horizontal, Spacing.composerTextInset - Spacing.composerInset)
+            HStack(spacing: Spacing.composerToolGap) {
                 ActionIcon("plus", state.t("发送给智能体", "Send to agent"), "session.recipient") {
                     sheet = .recipient(session.id)
-                }.padding(.leading, -Spacing.detailGap)
+                }
+                .background {
+                    Circle().fill(Ink.muted.opacity(0.08))
+                        .frame(width: Spacing.sendFace, height: Spacing.sendFace)
+                }
                 if !recipientMode, let choices = state.choices, !choices.models.isEmpty {
                     ModelControls(choices: choices, session: session)
                         .disabled(isRunning || state.busy || session.status == "waiting")
@@ -205,7 +210,7 @@ struct ChatView: View {
                 } label: {
                     ZStack {
                         Circle().fill(isRunning ? Ink.text : (canSend ? Ink.accent : Ink.muted.opacity(0.14)))
-                            .frame(width: 36, height: 36)
+                            .frame(width: Spacing.sendFace, height: Spacing.sendFace)
                         StoatIcon(isRunning ? "stop" : "arrow-up", size: isRunning ? 16 : 20)
                             .foregroundStyle(isRunning || canSend ? Ink.canvas : Ink.muted)
                     }.frame(width: Spacing.hit, height: Spacing.hit).contentShape(Rectangle())
@@ -215,9 +220,10 @@ struct ChatView: View {
                 .accessibilityIdentifier(isRunning ? "session.interrupt" : "session.send")
             }
         }
-        .padding(.top, Spacing.itemGap).padding(.bottom, Spacing.controlGap).padding(.horizontal, Spacing.controlGap)
-        .background(Ink.surface, in: .rect(cornerRadius: 20))
-        .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(
+        .padding(.top, Spacing.itemGap)
+        .padding([.horizontal, .bottom], Spacing.composerInset)
+        .background(Ink.surface, in: .rect(cornerRadius: Spacing.composerRadius))
+        .overlay { RoundedRectangle(cornerRadius: Spacing.composerRadius).strokeBorder(
             editing ? Ink.accent.opacity(0.6) : Ink.outline,
             lineWidth: 1
         ) }
@@ -234,7 +240,7 @@ struct ChatView: View {
                         Text(recipient.map(state.friendlyTitle) ?? state.t("收件人已离线", "Recipient unavailable"))
                             .stoatFont(14, .medium).lineLimit(1).truncationMode(.middle)
                         if let recipient,!compact {
-                            Text(state.context(recipient)).stoatFont(12).foregroundStyle(Ink.muted).lineLimit(1)
+                            Text(state.context(recipient)).stoatFont(12).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.middle)
                         }
                     }
                     StoatIcon("chevron-down", size: 14)
@@ -245,7 +251,7 @@ struct ChatView: View {
             }
         }
         .padding(.vertical, compact ? 0 : Spacing.detailGap)
-        .background(Ink.selected, in: .rect(cornerRadius: 8))
+        .background(Ink.selected, in: .rect(cornerRadius: Spacing.composerRadius - Spacing.itemGap))
     }
 }
 
@@ -285,9 +291,10 @@ private struct ModelControls: View {
         }
     }
 
-    private func label(_ value: String) -> some View {
+    private func label(_ value: String, primary: Bool = false) -> some View {
         HStack(spacing: Spacing.detailGap) {
             Text(value).stoatFont(13, .medium).lineLimit(1).truncationMode(.middle)
+                .foregroundStyle(primary ? Ink.text : Ink.muted)
             StoatIcon("chevron-down", size: 12)
         }
         .padding(.horizontal, Spacing.detailGap).frame(minHeight: Spacing.hit).contentShape(Rectangle())
@@ -307,7 +314,7 @@ private struct ModelControls: View {
                     ForEach(choices.models) { model in Text(model.label).tag(model.id) }
                 }
             } label: {
-                label(choices.selected?.label ?? modelTitle)
+                label(choices.selected?.label ?? modelTitle, primary: true)
             }
             .accessibilityLabel(modelTitle).accessibilityValue(choices.selected?.label ?? "")
             .accessibilityIdentifier("session.model")
@@ -442,7 +449,7 @@ private struct DraftEditor: UIViewRepresentable {
         view.backgroundColor = .clear
         view.textColor = UIColor(Ink.text)
         view.textContainer.lineFragmentPadding = 0
-        view.textContainerInset = UIEdgeInsets(top: 6, left: 0, bottom: 6, right: 0)
+        view.textContainerInset = UIEdgeInsets(top: Spacing.detailGap, left: 0, bottom: Spacing.detailGap, right: 0)
         view.placeholder.textColor = UIColor(Ink.muted)
         view.placeholder.isUserInteractionEnabled = false
         view.placeholder.isAccessibilityElement = false
@@ -473,7 +480,8 @@ private struct DraftEditor: UIViewRepresentable {
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: Editor, context _: Context) -> CGSize? {
         guard let width = proposal.width, width > 0 else { return nil }
         let height = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
-        let maxHeight = ceil((uiView.font?.lineHeight ?? 20) * CGFloat(maxLines)) + 12
-        return CGSize(width: width, height: min(max(32, ceil(height)), maxHeight))
+        let inset = uiView.textContainerInset.top + uiView.textContainerInset.bottom
+        let maxHeight = ceil((uiView.font?.lineHeight ?? Spacing.composerLine) * CGFloat(maxLines)) + inset
+        return CGSize(width: width, height: min(max(Spacing.composerLine + inset, ceil(height)), maxHeight))
     }
 }
