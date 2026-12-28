@@ -1,0 +1,243 @@
+package dev.stoat.mobile
+
+import android.app.Application
+import android.content.ContentResolver
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+
+/** All JNI calls, credential updates and final destruction share one queue. */
+internal class MobileController(app: Application) : AndroidViewModel(app) {
+    private val thread = HandlerThread("StoatCore").apply { start() }
+    private val io = Handler(thread.looper)
+    private val main = Handler(Looper.getMainLooper())
+    private val vault = CredentialVault(app.noBackupFilesDir)
+    private var core = 0L
+    private val visible = AtomicBoolean(false)
+    private val current = MutableStateFlow(Workspace())
+    val state = current.asStateFlow()
+    private val localError = MutableStateFlow("")
+    val issue = localError.asStateFlow()
+    private var queuedDraft: Runnable? = null
+    private var pendingSave: String? = null
+
+    init {
+        io.post {
+            try {
+                core =
+                    NativeBridge.create(
+                        app.applicationContext,
+                        app.noBackupFilesDir.absolutePath,
+                        Build.MODEL,
+                    )
+                check(core != 0L)
+                execute("locale", "language" to java.util.Locale.getDefault().language)
+                val secret =
+                    try {
+                        vault.read()
+                    } catch (_: Exception) {
+                        localError.value = "read"
+                        null
+                    }
+                if (secret != null) execute("restore", "secret" to secret) else execute("poll")
+            } catch (_: Exception) {
+                localError.value = "core"
+            } catch (_: LinkageError) {
+                localError.value = "core"
+            }
+        }
+    }
+
+    private val poll =
+        object : Runnable {
+            override fun run() {
+                if (!visible.get() || core == 0L) return
+                execute("poll", "if_revision" to current.value.revision)
+                io.removeCallbacks(this)
+                if (visible.get())
+                    io.postDelayed(
+                        this,
+                        when {
+                            current.value.connection in setOf("unpaired", "revoked") -> 1500L
+                            current.value.connected && current.value.terminal -> 120L
+                            else -> 400L
+                        },
+                    )
+            }
+        }
+
+    fun foreground(active: Boolean) {
+        visible.set(active)
+        if (!active) flushDraft()
+        io.removeCallbacks(poll)
+        if (active)
+            io.post {
+                execute("locale", "language" to java.util.Locale.getDefault().language)
+                poll.run()
+            }
+    }
+
+    private fun saveCredential(secret: String) {
+        try {
+            vault.save(secret)
+            pendingSave = null
+            if (localError.value == "save") localError.value = ""
+        } catch (_: Exception) {
+            pendingSave = secret
+            localError.value = "save"
+        }
+    }
+
+    private fun execute(op: String, vararg fields: Pair<String, Any>) {
+        if (core == 0L) return
+        try {
+            val request = JSONObject().put("op", op)
+            for ((key, value) in fields) request.put(key, value)
+            val response = JSONObject(NativeBridge.call(core, request.toString()))
+            if (response.optBoolean("unchanged")) return
+            if (response.optBoolean("forget_secret")) {
+                pendingSave = null
+                try {
+                    vault.forget()
+                } catch (_: Exception) {
+                    localError.value = "erase"
+                }
+            }
+            response.optString("secret").takeIf { it.isNotBlank() }?.let(::saveCredential)
+            current.value = Workspace.read(response)
+        } catch (_: Exception) {
+            localError.value = "core"
+        }
+    }
+
+    fun resetCredential() {
+        localError.value = ""
+        dispatch("forget")
+    }
+
+    fun dismissIssue() {
+        val issue = localError.value
+        localError.value = ""
+        io.post {
+            when (issue) {
+                "save" -> pendingSave?.let(::saveCredential)
+                "read" ->
+                    try {
+                        vault.read()?.let { execute("restore", "secret" to it) }
+                    } catch (_: Exception) {
+                        localError.value = "read"
+                    }
+                "erase" ->
+                    try {
+                        vault.forget()
+                    } catch (_: Exception) {
+                        localError.value = "erase"
+                    }
+                else -> execute("clear_error")
+            }
+        }
+    }
+
+    // A late edit must never be applied to a different pane after a selection.
+    fun draft(id: String, text: String) {
+        queuedDraft?.let(main::removeCallbacks)
+        val write = Runnable {
+            queuedDraft = null
+            io.post { execute("draft", "text" to text, "expected" to id) }
+        }
+        queuedDraft = write
+        main.postDelayed(write, 110)
+    }
+
+    private fun flushDraft() {
+        queuedDraft?.let {
+            main.removeCallbacks(it)
+            it.run()
+        }
+    }
+
+    fun dispatch(op: String, vararg fields: Pair<String, Any>) {
+        flushDraft()
+        io.post { execute(op, *fields) }
+    }
+
+    // Bind sensitive actions to the frame the user actually saw, even if
+    // another device replaces the active session before this queue drains.
+    fun pane(shown: Workspace, op: String, vararg fields: Pair<String, Any>) {
+        flushDraft()
+        val expected = shown.active
+        val recipient = shown.recipient
+        io.post {
+            if (op == "send") {
+                execute(op, *fields, "expected" to expected, "expected_recipient" to recipient)
+            } else execute(op, *fields, "expected" to expected)
+        }
+    }
+
+    fun choose(id: String) {
+        dispatch("select", "id" to id)
+    }
+
+    fun prefs(value: Preferences) = dispatch("prefs", "prefs" to value.json())
+
+    fun pair(raw: String) {
+        val code = raw.trim()
+        if (!code.startsWith("stoat://pair/v1/") || code.length !in 17..4096) {
+            localError.value = "code"
+            return
+        }
+        dispatch("pair", "code" to code)
+    }
+
+    // Read only the user-selected document and only in memory. The shared
+    // parser validates the relay URL, expiry, certificate and credentials.
+    fun importRelay(uri: Uri) {
+        val resolver = getApplication<Application>().contentResolver
+        viewModelScope.launch {
+            val config =
+                withContext(Dispatchers.IO) {
+                    val buffer = ByteArray(8192 + 1)
+                    try {
+                        require(uri.scheme == ContentResolver.SCHEME_CONTENT)
+                        resolver.openInputStream(uri)?.use { stream ->
+                            var size = 0
+                            while (size < buffer.size) {
+                                val count = stream.read(buffer, size, buffer.size - size)
+                                if (count <= 0) break
+                                size += count
+                            }
+                            require(size in 1 until buffer.size)
+                            String(buffer, 0, size, Charsets.UTF_8)
+                        }
+                    } catch (_: Exception) {
+                        null
+                    } finally {
+                        buffer.fill(0)
+                    }
+                }
+            if (config == null) localError.value = "relay"
+            else dispatch("import_relay", "config" to config)
+        }
+    }
+
+    override fun onCleared() {
+        foreground(false)
+        io.post {
+            if (core != 0L) NativeBridge.destroy(core)
+            core = 0L
+            pendingSave = null
+            thread.quitSafely()
+        }
+    }
+}

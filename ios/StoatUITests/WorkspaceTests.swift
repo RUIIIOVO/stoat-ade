@@ -1,0 +1,71 @@
+import XCTest
+
+final class WorkspaceTests: XCTestCase {
+    private let app = XCUIApplication()
+    override func setUpWithError() throws {
+        continueAfterFailure = false
+        app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+    }
+
+    func testInitialPairingAndCameraFallback() {
+        let scan = app.buttons["pair.scan"]
+        XCTAssertTrue(scan.waitForExistence(timeout: 8))
+        XCTAssertGreaterThanOrEqual(scan.frame.height, 44)
+        scan.tap()
+        let cancel = app.buttons["scanner.cancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 4))
+        cancel.tap()
+        XCTAssertTrue(app.buttons["pair.manual"].waitForExistence(timeout: 4))
+    }
+
+    func testBackgroundAndManualPairing() {
+        XCTAssertTrue(app.buttons["pair.manual"].waitForExistence(timeout: 8))
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 8) ||
+            app.state == .runningBackgroundSuspended)
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 8))
+        let manual = app.buttons["pair.manual"]
+        XCTAssertTrue(manual.waitForExistence(timeout: 6))
+        XCTAssertTrue(manual.isHittable)
+        manual.tap()
+        let submit = app.buttons["pair.submit"]
+        XCTAssertTrue(submit.waitForExistence(timeout: 4))
+        XCTAssertFalse(submit.isEnabled)
+        let code = app.secureTextFields["pair.code"]
+        XCTAssertTrue(code.waitForExistence(timeout: 4))
+        code.tap()
+        code.typeText("not-a-pairing-code")
+        XCTAssertFalse(submit.isEnabled)
+        app.buttons["sheet.close"].tap()
+        XCTAssertTrue(app.buttons["pair.scan"].waitForExistence(timeout: 4))
+    }
+
+    func testSettingsAndRotation() {
+        let settings = app.buttons["workspace.settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 8))
+        settings.tap()
+        for section in ["general", "appearance", "terminal", "agents", "connection"] {
+            let category = app.buttons["settings." + section]
+            XCTAssertTrue(category.waitForExistence(timeout: 5))
+            category.tap()
+            XCTAssertTrue(app.staticTexts["settings.title." + section].waitForExistence(timeout: 5))
+            if section == "terminal" {
+                XCTAssertTrue(app.buttons["terminal.cursor"].waitForExistence(timeout: 4))
+                app.buttons["terminal.cursor"].tap()
+                let line = app.buttons["cursor.underline"]
+                XCTAssertTrue(line.waitForExistence(timeout: 4))
+                line.tap()
+                XCTAssertTrue(app.buttons["terminal.cursor"].waitForExistence(timeout: 3))
+            }
+            app.buttons["settings.back"].tap()
+        }
+        app.buttons["settings.back"].tap()
+        XCTAssertTrue(app.buttons["pair.scan"].waitForExistence(timeout: 5))
+        XCUIDevice.shared.orientation = .landscapeRight
+        defer { XCUIDevice.shared.orientation = .portrait }
+        XCTAssertTrue(settings.waitForExistence(timeout: 5))
+        XCTAssertTrue(settings.isHittable)
+    }
+}

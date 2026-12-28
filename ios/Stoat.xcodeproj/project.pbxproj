@@ -1,0 +1,718 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		01E845E42F9F96F4FC3675F9 /* ChatMarkdown.swift in Sources */ = {isa = PBXBuildFile; fileRef = 521FAC66AAE92D0CD1A71E99 /* ChatMarkdown.swift */; };
+		033E510CC784DC6C5588F2C5 /* WorkspaceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9635708BB55A6F20BFC0BA57 /* WorkspaceTests.swift */; };
+		05DB7BFB478EA16B2D594EF0 /* PreferencesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA35BB39DCFDC8F1CA44C6D5 /* PreferencesView.swift */; };
+		0D6232F406D2D21DA8EF0865 /* LICENSE-LobeHub.txt in Resources */ = {isa = PBXBuildFile; fileRef = B694F6206657F2860395C2CD /* LICENSE-LobeHub.txt */; };
+		14FC439B7C873C108B521236 /* ScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA91B351A43C5FAE068CA703 /* ScannerView.swift */; };
+		1803BD3B07BF1D050FBE9BF8 /* PaneMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C1B11169A7112845C915D9B /* PaneMenu.swift */; };
+		181F734EA3BB30BB8D67C376 /* PairingKey.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8ED18BD8F98298B05D419D12 /* PairingKey.swift */; };
+		1B8E02D89C9D4B527D652E63 /* ChatDocument.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79417DADF9D7426C7E195248 /* ChatDocument.swift */; };
+		1D1CA351F8234BB5C4586071 /* JetBrainsMono-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 2584A6E8477400E5E230E303 /* JetBrainsMono-Regular.ttf */; };
+		2581A66EBA1ABA989AD2D9A9 /* TerminalText.swift in Sources */ = {isa = PBXBuildFile; fileRef = A56BFFFEFF40F4B8A6D46CE9 /* TerminalText.swift */; };
+		3A278E6BECC302DCA4E69877 /* StoatApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C7D8BECC8A2B62F883384E5 /* StoatApp.swift */; };
+		3B2857E717A3E6F5C14A3CEF /* ChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA4F1137348EA25A1EF782DE /* ChatView.swift */; };
+		3EEE5E6BA6A16DF825A58D29 /* WorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 03553EBE9098B4AE52E8F6CF /* WorkspaceView.swift */; };
+		5B19A4AC2F3084C473C6B33A /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = C6830634AD1F106394CADAC3 /* Assets.xcassets */; };
+		626507043A30019A303A5782 /* RelayControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = D97EBABC896C5184C88FC374 /* RelayControl.swift */; };
+		6505E1AA54E8EB9061EFB9B9 /* TerminalView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2380408CFBE05A927800C769 /* TerminalView.swift */; };
+		65A5DBD19945A2A20353AB58 /* LinkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F71BDF111002D9FB8AF395B /* LinkTests.swift */; };
+		7064E0ADA7364D938E096D66 /* LICENSE-AgentsMD.txt in Resources */ = {isa = PBXBuildFile; fileRef = 481F113BC66CFBB987A8EFD4 /* LICENSE-AgentsMD.txt */; };
+		747E5441D327FF680FC16ECE /* LICENSE-JetBrainsMono.txt in Resources */ = {isa = PBXBuildFile; fileRef = A4404022968F79D08C469A59 /* LICENSE-JetBrainsMono.txt */; };
+		7576E531E224D2CEE244B6DA /* LICENSE-Kubai.txt in Resources */ = {isa = PBXBuildFile; fileRef = 22CF8ADFB8C710CE64EC58F4 /* LICENSE-Kubai.txt */; };
+		9C4F4637875F263AFCAC463B /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = F4D6401A062FD18A738381BD /* InfoPlist.strings */; };
+		9DE7FFFA8B89B944DAE274AB /* Spacing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02BE672B6580FB9405AEDED8 /* Spacing.swift */; };
+		9E4CF67704C51C1C3E4208D1 /* TerminalKeyboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AD2DB80D9D1AE1AE024A95E /* TerminalKeyboard.swift */; };
+		9F6E23FD91F72615CE5011B6 /* OpenWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD1C66074599706A17C960C1 /* OpenWorkspace.swift */; };
+		BA8F39C0D4D5605431A6B482 /* MobileStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04D943DE35B38F3F18380974 /* MobileStore.swift */; };
+		BC94B2341BCE12C62D85E6A9 /* LICENSE in Resources */ = {isa = PBXBuildFile; fileRef = 21E1FF211C49AA7545074E82 /* LICENSE */; };
+		C0DE9D2A645E6F980A11EC94 /* LICENSE-Pi.txt in Resources */ = {isa = PBXBuildFile; fileRef = 4BE2A57C6CD4CECC41732A11 /* LICENSE-Pi.txt */; };
+		C169407586DDDABB39C33D22 /* ConnectComputer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3CA4283B89E788B75D3E1005 /* ConnectComputer.swift */; };
+		C37E87E3A8A45BEA8EF0989F /* Sessions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37C9041971D6F8C059B5ED2C /* Sessions.swift */; };
+		F236B3A8638D0786307F6FC2 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = 44AED76F96DA71D3EBC7CDC2 /* Localizable.strings */; };
+		F27F0EE6B487C227D913BF7D /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5C79FE9E9CF2DF5B1082ACD /* Theme.swift */; };
+		FBA5CDD6286FDF033C1BB70E /* PlatformTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD81669B36AFF8571F2AFF88 /* PlatformTests.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		81EC500F7CBF89D963C7D9EC /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 582903FF2D9FDCA6134C1AF3 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = FF1ACB0B9103FB1A350424A1;
+			remoteInfo = Stoat;
+		};
+		9DF356322C3F058761FD8DDB /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 582903FF2D9FDCA6134C1AF3 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = FF1ACB0B9103FB1A350424A1;
+			remoteInfo = Stoat;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		02BE672B6580FB9405AEDED8 /* Spacing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Spacing.swift; sourceTree = "<group>"; };
+		03553EBE9098B4AE52E8F6CF /* WorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceView.swift; sourceTree = "<group>"; };
+		04D943DE35B38F3F18380974 /* MobileStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileStore.swift; sourceTree = "<group>"; };
+		0C7D8BECC8A2B62F883384E5 /* StoatApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoatApp.swift; sourceTree = "<group>"; };
+		208C630779859A8AE0866599 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		21E1FF211C49AA7545074E82 /* LICENSE */ = {isa = PBXFileReference; path = LICENSE; sourceTree = "<group>"; };
+		22CF8ADFB8C710CE64EC58F4 /* LICENSE-Kubai.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "LICENSE-Kubai.txt"; sourceTree = "<group>"; };
+		2380408CFBE05A927800C769 /* TerminalView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalView.swift; sourceTree = "<group>"; };
+		2584A6E8477400E5E230E303 /* JetBrainsMono-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "JetBrainsMono-Regular.ttf"; sourceTree = "<group>"; };
+		37C9041971D6F8C059B5ED2C /* Sessions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sessions.swift; sourceTree = "<group>"; };
+		3CA4283B89E788B75D3E1005 /* ConnectComputer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectComputer.swift; sourceTree = "<group>"; };
+		44AED76F96DA71D3EBC7CDC2 /* Localizable.strings */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = Localizable.strings; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
+		481F113BC66CFBB987A8EFD4 /* LICENSE-AgentsMD.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "LICENSE-AgentsMD.txt"; sourceTree = "<group>"; };
+		4BE2A57C6CD4CECC41732A11 /* LICENSE-Pi.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "LICENSE-Pi.txt"; sourceTree = "<group>"; };
+		521FAC66AAE92D0CD1A71E99 /* ChatMarkdown.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatMarkdown.swift; sourceTree = "<group>"; };
+		5F71BDF111002D9FB8AF395B /* LinkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkTests.swift; sourceTree = "<group>"; };
+		6C1B11169A7112845C915D9B /* PaneMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaneMenu.swift; sourceTree = "<group>"; };
+		79417DADF9D7426C7E195248 /* ChatDocument.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatDocument.swift; sourceTree = "<group>"; };
+		8AD2DB80D9D1AE1AE024A95E /* TerminalKeyboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalKeyboard.swift; sourceTree = "<group>"; };
+		8ED18BD8F98298B05D419D12 /* PairingKey.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingKey.swift; sourceTree = "<group>"; };
+		9635708BB55A6F20BFC0BA57 /* WorkspaceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceTests.swift; sourceTree = "<group>"; };
+		A4404022968F79D08C469A59 /* LICENSE-JetBrainsMono.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "LICENSE-JetBrainsMono.txt"; sourceTree = "<group>"; };
+		A56BFFFEFF40F4B8A6D46CE9 /* TerminalText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalText.swift; sourceTree = "<group>"; };
+		AD1C66074599706A17C960C1 /* OpenWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenWorkspace.swift; sourceTree = "<group>"; };
+		B694F6206657F2860395C2CD /* LICENSE-LobeHub.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "LICENSE-LobeHub.txt"; sourceTree = "<group>"; };
+		C32A442B2DFF57616386AA27 /* StoatTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = StoatTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		C5C79FE9E9CF2DF5B1082ACD /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
+		C6830634AD1F106394CADAC3 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		CA4F1137348EA25A1EF782DE /* ChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
+		CD81669B36AFF8571F2AFF88 /* PlatformTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlatformTests.swift; sourceTree = "<group>"; };
+		D97EBABC896C5184C88FC374 /* RelayControl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayControl.swift; sourceTree = "<group>"; };
+		DA91B351A43C5FAE068CA703 /* ScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScannerView.swift; sourceTree = "<group>"; };
+		E121A4FCF779762010B30E81 /* Stoat.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Stoat.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		EA35BB39DCFDC8F1CA44C6D5 /* PreferencesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreferencesView.swift; sourceTree = "<group>"; };
+		ED2E75C2B708E90F3EA3AB5A /* StoatUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = StoatUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		F4D6401A062FD18A738381BD /* InfoPlist.strings */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = InfoPlist.strings; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		289858C3C1A73100D94C1A57 /* Platform */ = {
+			isa = PBXGroup;
+			children = (
+				79417DADF9D7426C7E195248 /* ChatDocument.swift */,
+				04D943DE35B38F3F18380974 /* MobileStore.swift */,
+				8ED18BD8F98298B05D419D12 /* PairingKey.swift */,
+				D97EBABC896C5184C88FC374 /* RelayControl.swift */,
+				DA91B351A43C5FAE068CA703 /* ScannerView.swift */,
+				8AD2DB80D9D1AE1AE024A95E /* TerminalKeyboard.swift */,
+				A56BFFFEFF40F4B8A6D46CE9 /* TerminalText.swift */,
+			);
+			path = Platform;
+			sourceTree = "<group>";
+		};
+		2CC1766CE576173565593214 /* StoatUITests */ = {
+			isa = PBXGroup;
+			children = (
+				5F71BDF111002D9FB8AF395B /* LinkTests.swift */,
+				9635708BB55A6F20BFC0BA57 /* WorkspaceTests.swift */,
+			);
+			path = StoatUITests;
+			sourceTree = "<group>";
+		};
+		527B55132EDAF9DFE579315E /* Stoat */ = {
+			isa = PBXGroup;
+			children = (
+				208C630779859A8AE0866599 /* Info.plist */,
+				F4D6401A062FD18A738381BD /* InfoPlist.strings */,
+				44AED76F96DA71D3EBC7CDC2 /* Localizable.strings */,
+				0C7D8BECC8A2B62F883384E5 /* StoatApp.swift */,
+				289858C3C1A73100D94C1A57 /* Platform */,
+				B0CB3793D4CB2087CD1AA510 /* UI */,
+			);
+			path = Stoat;
+			sourceTree = "<group>";
+		};
+		820F3DE0E332B9D42752D170 = {
+			isa = PBXGroup;
+			children = (
+				9657A1340F5166DA51A0538B /* Generated */,
+				527B55132EDAF9DFE579315E /* Stoat */,
+				9FB3DAD2D8F2C3DD971AD766 /* stoat-ade */,
+				AC28D785B20ABCB12F68D957 /* StoatTests */,
+				2CC1766CE576173565593214 /* StoatUITests */,
+				8E005B3F78EB8D645D71BCD5 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		8E005B3F78EB8D645D71BCD5 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				E121A4FCF779762010B30E81 /* Stoat.app */,
+				C32A442B2DFF57616386AA27 /* StoatTests.xctest */,
+				ED2E75C2B708E90F3EA3AB5A /* StoatUITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		9657A1340F5166DA51A0538B /* Generated */ = {
+			isa = PBXGroup;
+			children = (
+				C6830634AD1F106394CADAC3 /* Assets.xcassets */,
+			);
+			path = Generated;
+			sourceTree = "<group>";
+		};
+		9FB3DAD2D8F2C3DD971AD766 /* stoat-ade */ = {
+			isa = PBXGroup;
+			children = (
+				21E1FF211C49AA7545074E82 /* LICENSE */,
+				CA63CA6E4D7520EAC6273F9E /* design */,
+			);
+			name = "stoat-ade";
+			path = ..;
+			sourceTree = "<group>";
+		};
+		AC28D785B20ABCB12F68D957 /* StoatTests */ = {
+			isa = PBXGroup;
+			children = (
+				CD81669B36AFF8571F2AFF88 /* PlatformTests.swift */,
+			);
+			path = StoatTests;
+			sourceTree = "<group>";
+		};
+		B0CB3793D4CB2087CD1AA510 /* UI */ = {
+			isa = PBXGroup;
+			children = (
+				521FAC66AAE92D0CD1A71E99 /* ChatMarkdown.swift */,
+				CA4F1137348EA25A1EF782DE /* ChatView.swift */,
+				3CA4283B89E788B75D3E1005 /* ConnectComputer.swift */,
+				AD1C66074599706A17C960C1 /* OpenWorkspace.swift */,
+				6C1B11169A7112845C915D9B /* PaneMenu.swift */,
+				EA35BB39DCFDC8F1CA44C6D5 /* PreferencesView.swift */,
+				37C9041971D6F8C059B5ED2C /* Sessions.swift */,
+				02BE672B6580FB9405AEDED8 /* Spacing.swift */,
+				2380408CFBE05A927800C769 /* TerminalView.swift */,
+				C5C79FE9E9CF2DF5B1082ACD /* Theme.swift */,
+				03553EBE9098B4AE52E8F6CF /* WorkspaceView.swift */,
+			);
+			path = UI;
+			sourceTree = "<group>";
+		};
+		CA63CA6E4D7520EAC6273F9E /* design */ = {
+			isa = PBXGroup;
+			children = (
+				F39BDF3F1C144C123F7EC10D /* assets */,
+			);
+			path = design;
+			sourceTree = "<group>";
+		};
+		F39BDF3F1C144C123F7EC10D /* assets */ = {
+			isa = PBXGroup;
+			children = (
+				2584A6E8477400E5E230E303 /* JetBrainsMono-Regular.ttf */,
+				481F113BC66CFBB987A8EFD4 /* LICENSE-AgentsMD.txt */,
+				A4404022968F79D08C469A59 /* LICENSE-JetBrainsMono.txt */,
+				22CF8ADFB8C710CE64EC58F4 /* LICENSE-Kubai.txt */,
+				B694F6206657F2860395C2CD /* LICENSE-LobeHub.txt */,
+				4BE2A57C6CD4CECC41732A11 /* LICENSE-Pi.txt */,
+			);
+			path = assets;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		1F67B809244C2A4F892C596C /* StoatUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B8F5549E8D3C2449DB2D1AAB /* Build configuration list for PBXNativeTarget "StoatUITests" */;
+			buildPhases = (
+				8E9B55229D81EB6FEA96AE62 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				1C284CFAEC64138BB246EA12 /* PBXTargetDependency */,
+			);
+			name = StoatUITests;
+			packageProductDependencies = (
+			);
+			productName = StoatUITests;
+			productReference = ED2E75C2B708E90F3EA3AB5A /* StoatUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		D6F06913621344D31018C21E /* StoatTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = DB485FF98E3720CAAF23462D /* Build configuration list for PBXNativeTarget "StoatTests" */;
+			buildPhases = (
+				D656D525E305A4B06C55DCEB /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				1776776FDC527E289816EBFD /* PBXTargetDependency */,
+			);
+			name = StoatTests;
+			packageProductDependencies = (
+			);
+			productName = StoatTests;
+			productReference = C32A442B2DFF57616386AA27 /* StoatTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		FF1ACB0B9103FB1A350424A1 /* Stoat */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 6BADCEDB37138B44AB7F2366 /* Build configuration list for PBXNativeTarget "Stoat" */;
+			buildPhases = (
+				A2207852CF7D71BF2FD4F723 /* Compile Stoat core and vector assets */,
+				AABA71D481DD5FDA011E05D3 /* Sources */,
+				25D533B156AA756745A18D58 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Stoat;
+			packageProductDependencies = (
+			);
+			productName = Stoat;
+			productReference = E121A4FCF779762010B30E81 /* Stoat.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		582903FF2D9FDCA6134C1AF3 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					1F67B809244C2A4F892C596C = {
+						ProvisioningStyle = Manual;
+						TestTargetID = FF1ACB0B9103FB1A350424A1;
+					};
+					D6F06913621344D31018C21E = {
+						ProvisioningStyle = Manual;
+					};
+					FF1ACB0B9103FB1A350424A1 = {
+						ProvisioningStyle = Manual;
+					};
+				};
+			};
+			buildConfigurationList = DA647CA2E91FE125B9B9748F /* Build configuration list for PBXProject "Stoat" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+				"zh-Hans",
+			);
+			mainGroup = 820F3DE0E332B9D42752D170;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 8E005B3F78EB8D645D71BCD5 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				FF1ACB0B9103FB1A350424A1 /* Stoat */,
+				D6F06913621344D31018C21E /* StoatTests */,
+				1F67B809244C2A4F892C596C /* StoatUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		25D533B156AA756745A18D58 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5B19A4AC2F3084C473C6B33A /* Assets.xcassets in Resources */,
+				9C4F4637875F263AFCAC463B /* InfoPlist.strings in Resources */,
+				1D1CA351F8234BB5C4586071 /* JetBrainsMono-Regular.ttf in Resources */,
+				BC94B2341BCE12C62D85E6A9 /* LICENSE in Resources */,
+				7064E0ADA7364D938E096D66 /* LICENSE-AgentsMD.txt in Resources */,
+				747E5441D327FF680FC16ECE /* LICENSE-JetBrainsMono.txt in Resources */,
+				7576E531E224D2CEE244B6DA /* LICENSE-Kubai.txt in Resources */,
+				0D6232F406D2D21DA8EF0865 /* LICENSE-LobeHub.txt in Resources */,
+				C0DE9D2A645E6F980A11EC94 /* LICENSE-Pi.txt in Resources */,
+				F236B3A8638D0786307F6FC2 /* Localizable.strings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		A2207852CF7D71BF2FD4F723 /* Compile Stoat core and vector assets */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Compile Stoat core and vector assets";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(SRCROOT)/../target/$(RUST_TRIPLE)/$(RUST_PROFILE)/libstoat_mobile.a",
+				"$(SRCROOT)/Generated/Assets.xcassets",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "\"$SRCROOT/Scripts/build.sh\"";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		8E9B55229D81EB6FEA96AE62 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				65A5DBD19945A2A20353AB58 /* LinkTests.swift in Sources */,
+				033E510CC784DC6C5588F2C5 /* WorkspaceTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AABA71D481DD5FDA011E05D3 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				1B8E02D89C9D4B527D652E63 /* ChatDocument.swift in Sources */,
+				01E845E42F9F96F4FC3675F9 /* ChatMarkdown.swift in Sources */,
+				3B2857E717A3E6F5C14A3CEF /* ChatView.swift in Sources */,
+				C169407586DDDABB39C33D22 /* ConnectComputer.swift in Sources */,
+				BA8F39C0D4D5605431A6B482 /* MobileStore.swift in Sources */,
+				9F6E23FD91F72615CE5011B6 /* OpenWorkspace.swift in Sources */,
+				181F734EA3BB30BB8D67C376 /* PairingKey.swift in Sources */,
+				1803BD3B07BF1D050FBE9BF8 /* PaneMenu.swift in Sources */,
+				05DB7BFB478EA16B2D594EF0 /* PreferencesView.swift in Sources */,
+				626507043A30019A303A5782 /* RelayControl.swift in Sources */,
+				14FC439B7C873C108B521236 /* ScannerView.swift in Sources */,
+				C37E87E3A8A45BEA8EF0989F /* Sessions.swift in Sources */,
+				9DE7FFFA8B89B944DAE274AB /* Spacing.swift in Sources */,
+				3A278E6BECC302DCA4E69877 /* StoatApp.swift in Sources */,
+				9E4CF67704C51C1C3E4208D1 /* TerminalKeyboard.swift in Sources */,
+				2581A66EBA1ABA989AD2D9A9 /* TerminalText.swift in Sources */,
+				6505E1AA54E8EB9061EFB9B9 /* TerminalView.swift in Sources */,
+				F27F0EE6B487C227D913BF7D /* Theme.swift in Sources */,
+				3EEE5E6BA6A16DF825A58D29 /* WorkspaceView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D656D525E305A4B06C55DCEB /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				FBA5CDD6286FDF033C1BB70E /* PlatformTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		1776776FDC527E289816EBFD /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = FF1ACB0B9103FB1A350424A1 /* Stoat */;
+			targetProxy = 9DF356322C3F058761FD8DDB /* PBXContainerItemProxy */;
+		};
+		1C284CFAEC64138BB246EA12 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = FF1ACB0B9103FB1A350424A1 /* Stoat */;
+			targetProxy = 81EC500F7CBF89D963C7D9EC /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		5480F8C02AA2F7CD942F88B6 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.ruiiiovo.stoat.uitests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Stoat;
+			};
+			name = Debug;
+		};
+		79DF28EF6BF89E3BD13025B5 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.ruiiiovo.stoat.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Stoat.app/Stoat";
+			};
+			name = Debug;
+		};
+		80AE6C8234AAE5BEE7EA36B4 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				"CODE_SIGN_IDENTITY[sdk=iphonesimulator*]" = "-";
+				CODE_SIGN_STYLE = Manual;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		863FAE9E10C28B71A04D295A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				ENABLE_DEBUG_DYLIB = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Stoat/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				OTHER_LDFLAGS = "$(inherited) \"$(SRCROOT)/../target/$(RUST_TRIPLE)/$(RUST_PROFILE)/libstoat_mobile.a\" -lc++ -lz -lresolv -framework Security -framework Network -framework SystemConfiguration";
+				PRODUCT_BUNDLE_IDENTIFIER = com.ruiiiovo.stoat;
+				RUST_PROFILE = debug;
+				"RUST_TRIPLE[sdk=iphoneos*]" = "aarch64-apple-ios";
+				"RUST_TRIPLE[sdk=iphonesimulator*]" = "aarch64-apple-ios-sim";
+				SDKROOT = iphoneos;
+				SWIFT_OBJC_BRIDGING_HEADER = "$(SRCROOT)/../crates/stoat-mobile/include/stoat_mobile.h";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		C668D4155800EDE32A34C8B2 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.ruiiiovo.stoat.uitests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Stoat;
+			};
+			name = Release;
+		};
+		CF1E9D3FECBCA207584BA72C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				ENABLE_DEBUG_DYLIB = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Stoat/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				OTHER_LDFLAGS = "$(inherited) \"$(SRCROOT)/../target/$(RUST_TRIPLE)/$(RUST_PROFILE)/libstoat_mobile.a\" -lc++ -lz -lresolv -framework Security -framework Network -framework SystemConfiguration";
+				PRODUCT_BUNDLE_IDENTIFIER = com.ruiiiovo.stoat;
+				RUST_PROFILE = release;
+				"RUST_TRIPLE[sdk=iphoneos*]" = "aarch64-apple-ios";
+				"RUST_TRIPLE[sdk=iphonesimulator*]" = "aarch64-apple-ios-sim";
+				SDKROOT = iphoneos;
+				SWIFT_OBJC_BRIDGING_HEADER = "$(SRCROOT)/../crates/stoat-mobile/include/stoat_mobile.h";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		E3F079059F2A632282644535 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.ruiiiovo.stoat.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Stoat.app/Stoat";
+			};
+			name = Release;
+		};
+		F3C56706A95650837FB3C471 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				"CODE_SIGN_IDENTITY[sdk=iphonesimulator*]" = "-";
+				CODE_SIGN_STYLE = Manual;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		6BADCEDB37138B44AB7F2366 /* Build configuration list for PBXNativeTarget "Stoat" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				863FAE9E10C28B71A04D295A /* Debug */,
+				CF1E9D3FECBCA207584BA72C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		B8F5549E8D3C2449DB2D1AAB /* Build configuration list for PBXNativeTarget "StoatUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				5480F8C02AA2F7CD942F88B6 /* Debug */,
+				C668D4155800EDE32A34C8B2 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		DA647CA2E91FE125B9B9748F /* Build configuration list for PBXProject "Stoat" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				80AE6C8234AAE5BEE7EA36B4 /* Debug */,
+				F3C56706A95650837FB3C471 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		DB485FF98E3720CAAF23462D /* Build configuration list for PBXNativeTarget "StoatTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				79DF28EF6BF89E3BD13025B5 /* Debug */,
+				E3F079059F2A632282644535 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 582903FF2D9FDCA6134C1AF3 /* Project object */;
+}

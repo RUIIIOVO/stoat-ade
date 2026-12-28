@@ -1,0 +1,305 @@
+package dev.stoat.mobile
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+internal val LocalWindowHeight = compositionLocalOf { 800.dp }
+
+internal enum class Page {
+    Home,
+    Scan,
+    Sessions,
+    Search,
+    Recipients,
+    Settings,
+    General,
+    Appearance,
+    Agents,
+    Terminal,
+    Connection,
+}
+
+internal enum class Popup {
+    None,
+    Create,
+    NewTab,
+    Split,
+    Menu,
+    Rename,
+    Close,
+    Attach,
+    Forget,
+}
+
+@Composable
+internal fun StoatScreen(w: Workspace, controller: MobileController, issue: String) {
+    var page by rememberSaveable { mutableStateOf(Page.Home) }
+    var popup by remember(w.active) { mutableStateOf(Popup.None) }
+    var source by rememberSaveable { mutableStateOf("") }
+    var location by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val settings =
+        page in
+            setOf(
+                Page.Settings,
+                Page.General,
+                Page.Appearance,
+                Page.Terminal,
+                Page.Connection,
+                Page.Agents,
+            )
+    val paired = w.connection == "offline" || w.connected
+    val back: () -> Unit = {
+        page =
+            when (page) {
+                Page.General,
+                Page.Appearance,
+                Page.Terminal,
+                Page.Agents,
+                Page.Connection -> Page.Settings
+                else -> Page.Home
+            }
+    }
+    var initialNavigation by rememberSaveable { mutableStateOf(true) }
+    LaunchedEffect(w.connected, w.active, w.sessions.isNotEmpty()) {
+        if (w.connected && w.sessions.isNotEmpty() && initialNavigation) {
+            initialNavigation = false
+            if (!w.prefs.restore && w.active.isEmpty() && page == Page.Home) page = Page.Sessions
+        }
+    }
+    val create: (Pair<String, String>?) -> Unit = { selected ->
+        val active = w.current
+        val default = active?.let { w.defaultAgent(it.host) }
+        if (
+            selected == null && active?.online == true && default != null && w.connected && !w.busy
+        ) {
+            controller.pane(
+                w,
+                "open",
+                "kind" to default,
+                "host" to active.host,
+                "cwd" to active.cwd,
+                "terminal" to w.prefs.startTerminal,
+            )
+            page = Page.Home
+        } else {
+            location = selected
+            popup =
+                if (selected != null && selected.second.isNotBlank()) Popup.NewTab else Popup.Create
+        }
+    }
+    BackHandler(page != Page.Home && popup == Popup.None, back)
+    LaunchedEffect(w.active) { if (page == Page.Recipients && source != w.active) page = Page.Home }
+    LaunchedEffect(w.connection) {
+        if (w.connection == "revoked" || w.connection == "unpaired") {
+            if (!settings) page = Page.Home
+            popup = Popup.None
+        }
+    }
+    LaunchedEffect(w.confirmClose) {
+        if (w.confirmClose.isNotEmpty() && w.confirmClose == w.active) popup = Popup.Close
+    }
+    BoxWithConstraints(
+        Modifier.fillMaxSize()
+            .background(if (page == Page.Sessions) colors.panel else colors.canvas)
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .imePadding()
+    ) {
+        CompositionLocalProvider(LocalWindowHeight provides maxHeight) {
+            Column(Modifier.fillMaxSize()) {
+                when {
+                    settings ->
+                        Settings(page, w, controller, { page = it }, back) { popup = Popup.Forget }
+                    page == Page.Scan ->
+                        Scanner(back) { code ->
+                            page = Page.Home
+                            controller.pair(code)
+                        }
+                    !paired ->
+                        Pairing(w, controller, { page = Page.Settings }, { page = Page.Scan })
+                    page == Page.Sessions -> Sessions(w, controller, { page = it }, create)
+                    page == Page.Search || page == Page.Recipients ->
+                        Picker(w, controller, page == Page.Recipients, back)
+                    else -> Home(w, controller, { page = it }, { popup = it }, { create(null) })
+                }
+            }
+        }
+    }
+    val close = { popup = Popup.None }
+    when (popup) {
+        Popup.None -> Unit
+        Popup.Menu ->
+            Sheet(close) {
+                val session = w.current
+                if (session != null) {
+                    ActionRow(t("重命名", "Rename"), R.drawable.ic_pencil) { popup = Popup.Rename }
+                    ActionRow(t("关闭窗格", "Close pane"), R.drawable.ic_x, destructive = true) {
+                        if (w.draft.isNotBlank() || (w.prefs.confirm && session.status in setOf("waiting", "running")))
+                            popup = Popup.Close
+                        else {
+                            controller.pane(w, "close", "confirmed" to false)
+                            close()
+                        }
+                    }
+                }
+            }
+        Popup.Attach ->
+            Sheet(close) {
+                ActionRow(t("发送给智能体", "Send to agent"), R.drawable.ic_at_sign) {
+                    close()
+                    source = w.active
+                    page = Page.Recipients
+                }
+            }
+        Popup.Split ->
+            ProgramSheet(w, w.current?.host.orEmpty(), true, close) { kind, axis ->
+                controller.pane(w, "split", "kind" to kind, "axis" to axis)
+                close()
+            }
+        Popup.NewTab ->
+            location?.let { (host, path) ->
+                ProgramSheet(w, host, false, close) { kind, _ ->
+                    controller.dispatch(
+                        "open",
+                        "kind" to kind,
+                        "host" to host,
+                        "cwd" to path,
+                        "terminal" to (w.prefs.startTerminal || kind == "terminal"),
+                    )
+                    page = Page.Home
+                    close()
+                }
+            }
+        Popup.Create ->
+            NewSession(w, location, close) { kind, host, path, terminal ->
+                controller.dispatch(
+                    "open",
+                    "kind" to kind,
+                    "host" to host,
+                    "cwd" to path,
+                    "terminal" to terminal,
+                )
+                page = Page.Home
+                close()
+            }
+        Popup.Rename ->
+            RenameSession(w, close) { name ->
+                controller.pane(w, "rename", "title" to name)
+                close()
+            }
+        Popup.Forget,
+        Popup.Close -> {
+            val forget = popup == Popup.Forget
+            val name = w.current?.let { it.label + w.suffix(it) }.orEmpty()
+            val draft = w.draft.isNotBlank()
+            val task = !draft || w.current?.status in setOf("waiting", "running")
+            val title = if (forget) t("解除配对？", "Remove this pairing?") else t("关闭「$name」？", "Close “$name”?")
+            val message = when {
+                forget -> t(
+                    "移除本机保存的配对凭证。电脑上的任务会继续运行。",
+                    "This removes the pairing from this device. Tasks on the computer will keep running.",
+                )
+                draft && task -> t("关闭会停止当前任务，未发送的草稿也会丢失。", "Closing will stop the task and discard your unsent draft.")
+                draft -> t("还有一条消息未发送，关闭后草稿将丢失。", "Your unsent draft will be discarded.")
+                else -> t("关闭会停止电脑上的当前任务。", "Closing will stop the current task on your computer.")
+            }
+            val action = when {
+                forget -> t("解除配对", "Remove")
+                task -> t("停止并关闭", "Stop and close")
+                else -> t("丢弃并关闭", "Discard and close")
+            }
+            AlertDialog(
+                onDismissRequest = close,
+                title = { Text(title, fontSize = 18.sp) },
+                text = { Text(message) },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            if (forget) controller.dispatch("forget")
+                            else controller.pane(w, "close", "confirmed" to true)
+                            if (forget) page = Page.Home
+                            close()
+                        }
+                    ) {
+                        Text(
+                            action,
+                            color = colors.error,
+                        )
+                    }
+                },
+                dismissButton = { TextButton(onClick = close) { Text(t("取消", "Cancel")) } },
+            )
+        }
+    }
+    val error =
+        when (issue) {
+            "save" -> t("无法安全保存配对信息，请重试。", "Couldn't store the pairing securely. Try again.")
+            "read" ->
+                t("无法读取配对信息。请先解锁手机再重试。", "Couldn't read the pairing. Unlock this phone and retry.")
+            "erase" -> t("无法移除配对信息，请重试。", "Couldn't remove pairing data. Try again.")
+            "core" -> t("无法读取工作区，请重启应用。", "The workspace could not load. Restart the app.")
+            "relay" ->
+                t(
+                    "无法读取中继配置。请选择有效的 JSON 文件。",
+                    "Could not read relay settings. Choose a valid JSON file.",
+                )
+            "code" ->
+                t("无法识别配对码。请从电脑上获取新的配对码。", "Invalid pairing code. Get a new code on the computer.")
+            else -> w.error
+        }
+    if (w.connection == "relay_confirmation" && error.isBlank()) {
+        RelayConfirmation(w, controller)
+    }
+    var reset by remember(issue) { mutableStateOf(false) }
+    if (reset) {
+        AlertDialog(
+            onDismissRequest = { reset = false },
+            title = { Text(t("移除失效凭据？", "Remove unusable credential?"), fontSize = 18.sp) },
+            text = {
+                Text(
+                    t(
+                        "本机配对信息和草稿会被删除。需要再次扫描电脑上的配对码。",
+                        "This removes the local pairing and drafts. Scan a new code on your computer to pair again.",
+                    )
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        reset = false
+                        controller.resetCredential()
+                    }
+                ) {
+                    Text(t("移除", "Remove"), color = colors.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = { reset = false }) { Text(t("取消", "Cancel")) } },
+        )
+    } else if (error.isNotBlank()) {
+        AlertDialog(
+            onDismissRequest = controller::dismissIssue,
+            text = { Text(error) },
+            dismissButton = {
+                if (issue == "read") {
+                    TextButton(onClick = { reset = true }) {
+                        Text(t("移除失效凭据", "Remove unusable credential"), color = colors.error)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = controller::dismissIssue) {
+                    Text(
+                        if (issue in setOf("save", "read", "erase")) t("重试", "Retry")
+                        else t("知道了", "OK")
+                    )
+                }
+            },
+        )
+    }
+}

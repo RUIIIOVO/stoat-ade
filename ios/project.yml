@@ -1,0 +1,85 @@
+name: Stoat
+options:
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+  developmentLanguage: en
+  xcodeVersion: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+    ARCHS: arm64
+    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.1.0"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    GENERATE_INFOPLIST_FILE: YES
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY[sdk=iphonesimulator*]: "-"
+targets:
+  Stoat:
+    type: application
+    platform: iOS
+    sources:
+      - path: Stoat
+      - path: Generated/Assets.xcassets
+      - path: ../design/assets/JetBrainsMono-Regular.ttf
+      - path: ../design/assets
+        includes:
+          - LICENSE-*.txt
+      - path: ../LICENSE
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ruiiiovo.stoat
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Stoat/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_OBJC_BRIDGING_HEADER: $(SRCROOT)/../crates/stoat-mobile/include/stoat_mobile.h
+        RUST_TRIPLE[sdk=iphonesimulator*]: aarch64-apple-ios-sim
+        RUST_TRIPLE[sdk=iphoneos*]: aarch64-apple-ios
+        ENABLE_DEBUG_DYLIB: NO
+        OTHER_LDFLAGS: '$(inherited) "$(SRCROOT)/../target/$(RUST_TRIPLE)/$(RUST_PROFILE)/libstoat_mobile.a" -lc++ -lz -lresolv -framework Security -framework Network -framework SystemConfiguration'
+      configs:
+        Debug:
+          RUST_PROFILE: debug
+        Release:
+          RUST_PROFILE: release
+    preBuildScripts:
+      - name: Compile Stoat core and vector assets
+        script: '"$SRCROOT/Scripts/build.sh"'
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - $(SRCROOT)/../target/$(RUST_TRIPLE)/$(RUST_PROFILE)/libstoat_mobile.a
+          - $(SRCROOT)/Generated/Assets.xcassets
+  StoatTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [StoatTests]
+    dependencies:
+      - target: Stoat
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ruiiiovo.stoat.tests
+  StoatUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [StoatUITests]
+    dependencies:
+      - target: Stoat
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ruiiiovo.stoat.uitests
+        TEST_TARGET_NAME: Stoat
+schemes:
+  Stoat:
+    build:
+      targets:
+        Stoat: all
+    test:
+      gatherCoverageData: false
+      targets:
+        - StoatTests
+        - StoatUITests
