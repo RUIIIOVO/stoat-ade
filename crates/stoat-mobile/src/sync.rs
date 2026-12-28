@@ -209,6 +209,16 @@ impl Mobile {
             self.changed();
             return;
         }
+        if let Some((ticket, intent)) = engine.pending_checkpoint() {
+            // Each upload, even a retry at the same revision, needs its own
+            // durable receipt. A subsequent wake rechecks visibility and edits.
+            self.local.sync = Some(intent.clone());
+            let saved = self.store.checkpoint(&self.local);
+            self.sync.save_failed = !saved;
+            engine.finish_checkpoint(ticket, saved);
+            self.changed();
+            return;
+        }
         let save = self.local.sync.as_ref() != engine.record();
         if save {
             self.local.sync = engine.record().cloned();

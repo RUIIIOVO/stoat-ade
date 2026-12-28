@@ -352,8 +352,13 @@ impl Plan {
         }
     }
 
-    pub fn preserves_keys(&self) -> bool {
+    /// An archive without this platform keeps the current cloud group intact.
+    /// That need not mean the group is out of sync with this device.
+    pub fn unresolved_keys(&self) -> bool {
         self.preserve_keys
+            && self.head.as_ref().is_none_or(|head| {
+                self.device.project(&head.prefs).shortcuts != self.local.shortcuts
+            })
     }
 
     pub fn candidate(&self) -> Preferences {

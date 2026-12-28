@@ -72,6 +72,15 @@ impl Local {
         });
     }
     fn pump(&mut self) -> Option<Action> {
+        let action = self.poll_once();
+        if let Some((id, _)) = self.engine.pending_checkpoint() {
+            assert!(action.is_none());
+            assert!(self.engine.finish_checkpoint(id, true));
+            return self.poll_once();
+        }
+        action
+    }
+    fn poll_once(&mut self) -> Option<Action> {
         let mut next = None;
         let mut updated = None;
         self.engine.advance(
@@ -684,4 +693,204 @@ fn stale_restore_never_becomes_a_regular_upload() {
     assert!(app.engine.next_wake().is_none());
     assert_eq!(app.prefs.language, "auto");
     assert_eq!(app.engine.view().revision, Some(1));
+}
+
+#[test]
+fn restore_without_keys_preserves_an_equal_live_platform_baseline() {
+    let mut app = Local::new(desktop());
+    change(&mut app.prefs, OS, "close", key("A"));
+    app.checkpoint();
+    let mut head = app.prefs.clone();
+    let other = if OS == "linux" { "windows" } else { "linux" };
+    change(&mut head, other, "new", key("P"));
+    let mut history = defaults();
+    history.theme = "dark".into();
+    assert!(app.engine.queue_restore(history, 2, 4));
+    app.pump();
+    app.get(4, head.clone());
+    app.confirm();
+    let Some(Action::Restore { preferences, .. }) = app.get(4, head.clone()) else {
+        panic!("missing restore");
+    };
+    assert_eq!(preferences.shortcuts, head.shortcuts);
+    app.ack(5);
+    assert_eq!(app.status(), Status::Synced);
+    assert!(!app.engine.view().pending_local);
+    assert_eq!(
+        app.engine.baseline().unwrap().prefs.shortcuts,
+        app.prefs.shortcuts
+    );
+    assert_eq!(app.prefs.theme, "dark");
+
+    // The next edit must compare against the preserved, agreed key group.
+    change(&mut app.prefs, OS, "close", key("B"));
+    app.request();
+    let Some(Action::Upload(next, 5)) = app.get(5, preferences) else {
+        panic!("the agreed shortcuts lost their baseline");
+    };
+    assert_eq!(next.shortcuts[OS]["close"], key("B"));
+    assert_eq!(next.shortcuts[other]["new"], key("P"));
+}
+
+#[test]
+fn restart_during_upload_must_not_overwrite_the_last_edit() {
+    let mut app = Local::new(Device::mobile());
+    app.checkpoint();
+    assert!(app.engine.set_automatic(true));
+    assert!(matches!(app.pump(), Some(Action::Download)));
+    app.get(1, defaults());
+    app.prefs.theme = "dark".into();
+    app.pump();
+    app.now += DEBOUNCE;
+    assert!(matches!(app.pump(), Some(Action::Download)));
+    let Some(Action::Upload(sent, 1)) = app.get(1, defaults()) else {
+        panic!("missing upload");
+    };
+    assert_eq!(sent.theme, "dark");
+    // The server accepted the write, but we exited before seeing its reply.
+    app.prefs.theme = "auto".into();
+    app.pump();
+    let bytes = serde_json::to_vec(&(app.engine.record(), &app.prefs)).unwrap();
+    let (record, prefs) = serde_json::from_slice(&bytes).unwrap();
+    app.engine = Engine::new(Device::mobile(), record);
+    app.prefs = prefs;
+    app.engine.bind("person1");
+    assert!(matches!(app.pump(), Some(Action::Download)));
+    assert!(app.get(2, sent).is_none());
+    assert_eq!(app.prefs.theme, "auto");
+    assert_eq!(app.applied, 0);
+    assert_eq!(app.engine.review().unwrap().reason, Reason::Changed);
+}
+
+fn before_write(app: &mut Local, result: Result<Reply, Error>, expected: u64) -> u64 {
+    app.tx.take().unwrap().send(result).unwrap();
+    assert!(app.poll_once().is_none());
+    assert!(app.poll_once().is_none());
+    assert_eq!(app.engine.next_wake(), None);
+    let (id, record) = app.engine.pending_checkpoint().unwrap();
+    let bytes = serde_json::to_vec(record).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Record>(&bytes)
+            .unwrap()
+            .pending_revision,
+        Some(expected)
+    );
+    assert!(app.tx.is_none());
+    id
+}
+
+#[test]
+fn create_requires_a_new_successful_storage_receipt_even_without_a_baseline() {
+    let mut app = Local::new(Device::mobile());
+    app.request();
+    app.reply(Err(Error::Missing));
+    app.confirm();
+    let id = before_write(&mut app, Err(Error::Missing), 1);
+    assert!(app.engine.finish_checkpoint(id, false));
+    assert_eq!(app.status(), Status::ApplyFailed);
+    assert!(!app.engine.finish_checkpoint(id, true));
+    assert!(app.pump().is_none());
+    assert!(app.engine.baseline().is_none());
+
+    app.request();
+    app.reply(Err(Error::Missing));
+    app.confirm();
+    let retry = before_write(&mut app, Err(Error::Missing), 1);
+    assert!(!app.engine.finish_checkpoint(id, true));
+    assert!(app.poll_once().is_none());
+    assert!(app.engine.finish_checkpoint(retry, true));
+    assert!(!app.engine.finish_checkpoint(retry, true));
+    assert_eq!(app.engine.next_wake(), Some(Duration::ZERO));
+    assert!(matches!(app.poll_once(), Some(Action::Create(_))));
+    assert!(app.engine.pending_revision().is_some());
+    app.ack(1);
+    assert_eq!(app.engine.pending_revision(), None);
+    let bytes = serde_json::to_string(app.engine.record().unwrap()).unwrap();
+    // A settled record still has the original schema.
+    assert!(!bytes.contains("pending_revision"));
+    let clean: Record = serde_json::from_str(&bytes).unwrap();
+    assert_eq!(clean.base.unwrap().revision, 1);
+}
+
+#[test]
+fn restore_checkpoint_never_releases_a_superseded_write() {
+    for event in ["edit", "suspend", "switch", "logout", "cancel"] {
+        let mut app = Local::new(Device::mobile());
+        app.checkpoint();
+        let mut archive = defaults();
+        archive.language = "en".into();
+        assert!(app.engine.queue_restore(archive, 1, 2));
+        app.pump();
+        app.get(2, defaults());
+        app.confirm();
+        let id = before_write(
+            &mut app,
+            Ok(Reply {
+                revision: 2,
+                preferences: Some(defaults()),
+            }),
+            3,
+        );
+        match event {
+            "edit" => {
+                app.prefs.language = "zh".into();
+            }
+            "suspend" => {
+                app.online = false;
+            }
+            "switch" => {
+                app.engine.bind("person2");
+            }
+            "logout" => app.engine.clear(),
+            "cancel" => app.engine.cancel(),
+            _ => unreachable!(),
+        }
+        if event == "edit" || event == "suspend" {
+            // The receipt raced a local edit or a foreground transition.
+            assert!(app.engine.finish_checkpoint(id, true));
+        }
+        assert!(app.poll_once().is_none());
+        assert!(!app.engine.finish_checkpoint(id, true));
+        assert!(app.engine.pending_checkpoint().is_none());
+        assert_eq!(app.applied, 0);
+        if event == "switch" || event == "logout" {
+            assert!(app.engine.pending_revision().is_none());
+        }
+    }
+}
+
+#[test]
+fn a_get_before_a_late_put_cannot_drop_the_restart_guard() {
+    let mut app = Local::new(Device::mobile());
+    app.checkpoint();
+    app.prefs.chat_size = 21;
+    app.request();
+    let id = before_write(
+        &mut app,
+        Ok(Reply {
+            revision: 1,
+            preferences: Some(defaults()),
+        }),
+        2,
+    );
+    let saved = serde_json::to_vec(app.engine.pending_checkpoint().unwrap().1).unwrap();
+    assert!(app.engine.finish_checkpoint(id, true));
+    let Some(Action::Upload(sent, 1)) = app.poll_once() else {
+        panic!("missing upload")
+    };
+    app.prefs = defaults();
+    app.engine = Engine::new(Device::mobile(), serde_json::from_slice(&saved).unwrap());
+    app.engine.bind("person1");
+    app.request();
+    // This GET saw the old head while the upload was still in flight.
+    assert!(app.get(1, defaults()).is_none());
+    assert_eq!(app.engine.pending_revision(), Some(2));
+    app.request();
+    assert!(app.get(2, sent.clone()).is_none());
+    assert_eq!(app.engine.review().unwrap().reason, Reason::Changed);
+    assert_eq!(app.applied, 0);
+    app.confirm();
+    assert!(app.get(2, sent.clone()).is_none());
+    assert_eq!(app.engine.pending_revision(), None);
+    assert_eq!(app.prefs, sent);
 }
