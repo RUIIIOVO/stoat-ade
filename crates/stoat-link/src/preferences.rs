@@ -195,6 +195,8 @@ impl Binding {
 
 impl Preferences {
     pub const LIMIT: usize = 16384;
+    pub const CHAT_SIZES: std::ops::RangeInclusive<u8> = 12..=24;
+    pub const TERMINAL_SIZES: std::ops::RangeInclusive<u8> = 10..=22;
 
     pub fn parse(bytes: &[u8]) -> Option<Self> {
         if bytes.len() > Self::LIMIT
@@ -218,8 +220,8 @@ impl Preferences {
             && matches!(self.theme.as_str(), "auto" | "light" | "dark")
             && matches!(self.cursor.as_str(), "bar" | "block" | "underline")
             && matches!(self.line_height, 1.25 | 1.5 | 1.75)
-            && (12..=24).contains(&self.chat_size)
-            && (10..=22).contains(&self.terminal_size)
+            && Self::CHAT_SIZES.contains(&self.chat_size)
+            && Self::TERMINAL_SIZES.contains(&self.terminal_size)
     }
     pub fn json(&self) -> String {
         serde_json::to_string_pretty(self).expect("preferences are JSON primitives")

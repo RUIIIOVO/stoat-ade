@@ -1288,8 +1288,12 @@ impl Mobile {
                 if ![1.25, 1.5, 1.75].contains(&prefs.line_height) {
                     prefs.line_height = 1.5;
                 }
-                prefs.chat_size = prefs.chat_size.clamp(12, 24);
-                prefs.terminal_size = prefs.terminal_size.clamp(10, 22);
+                let chat = stoat_link::preferences::Preferences::CHAT_SIZES;
+                let terminal = stoat_link::preferences::Preferences::TERMINAL_SIZES;
+                prefs.chat_size = prefs.chat_size.clamp(*chat.start(), *chat.end());
+                prefs.terminal_size = prefs
+                    .terminal_size
+                    .clamp(*terminal.start(), *terminal.end());
                 prefs.default_agents.retain(|host, agent| {
                     self.data
                         .hosts

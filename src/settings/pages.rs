@@ -5,6 +5,7 @@ use crate::{
     visual::{icon, palette},
 };
 use egui::{Align2, Color32, CornerRadius, FontId, Rect, Shape, StrokeKind, Ui, pos2, vec2};
+use stoat_link::preferences::Preferences;
 
 pub(super) fn general(ui: &mut Ui, s: &mut Settings) {
     group(ui, s.t("界面", "Interface"), |ui| {
@@ -169,7 +170,14 @@ pub(super) fn appearance(ui: &mut Ui, s: &mut Settings) {
     group(ui, s.t("文字", "Text"), |ui| {
         let rect = row(ui, s.t("对话字号", "Conversation size"), true);
         let zh = s.zh();
-        stepper(ui, rect, "chat-size", &mut s.chat_size, zh);
+        stepper(
+            ui,
+            rect,
+            "chat-size",
+            &mut s.chat_size,
+            Preferences::CHAT_SIZES,
+            zh,
+        );
     });
 }
 
@@ -278,7 +286,14 @@ pub(super) fn terminal(ui: &mut Ui, s: &mut Settings) {
         );
         let rect = row(ui, s.t("字号", "Size"), false);
         let zh = s.zh();
-        stepper(ui, rect, "terminal-size", &mut s.terminal_size, zh);
+        stepper(
+            ui,
+            rect,
+            "terminal-size",
+            &mut s.terminal_size,
+            Preferences::TERMINAL_SIZES,
+            zh,
+        );
         let rect = row(ui, s.t("行高", "Line height"), false);
         choose(
             ui,
@@ -389,5 +404,48 @@ mod tests {
         assert!(!s.restore);
         assert!(!s.confirm);
         assert_eq!(s.language, Language::Chinese);
+    }
+
+    #[test]
+    fn imported_sizes_remain_editable_through_the_full_v1_range() {
+        let mut s = Settings {
+            chat_size: 23.,
+            terminal_size: 11.,
+            ..Default::default()
+        };
+        for (render, x, y) in [
+            (appearance as fn(&mut Ui, &mut Settings), 608., 224.),
+            (terminal, 496., 112.),
+        ] {
+            let ctx = egui::Context::default();
+            let pos = pos2(x, y);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            for events in [
+                vec![],
+                vec![egui::Event::PointerMoved(pos), button(true), button(false)],
+            ] {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        events,
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(640., 600.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.;
+                                render(ui, &mut s);
+                            });
+                    },
+                );
+            }
+        }
+        assert_eq!((s.chat_size, s.terminal_size), (24., 10.));
     }
 }

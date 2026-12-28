@@ -580,7 +580,16 @@ pub(super) fn toggle(ui: &mut Ui, row: Rect, id: &str, label: &str, value: &mut 
         .circle_filled(switch.center() + vec2(16. * amount - 8., 0.), 8., p.canvas);
 }
 
-pub(super) fn stepper(ui: &mut Ui, row: Rect, id: &str, value: &mut f32, zh: bool) {
+pub(super) fn stepper(
+    ui: &mut Ui,
+    row: Rect,
+    id: &str,
+    value: &mut f32,
+    sizes: std::ops::RangeInclusive<u8>,
+    zh: bool,
+) {
+    let min = f32::from(*sizes.start());
+    let max = f32::from(*sizes.end());
     let p = palette(ui.ctx());
     let rect = right_box(row, sp::SETTINGS_FIELD);
     field(ui, rect, 0.);
@@ -590,11 +599,11 @@ pub(super) fn stepper(ui: &mut Ui, row: Rect, id: &str, value: &mut f32, zh: boo
         (id, "-"),
         "minus",
         if zh { "减小" } else { "Decrease" },
-        *value > 12.,
+        *value > min,
     )
     .clicked()
     {
-        *value = (*value - 1.).max(12.);
+        *value = (*value - 1.).max(min);
     }
     if icon_button(
         ui,
@@ -602,11 +611,11 @@ pub(super) fn stepper(ui: &mut Ui, row: Rect, id: &str, value: &mut f32, zh: boo
         (id, "+"),
         "plus",
         if zh { "增大" } else { "Increase" },
-        *value < 18.,
+        *value < max,
     )
     .clicked()
     {
-        *value = (*value + 1.).min(18.);
+        *value = (*value + 1.).min(max);
     }
     text(
         ui,
