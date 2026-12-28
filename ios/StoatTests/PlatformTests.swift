@@ -1,9 +1,56 @@
 import CoreImage
 import CoreText
+import SwiftUI
 import XCTest
 @testable import Stoat
 
 final class PlatformTests: XCTestCase {
+    func testForegroundWakeupIsEventDrivenWithoutPairing() {
+        var state = MobileState()
+        XCTAssertNil(state.nextDelay(now: 100))
+        state.cloud = SyncState(epoch: 2, status: "changed", automatic: true, pendingLocal: true, wakeMs: 3000)
+        XCTAssertEqual(state.nextDelay(now: 100), .seconds(3))
+        state.cloud?.wakeMs = 150
+        XCTAssertEqual(state.nextDelay(now: 100), .milliseconds(150))
+        state.connection = "connected"
+        state.terminal = true
+        XCTAssertEqual(state.nextDelay(now: 100), .milliseconds(120))
+    }
+
+    @MainActor
+    func testReviewInCompactWidthAndHistoryPolicy() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let snapshot = Data("""
+        {"epoch":4,"status":"review","automatic":false,"pending_local":true,"revision":3,
+         "review":{"id":41,"reason":"conflict","revision":4,"can_confirm":false,"cloud_changes":[],
+                   "changes":[{"field":"theme","title":"Theme","local":"Light","cloud":"Dark",
+                               "choice":null,"conflict":true}]}}
+        """.utf8)
+        let sync = try decoder.decode(SyncState.self, from: snapshot)
+        let review = try XCTUnwrap(sync.review)
+        XCTAssertTrue(sync.blocksFile)
+        XCTAssertTrue(review.changes[0].conflict)
+        XCTAssertFalse(review.canConfirm)
+        XCTAssertNil(review.changes[0].choice)
+        let content = ReviewContent(review: review, prefs: MobilePreferences(language: "en")) { _, _ in
+            XCTFail("Rendering a review must not send a decision")
+        }
+        let host = UIHostingController(rootView: VStack { content }.frame(width: 288))
+        let size = host.sizeThatFits(in: CGSize(width: 288, height: 720))
+        XCTAssertEqual(size.width, 288, accuracy: 1)
+        XCTAssertGreaterThan(size.height, 100)
+        let list = Data("""
+        {"epoch":4,"status":"idle","automatic":false,"pending_local":false,
+         "history":{"status":"ready","id":42,"enabled":false,"current_revision":3,"versions":[]}}
+        """.utf8)
+        let catalog = try decoder.decode(SyncState.self, from: list)
+        XCTAssertTrue(catalog.blocksFile)
+        XCTAssertEqual(catalog.history?.enabled, false)
+        XCTAssertEqual(catalog.history?.currentRevision, 3)
+        XCTAssertEqual(catalog.history?.versions, [])
+    }
+
     func testKeychainUsesIndependentRecordsAndReplacesExistingValues() throws {
         let id = UUID().uuidString
         let record = DeviceCredential(service: .pairing, account: id)

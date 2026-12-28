@@ -1,19 +1,76 @@
-//! Explicit sync jobs run independently of the paired terminal connection.
+//! Native controls drive a single, account-scoped foreground sync engine.
+//! File previews, login credentials and terminal pairing have separate lifetimes.
 use super::{Mobile, model::Preferences};
+use serde::Deserialize;
 use stoat_link::{
-    cloud::{self, Action, Job, start},
     preferences::Preferences as Shared,
+    sync::{Device, Engine, HistoryAction, Record, Side, Status},
 };
 use zeroize::Zeroizing;
 
 mod files;
+mod presentation;
+pub(super) use presentation::CloudView;
 
-#[derive(Default)]
 pub(super) struct Sync {
-    remote_keys: stoat_link::preferences::Shortcuts,
-    job: Option<Job>,
-    preview: Option<(Shared, Option<u64>)>,
+    engine: Engine,
+    foreground: bool,
+    // A local sequence number, never an account identifier or a token.
+    epoch: u64,
+    file: Option<Shared>,
+    save_failed: bool,
 }
+
+impl Sync {
+    pub(super) fn new(saved: Option<Record>) -> Self {
+        Self {
+            engine: Engine::new(Device::mobile(), saved),
+            foreground: false,
+            epoch: 1,
+            file: None,
+            save_failed: false,
+        }
+    }
+    fn blocks_file(&self) -> bool {
+        matches!(
+            self.engine.status(),
+            Status::Checking | Status::Uploading | Status::Review
+        ) || self.engine.view().history.is_some()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum CloudAction {
+    Sync,
+    Automatic {
+        enabled: bool,
+    },
+    Choose {
+        id: u64,
+        field: Option<String>,
+        side: Side,
+    },
+    Confirm {
+        id: u64,
+    },
+    Cancel {
+        id: u64,
+    },
+    History,
+    CloseHistory,
+    EnableHistory {
+        id: u64,
+    },
+    EraseHistory {
+        id: u64,
+    },
+    Preview {
+        id: u64,
+        revision: u64,
+    },
+}
+
 impl Preferences {
     fn shared(&self) -> Shared {
         Shared {
@@ -41,37 +98,28 @@ impl Preferences {
     }
 }
 impl Mobile {
-    // Dropping the receiver never replays a write. Ignore late results for
-    // the old account and invalidate its version before another login.
     fn clear_cloud(&mut self) {
-        let local = self.showing_local_file();
-        let preview = self
-            .sync
-            .preview
-            .take()
-            .filter(|(_, revision)| revision.is_none());
-        self.sync = Sync {
-            preview,
-            ..Default::default()
-        };
-        self.data.sync_ready = false;
-        self.data.sync_version = 0;
-        if !local {
-            self.data.sync_preview.clear();
-            self.data.sync_status.clear();
+        self.sync.engine.clear();
+        self.sync.epoch = self.sync.epoch.wrapping_add(1);
+        if self.local.sync.take().is_some() {
+            self.store.changed(&self.local);
         }
+        self.sync.save_failed = false;
     }
 
     pub(super) fn account_complete(&mut self, id: u64, ok: bool, bytes: &[u8]) {
-        if let Some(logged_in) = self.account.complete(id, ok, bytes) {
-            self.changed();
-            if logged_in
-                && self.sync.job.is_none()
-                && self.data.sync_preview.is_empty()
-                && !self.data.sync_ready
-            {
-                self.sync_command("download", Zeroizing::default());
+        if self.account.complete(id, ok, bytes).is_some() {
+            if self.account.discard_sync_record() {
+                self.clear_cloud();
             }
+            self.changed();
+        }
+    }
+
+    pub(super) fn sync_foreground(&mut self, active: bool) {
+        if self.sync.foreground != active {
+            self.sync.foreground = active;
+            self.changed();
         }
     }
 
@@ -89,110 +137,169 @@ impl Mobile {
             if matches!(
                 action,
                 "logout" | "login" | "cancel_login" | "remove_account"
-            ) || self.account.account().is_none()
+            ) || self.account.discard_sync_record()
             {
                 self.clear_cloud();
             }
             self.changed();
-            return;
-        }
-        if self.sync.job.is_some() || self.account.login().is_some() {
-            return;
-        }
-        self.changed();
-        let request = match action {
-            "download" if self.account.account().is_some() => Action::Download,
-            "upload" if self.data.sync_ready && self.sync.preview.is_none() => {
-                let mut prefs = self.local.prefs.shared();
-                prefs.shortcuts = self.sync.remote_keys.clone();
-                if self.data.sync_version == 0 {
-                    Action::Create(prefs)
-                } else {
-                    Action::Upload(prefs, self.data.sync_version)
-                }
-            }
-            "apply" | "cancel" | "keep" => {
-                if let Some((prefs, version)) = self.sync.preview.take() {
-                    if action != "cancel"
-                        && let Some(n) = version
-                    {
-                        self.data.sync_version = n;
-                        self.sync.remote_keys = prefs.shortcuts.clone();
-                        self.data.sync_ready = true;
-                    }
-                    if action == "apply" {
-                        self.local.prefs.apply_shared(prefs);
-                        self.save();
-                    }
-                }
-                self.data.sync_preview.clear();
-                self.data.sync_status = if action == "apply" { "applied" } else { "" }.into();
-                return;
-            }
-            _ => return,
-        };
-        self.data.sync_preview.clear();
-        self.sync.preview = None;
-        let Some(account) = self.account.account() else {
-            return;
-        };
-        match start(account, request) {
-            Ok(job) => {
-                self.sync.job = Some(job);
-                self.data.sync_status = "busy".into();
-            }
-            Err(cloud::Error::Code) => {
-                self.account.expire();
-                self.clear_cloud();
-            }
-            Err(e) => self.data.sync_status = e.status().into(),
         }
     }
+
+    pub(super) fn cloud_command(&mut self, epoch: u64, request: CloudAction) {
+        if epoch != self.sync.epoch
+            || !self.sync.foreground
+            || self.showing_local_file()
+            || !self.account.account().is_some_and(|a| a.is_active())
+        {
+            return;
+        }
+        let engine = &mut self.sync.engine;
+        use CloudAction::*;
+        let changed = match request {
+            Sync => engine.request(),
+            Automatic { enabled } => engine.set_automatic(enabled),
+            Choose { id, field, side } => engine.choose(id, field.as_deref(), side),
+            Confirm { id } => engine.confirm(id),
+            Cancel { id } if engine.review().is_some_and(|r| r.id == id) => {
+                engine.cancel();
+                true
+            }
+            Cancel { .. } => false,
+            History => engine.history(HistoryAction::List),
+            CloseHistory => engine.history(HistoryAction::Close),
+            EnableHistory { id } => engine.history(HistoryAction::Enable { id }),
+            EraseHistory { id } => engine.history(HistoryAction::ConfirmDisableAndErase { id }),
+            Preview { id, revision } => engine.history(HistoryAction::Preview { id, revision }),
+        };
+        if changed {
+            self.changed();
+        }
+    }
+
     pub(super) fn sync_poll(&mut self) {
-        let was_signed_in = self.account.account().is_some();
         if self.account.poll() {
-            if was_signed_in && self.account.account().is_none() {
+            if self.account.discard_sync_record() {
                 self.clear_cloud();
             }
             self.changed();
         }
-        if self.showing_local_file() {
-            // Never apply a reply against settings the user is importing.
-            self.sync.job = None;
+        let Some(account) = self.account.account() else {
+            return;
+        };
+        let foreground = self.sync.foreground && !self.showing_local_file();
+        let shared = self.local.prefs.shared();
+        let engine = &mut self.sync.engine;
+        let changed = engine.poll(Some(account), &shared, foreground, |candidate| {
+            // The UI bridge runs on a private serial queue. First commit the
+            // new settings without an obsolete baseline. If interrupted, the
+            // next launch will review rather than upload an unconfirmed copy.
+            let previous = self.local.prefs.clone();
+            let record = self.local.sync.take();
+            self.local.prefs.apply_shared(candidate.clone());
+            if self.store.checkpoint(&self.local) {
+                return true;
+            }
+            self.local.prefs = previous;
+            self.local.sync = record;
+            false
+        });
+        if engine.status() == Status::Expired || !account.is_active() {
+            self.account.expire();
+            self.clear_cloud();
+            self.changed();
             return;
         }
-        let Some(job) = &self.sync.job else { return };
-        let status = match job.try_recv() {
-            Ok(Ok(reply)) => {
-                if let Some(p) = reply.preferences {
-                    let mut preview = p.clone();
-                    preview.shortcuts.clear();
-                    self.data.sync_preview = preview.json();
-                    self.sync.preview = Some((p, Some(reply.revision)));
-                    "preview"
-                } else {
-                    self.data.sync_version = reply.revision;
-                    "uploaded"
-                }
-            }
-            Ok(Err(cloud::Error::Missing)) => {
-                self.data.sync_ready = true;
-                self.sync.remote_keys.clear();
-                self.data.sync_version = 0;
-                "missing"
-            }
-            Ok(Err(cloud::Error::Code)) => {
-                self.account.expire();
-                self.clear_cloud();
-                self.changed();
-                return;
-            }
-            Ok(Err(e)) => e.status(),
-            Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(_) => "offline",
-        };
-        self.sync.job = None;
-        self.data.sync_status = status.into();
-        self.changed();
+        if let Some((ticket, intent)) = engine.pending_checkpoint() {
+            // Each upload, even a retry at the same revision, needs its own
+            // durable receipt. A subsequent wake rechecks visibility and edits.
+            self.local.sync = Some(intent.clone());
+            let saved = self.store.checkpoint(&self.local);
+            self.sync.save_failed = !saved;
+            engine.finish_checkpoint(ticket, saved);
+            self.changed();
+            return;
+        }
+        let save = self.local.sync.as_ref() != engine.record();
+        if save {
+            self.local.sync = engine.record().cloned();
+            self.sync.save_failed = !self.store.checkpoint(&self.local);
+        }
+        if changed || save {
+            self.changed();
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn call(app: &mut Mobile, input: Value) -> Value {
+        serde_json::from_str(&app.call(&input.to_string())).unwrap()
+    }
+
+    #[test]
+    fn guests_have_no_cloud_operations_or_idle_network_timer() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = Mobile::new(temp.path().into(), "Phone");
+        let active = call(&mut app, json!({"op":"sync_foreground","active":true}));
+        assert!(active["cloud"].is_null());
+        assert!(app.sync.foreground);
+        for action in [
+            json!({"action":"sync"}),
+            json!({"action":"automatic","enabled":true}),
+            json!({"action":"history"}),
+            json!({"action":"choose","id":8,"side":"cloud"}),
+            json!({"action":"erase_history","id":4}),
+        ] {
+            let view = call(
+                &mut app,
+                json!({"op":"sync_cloud","epoch":1,"request":action}),
+            );
+            assert!(view["cloud"].is_null());
+            assert_eq!(view["error"], "");
+            assert!(app.sync.engine.next_wake().is_none());
+            assert!(app.local.sync.is_none());
+        }
+        let paused = call(&mut app, json!({"op":"sync_foreground","active":false}));
+        assert!(!app.sync.foreground);
+        let idle = call(
+            &mut app,
+            json!({"op":"poll","if_revision":paused["revision"]}),
+        );
+        assert_eq!(idle["unchanged"], true);
+    }
+
+    #[test]
+    fn checkpoint_never_leaves_local_storage_and_does_not_follow_pairing_reset() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("mobile-v1.json");
+        let recorded = json!({"owner":"fixture-private-account","platform":"mobile","automatic":true,
+            "shortcuts":false,"base":null});
+        std::fs::write(&path, json!({"sync":recorded}).to_string()).unwrap();
+        let mut app = Mobile::new(temp.path().into(), "Phone");
+        assert!(app.local.sync.is_some());
+        app.local.bind("pair");
+        app.local.clear();
+        assert!(app.local.sync.is_some());
+        let view = call(&mut app, json!({"op":"sync_settings","action":"export"}));
+        assert!(!view.to_string().contains("fixture-private-account"));
+        assert!(!view["sync_preview"].as_str().unwrap().contains("automatic"));
+        app.account.load();
+        let task = app.account.request().unwrap();
+        app.account_complete(task.id, true, b"");
+        assert!(app.local.sync.is_none());
+        drop(app);
+        let local: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(local.get("sync").is_none());
+        std::fs::write(
+            &path,
+            json!({"sync":{"future":1}, "prefs":{"chat_size":22}}).to_string(),
+        )
+        .unwrap();
+        let app = Mobile::new(temp.path().into(), "Phone");
+        assert!(app.local.sync.is_none());
+        assert_eq!(app.local.prefs.chat_size, 22);
     }
 }

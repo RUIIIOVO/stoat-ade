@@ -36,6 +36,13 @@ internal class MobileController(app: Application) : AndroidViewModel(app) {
         dispatch("sync_settings", "action" to "import", "value" to it)
     }
 
+    private val poll = Runnable {
+        if (visible.get() && core != 0L) {
+            execute("poll", "if_revision" to current.value.revision)
+            schedulePoll()
+        }
+    }
+
     init {
         io.post {
             try {
@@ -63,34 +70,25 @@ internal class MobileController(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private val poll =
-        object : Runnable {
-            override fun run() {
-                if (!visible.get() || core == 0L) return
-                execute("poll", "if_revision" to current.value.revision)
-                io.removeCallbacks(this)
-                if (visible.get())
-                    io.postDelayed(
-                        this,
-                        when {
-                            current.value.connected && current.value.terminal -> 120L
-                            current.value.account.busy || current.value.syncStatus == "busy" -> 250L
-                            current.value.connection in setOf("unpaired", "revoked") -> 1500L
-                            else -> 400L
-                        },
-                    )
-            }
-        }
+    private fun schedulePoll() {
+        io.removeCallbacks(poll)
+        if (visible.get()) current.value.nextDelay()?.let { io.postDelayed(poll, it) }
+    }
 
     fun foreground(active: Boolean) {
         visible.set(active)
-        if (!active) flushDraft()
         io.removeCallbacks(poll)
-        if (active)
-            io.post {
-                execute("locale", "language" to java.util.Locale.getDefault().language)
-                poll.run()
-            }
+        io.post {
+            execute("sync_foreground", "active" to active)
+            if (active) execute("locale", "language" to java.util.Locale.getDefault().language)
+        }
+        if (!active) flushDraft()
+    }
+
+    fun sync(cloud: SyncState, action: String, fields: Map<String, Any>) {
+        val request = JSONObject().put("action", action)
+        for ((key, value) in fields) request.put(key, value)
+        dispatch("sync_cloud", "epoch" to cloud.epoch, "request" to request)
     }
 
     private fun saveCredential(secret: String) {
@@ -153,10 +151,7 @@ internal class MobileController(app: Application) : AndroidViewModel(app) {
             }
             response.optString("secret").takeIf { it.isNotBlank() }?.let(::saveCredential)
             current.value = Workspace.read(response)
-            if (op == "sync_settings" && visible.get() && current.value.account.busy) {
-                io.removeCallbacks(poll)
-                io.postDelayed(poll, 200L)
-            }
+            if (op != "poll") schedulePoll()
         } catch (_: Exception) {
             localError.value = "core"
         }

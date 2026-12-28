@@ -128,9 +128,8 @@ struct MobileState: Decodable, Equatable {
     var syncLogin: String? = nil
     var syncCheck: String? = nil
     var syncSignedIn: Bool? = nil
-    var syncReady: Bool? = nil
+    var cloud: SyncState? = nil
     var syncStatus: String? = nil
-    var syncVersion: UInt64? = nil
     var syncPreview: String? = nil
     var revision: UInt64 = 0
 }
@@ -284,7 +283,7 @@ private final class Engine: @unchecked Sendable {
             // Device lock can prevent the pairing Keychain record from
             // loading. Continue the independent account flow and preferences,
             // but never expose a workspace until pairing storage is usable.
-            guard ["poll", "sync_settings", "prefs"].contains(op) else { throw MobileFailure.keychain }
+            guard ["poll", "sync_settings", "sync_cloud", "sync_foreground", "prefs"].contains(op) else { throw MobileFailure.keychain }
             let reply = try invoke(request)
             guard var snapshot = reply.state else { return nil }
             guard ["unpaired", "revoked"].contains(snapshot.connection),
@@ -368,6 +367,7 @@ final class MobileStore: ObservableObject {
         switch phase {
         case .active:
             foreground = true
+            call("sync_foreground", ["active": true])
             if resumeConnection {
                 resumeConnection = false
                 call("reconnect")
@@ -376,10 +376,12 @@ final class MobileStore: ObservableObject {
             }
             schedule()
         case .inactive:
+            if foreground { call("sync_foreground", ["active": false]) }
             foreground = false
             polling?.cancel()
             polling = nil
         case .background:
+            if foreground { call("sync_foreground", ["active": false]) }
             foreground = false
             polling?.cancel()
             polling = nil
@@ -408,17 +410,13 @@ final class MobileStore: ObservableObject {
     }
 
     private var pollDelay: Duration? {
-        if state.connection == "connected" && state.terminal {
-            return .milliseconds(120)
-        }
-        if state.syncStatus == "busy" || state.account?.busy == true { return .milliseconds(250) }
-        if state.busy || ["connecting", "pairing", "connected"].contains(state.connection) {
-            return .milliseconds(350)
-        }
-        if state.connection == "offline" { return .seconds(2) }
-        if state.account?.retry == true { return .seconds(5) }
-        if state.syncSignedIn == true { return .seconds(30) }
-        return nil
+        state.nextDelay(now: Date().timeIntervalSince1970)
+    }
+
+    func sync(_ cloud: SyncState, _ action: String, _ fields: [String: Any] = [:]) {
+        var request = fields
+        request["action"] = action
+        call("sync_cloud", ["epoch": cloud.epoch, "request": request])
     }
 
     func pair(_ code: String) {
@@ -557,9 +555,10 @@ final class MobileStore: ObservableObject {
                         self.input = TerminalBurst()
                     }
                     if next != self.state {
-                        let oldDelay = self.pollDelay
+                        let now = Date().timeIntervalSince1970
+                        let oldDelay = self.state.nextDelay(now: now)
                         self.state = next
-                        if oldDelay != self.pollDelay {
+                        if oldDelay != next.nextDelay(now: now) {
                             self.polling?.cancel()
                             self.polling = nil
                         }

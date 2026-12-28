@@ -24,13 +24,14 @@ internal fun SettingsFiles(
 ) {
     val context = LocalContext.current
     val status by transfer.status.collectAsStateWithLifecycle()
-    val busy = status == Status.Busy
+    val busy = status == Status.Busy || w.cloud?.blocksFile == true || w.syncStatus == "selecting"
     var expanded by remember { mutableStateOf(false) }
     var pasted by remember { mutableStateOf("") }
     // Only the core's allowlisted export may survive picker recreation.
     var output by rememberSaveable { mutableStateOf("") }
     val open = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri?.let(transfer::read)
+        if (uri == null) act("cancel_selection", "")
+        else transfer.read(uri) { act("cancel_selection", "") }
     }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(SettingsDocument.mime)) { uri ->
         val data = output
@@ -88,9 +89,11 @@ internal fun SettingsFiles(
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.controlGap)) {
                     OutlinedButton(enabled = !busy, onClick = {
                         transfer.report()
+                        act("select_file", "")
                         try {
                             open.launch(arrayOf(SettingsDocument.mime, "text/plain", "application/octet-stream"))
                         } catch (_: Exception) {
+                            act("cancel_selection", "")
                             transfer.report(Status.ReadError)
                         }
                     }, modifier = Modifier.weight(1f)) { Text(t("导入文件", "Import file")) }

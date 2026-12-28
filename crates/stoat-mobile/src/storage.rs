@@ -18,6 +18,14 @@ use std::{
 #[serde(default)]
 pub struct Local {
     pub prefs: Preferences,
+    // Independent of pairing. A future/incompatible checkpoint must not
+    // prevent loading unrelated terminal drafts saved in the same document.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_sync"
+    )]
+    pub sync: Option<stoat_link::sync::Record>,
     owner: String,
     pub active: String,
     pub panes: BTreeMap<String, LocalPane>,
@@ -40,6 +48,13 @@ pub struct LocalPane {
     pub unread: bool,
     pub status: String,
 }
+fn read_sync<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<stoat_link::sync::Record>, D::Error> {
+    let data = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(data).ok())
+}
+
 impl Local {
     pub fn bind(&mut self, secret: &str) {
         let owner = blake3::hash(secret.as_bytes()).to_hex().to_string();

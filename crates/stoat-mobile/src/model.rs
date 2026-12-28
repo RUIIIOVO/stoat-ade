@@ -131,11 +131,11 @@ pub struct View {
     pub recoverable: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<DraftPreview>,
-    pub sync_version: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<super::sync::CloudView>,
     pub sync_login: String,
     pub sync_check: String,
     pub sync_signed_in: bool,
-    pub sync_ready: bool,
     pub sync_status: String,
     pub sync_preview: String,
     pub connection: String,
@@ -179,6 +179,13 @@ pub(crate) struct Envelope {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Command {
+    SyncForeground {
+        active: bool,
+    },
+    SyncCloud {
+        epoch: u64,
+        request: super::sync::CloudAction,
+    },
     SyncSettings {
         action: String,
         #[serde(default)]

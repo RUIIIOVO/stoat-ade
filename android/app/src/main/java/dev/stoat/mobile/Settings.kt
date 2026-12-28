@@ -271,60 +271,25 @@ internal fun Settings(
 
 @Composable
 private fun SyncSettings(w: Workspace, controller: MobileController) {
-    val busy = w.syncStatus == "busy"
-    val preview = w.syncPreview.isNotEmpty()
     fun act(action: String, value: String = "") =
         controller.dispatch("sync_settings", "action" to action, "value" to value)
-
     Group(t("Stoat 账号", "Stoat account")) {
         AccountCard(w) { act(it) }
     }
-    if (w.syncSignedIn) {
-        Group(t("云同步", "Cloud sync")) {
-            Column(Modifier.padding(Spacing.settingsInset), verticalArrangement = Arrangement.spacedBy(Spacing.controlGap)) {
-                Text(
-                    t("同步语言、外观、终端显示和默认视图。配对与主机信息留在本机。",
-                        "Sync language, appearance, terminal display and default view. Pairing and hosts stay local."),
-                    color = colors.muted, fontSize = 14.sp,
-                )
-                if (w.syncVersion > 0) Text(t("当前版本  ", "Current version  ") + w.syncVersion)
-                if (!preview) {
-                    Primary(t("下载并预览", "Download and review"), enabled = !busy) { act("download") }
-                    if (w.syncReady) {
-                        TextButton(enabled = !busy, onClick = { act("upload") }) {
-                            Text(t("上传本机设置", "Upload local settings"))
-                        }
-                    }
-                }
-            }
+    Group(t("云同步", "Cloud sync")) {
+        CloudSyncCard(w) { action, fields ->
+            w.cloud?.let { controller.sync(it, action, fields) }
         }
     }
-    val label = when (w.syncStatus) {
-        "busy" -> t("正在同步…", "Syncing…")
-        "uploaded" -> t("已上传加密配置", "Encrypted settings uploaded")
-        "applied" -> t("设置已应用", "Settings applied")
-        "conflict" -> t("云端已更新，请下载后核对。", "Cloud copy changed. Download to review.")
-        "missing" -> t("云端暂无配置。", "No cloud copy yet.")
-        "invalid" -> t("配置无效或版本不兼容。", "Invalid or incompatible settings.")
-        "offline", "limited" -> t("同步服务暂时不可用，请稍后重试。", "Sync unavailable. Try again later.")
-        else -> ""
-    }
-    if (label.isNotEmpty()) {
-        Text(label, color = colors.muted, fontSize = 14.sp, modifier = Modifier.padding(bottom = Spacing.itemGap))
-    }
-    if (preview && w.syncStatus == "preview") {
-        Group(t("待应用设置", "Review settings")) {
-            Column(Modifier.padding(Spacing.settingsInset)) {
-                Text(w.syncPreview, fontFamily = mono, fontSize = 13.sp)
-                Button(onClick = { act("apply") }) { Text(t("替换本机偏好", "Replace local preferences")) }
-                TextButton(onClick = { act("keep") }) { Text(t("保留本机设置", "Keep local settings")) }
-                TextButton(onClick = { act("cancel") }) { Text(t("关闭", "Close")) }
-            }
+    Group(t("本地备份", "Local backup")) {
+        if (w.syncStatus == "invalid") {
+            Text(t("配置无效或版本不兼容。", "Invalid or incompatible settings."), Modifier.padding(Spacing.itemGap),
+                fontSize = 14.sp, color = colors.error)
+        } else if (w.syncStatus == "applied") {
+            Text(t("本机设置已更新。", "Local settings updated."), Modifier.padding(Spacing.itemGap),
+                fontSize = 14.sp, color = colors.positive)
         }
-    } else if (!busy && w.syncLogin.isEmpty()) {
-        Group(t("本地配置", "Local settings")) {
-            SettingsFiles(w, controller.settingsFiles, ::act)
-        }
+        SettingsFiles(w, controller.settingsFiles, ::act)
     }
 }
 
