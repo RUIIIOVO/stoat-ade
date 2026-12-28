@@ -17,6 +17,9 @@ PrivateTmp=true
 PrivateDevices=true
 ProtectKernelTunables=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# systemctl show stoat-relay -p IPIngressBytes -p IPEgressBytes
+# These process totals include loopback proxy and permit traffic.
+IPAccounting=yes
 IPAddressDeny=any
 IPAddressAllow=localhost
 MemoryMax=160M

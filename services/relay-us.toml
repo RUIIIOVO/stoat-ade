@@ -5,7 +5,6 @@ http_bind_addr = "127.0.0.1:18742"
 relay_urls = ["https://relay-us.stoatade.com/"]
 min_protocol_version = "iroh-relay-v3"
 access.http.url = "http://127.0.0.1:18741/internal/allowed"
-limits.accept_conn_limit = 10.0
-limits.accept_conn_burst = 24
+# New relay handshakes are rate-limited by Nginx in stoat.conf.
 limits.client.rx.bytes_per_second = 131072
 limits.client.rx.max_burst_bytes = 524288
