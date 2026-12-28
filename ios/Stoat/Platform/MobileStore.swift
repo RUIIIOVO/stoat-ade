@@ -75,11 +75,18 @@ struct MobilePreferences: Codable, Equatable {
     var defaultAgents: [String: String] = [:]
 }
 
+struct DraftPreview: Decodable, Equatable, Identifiable {
+    let id: String
+    let text: String
+}
+
 /// Secrets never enter the observable state, accessibility hierarchy or app logs.
 struct MobileState: Decodable, Equatable {
     var connection = "unpaired"
     var computer = ""
     var verification = ""
+    var recoverable: [String]? = nil
+    var preview: DraftPreview? = nil
     var relayUrl = ""
     var relayTarget = ""
     var busy = false

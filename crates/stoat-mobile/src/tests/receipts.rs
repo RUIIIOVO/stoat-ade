@@ -236,3 +236,75 @@ fn late_receipt_after_reconnect_never_clears_a_new_submission() {
     assert_eq!(state["draft"], "");
     assert_eq!(state["busy"], false);
 }
+
+#[test]
+fn unrecognized_editor_is_a_refusal_not_an_unknown_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let (events, tasks) = connected(&mut app);
+    let send = stage_forward(&mut app, &tasks);
+    events
+        .send(Reply::Data(
+            send,
+            Err("editor: cannot identify native input".into()),
+        ))
+        .unwrap();
+    let view = invoke(&mut app, json!({"op":"poll"}));
+    assert_eq!(view["draft"], "outbound");
+    assert_eq!(view["recipient"], app.sessions[1].id);
+    assert!(view["delivery"].is_null());
+}
+
+#[test]
+fn uncertain_submission_follows_verified_model_replacement_without_resending() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let (_events, tasks) = connected(&mut app);
+    let mut current = session("codex");
+    current.id.address = "t1".into();
+    current.launch_id = Some("2f77965d-c02a-4ad7-bebb-14634b26ef4f".into());
+    app.reconcile(vec![current.clone()], Vec::new());
+    invoke(&mut app, json!({"op":"send","text":"pending"}));
+    let (task, _) = tasks.try_recv().unwrap();
+    let Task::Send(ticket) = task else {
+        panic!("submission missing")
+    };
+    app.finish_send(ticket, Outcome::Unknown);
+    app.mutation_pending = false;
+    // A refresh can land between the old CLI exiting and its successor
+    // becoming visible. Retain the identity of unresolved deliveries.
+    app.reconcile(Vec::new(), Vec::new());
+    current.previous = Some(PaneId {
+        address: "t2".into(),
+        created_ms: 124,
+    });
+    current.id.address = "t3".into();
+    current.id.created_ms = 125;
+    app.reconcile(vec![current.clone()], Vec::new());
+    assert_eq!(app.review().unwrap().target, key(&current));
+    invoke(&mut app, json!({"op":"send","text":"pending"}));
+    assert!(
+        tasks
+            .try_iter()
+            .all(|(_, r)| !matches!(r, Request::Send { .. }))
+    );
+}
+
+#[test]
+fn editing_review_never_exposes_an_in_flight_submission_as_a_lost_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let (_events, tasks) = connected(&mut app);
+    let mut current = session("codex");
+    current.id.address = "t1".into();
+    app.reconcile(vec![current.clone()], Vec::new());
+    invoke(&mut app, json!({"op":"send","text":"pending"}));
+    let (task, _) = tasks.try_recv().unwrap();
+    let Task::Send(ticket) = task else {
+        panic!("submission missing")
+    };
+    app.reconcile(Vec::new(), Vec::new());
+    assert!(app.data.recoverable.is_empty());
+    app.finish_send(ticket, Outcome::Rejected);
+    assert_eq!(app.data.recoverable, vec![key(&current)]);
+}

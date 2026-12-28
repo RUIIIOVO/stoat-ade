@@ -4,6 +4,7 @@
 mod delivery;
 mod ffi;
 pub mod model;
+mod recovery;
 mod storage;
 mod sync;
 mod terminal;
@@ -17,7 +18,10 @@ use std::{
     sync::mpsc::TryRecvError,
     time::{Duration, Instant},
 };
-use stoat_link::{Pane, PaneId, Request, Response};
+use stoat_link::{
+    Pane, PaneId, Request, Response,
+    continuity::{self, Identity},
+};
 use storage::{Local, Store};
 use terminal::Terminal;
 use worker::{Reply, Start, Task, Worker};
@@ -386,6 +390,8 @@ impl Mobile {
     }
     fn stop_worker(&mut self) {
         self.interrupt_send();
+        self.data.recoverable.clear();
+        self.data.preview = None;
         self.worker = None;
         self.reconnect_at = None;
         self.attached.clear();
@@ -574,7 +580,7 @@ impl Mobile {
                             if let Task::Send(ticket) = task {
                                 let rejected = matches!(
                                     e.split(':').next(),
-                                    Some("draft" | "blocked" | "missing" | "invalid")
+                                    Some("editor" | "draft" | "blocked" | "missing" | "invalid")
                                 );
                                 self.finish_send(
                                     ticket,
@@ -756,44 +762,75 @@ impl Mobile {
         let mut rows = Vec::new();
         let mut live = HashMap::new();
         let mut dirty = false;
-        // On cold start the live index is empty, but persisted keys still
-        // identify the previous terminal by address, creation time and agent.
-        if self.panes.is_empty() {
+        if panes
+            .iter()
+            .any(|p| p.previous.is_some() && !self.local.panes.contains_key(&key(p)))
+        {
+            let saved = self.local.panes.iter().filter_map(|(key, meta)| {
+                let (base, agent) = key.rsplit_once(':')?;
+                let (address, time) = base.rsplit_once(':')?;
+                Some((
+                    Identity {
+                        id: PaneId {
+                            address: address.into(),
+                            created_ms: time.parse().ok()?,
+                        },
+                        agent,
+                        launch: meta.launch_id.as_deref(),
+                    },
+                    key.clone(),
+                ))
+            });
+            let incoming = panes.iter().map(|p| {
+                (
+                    Identity {
+                        id: p.id.clone(),
+                        agent: p.agent.as_deref().unwrap_or("terminal"),
+                        launch: p.launch_id.as_deref(),
+                    },
+                    p.previous.clone(),
+                    p.origin.clone(),
+                )
+            });
+            let mut moves = continuity::replacements(saved, incoming);
             for p in &panes {
-                if let Some(previous) = &p.previous {
-                    let old = pane_key(previous, p.agent.as_deref());
-                    if self.local.panes.contains_key(&old)
-                        && !self.local.panes.contains_key(&key(p))
-                    {
-                        self.panes.insert(old, previous.clone());
+                if let Some(old) = moves.remove(&p.id)
+                    && let Some(mut meta) = self.local.panes.remove(&old)
+                {
+                    let id = key(p);
+                    meta.mirror = Default::default();
+                    self.local.panes.insert(id.clone(), meta);
+                    if self.local.active == old {
+                        self.local.active = id.clone();
                     }
+                    for other in self.local.panes.values_mut() {
+                        if other.recipient == old {
+                            other.recipient = id.clone();
+                        }
+                    }
+                    for delivery in &mut self.local.deliveries {
+                        if delivery.target == old {
+                            delivery.target = id.clone();
+                        }
+                    }
+                    dirty = true;
                 }
             }
         }
         for p in panes {
             let id = key(&p);
-            if let Some(prior) = &p.previous
-                && let Some((old, _)) = self.panes.iter().find(|(_, v)| *v == prior)
-                && let Some(mut meta) = self.local.panes.remove(old)
-            {
-                meta.mirror = Default::default();
-                self.local.panes.insert(id.clone(), meta);
-                if self.local.active == *old {
-                    self.local.active = id.clone();
-                }
-                for other in self.local.panes.values_mut() {
-                    if other.recipient == *old {
-                        other.recipient = id.clone();
-                    }
-                }
-                dirty = true;
-            }
             let name = host(&p.id).to_owned();
             let kind = p.agent.unwrap_or_else(|| "terminal".into());
             let state = status(&p.status);
             let meta = self.local.panes.entry(id.clone()).or_default();
+            if meta.launch_id != p.launch_id {
+                meta.launch_id = p.launch_id;
+                dirty = true;
+            }
             if state != meta.status {
-                meta.unread = matches!(state, "done" | "error") && id != self.data.active;
+                if state != "idle" {
+                    meta.unread = matches!(state, "done" | "error") && id != self.local.active;
+                }
                 meta.status = state.to_owned();
                 dirty = true;
             }
@@ -832,9 +869,22 @@ impl Mobile {
             .keys()
             .filter_map(|id| id.rsplit_once(':').map(|(base, _)| base))
             .collect::<std::collections::HashSet<_>>();
-        self.local.panes.retain(|id, _| {
-            id.rsplit_once(':')
-                .is_some_and(|(base, _)| present.contains(base))
+        // A replacement may not be ready on the first refresh after a
+        // switch. Preserve the previous identity for referenced local panes.
+        let referenced: std::collections::HashSet<_> = self
+            .local
+            .panes
+            .values()
+            .filter(|p| !p.recipient.is_empty() && !p.draft.is_empty())
+            .map(|p| p.recipient.clone())
+            .chain(self.local.deliveries.iter().map(|d| d.target.clone()))
+            .collect();
+        self.local.panes.retain(|id, meta| {
+            // Remote host removal still erases its entries.
+            (!id.contains('/') && (!meta.draft.is_empty() || referenced.contains(id)))
+                || id
+                    .rsplit_once(':')
+                    .is_some_and(|(base, _)| present.contains(base))
                 || hosts.iter().any(|h| {
                     !h.online && !h.name.is_empty() && id.starts_with(&format!("{}/", h.name))
                 })
@@ -844,6 +894,7 @@ impl Mobile {
         let previous = self.panes.get(&self.local.active).cloned();
         self.sessions = rows;
         self.panes = live;
+        self.refresh_recoveries();
         self.data.hosts = hosts;
         let chosen = if self.panes.contains_key(&self.local.active) {
             self.local.active.clone()
@@ -966,7 +1017,9 @@ impl Mobile {
             (Task::Launch(terminal), Response::Created { pane }) => {
                 let id = key(&pane);
                 self.local.active = id.clone();
-                self.local.panes.entry(id).or_default().terminal = terminal;
+                let meta = self.local.panes.entry(id).or_default();
+                meta.terminal = terminal;
+                meta.launch_id = pane.launch_id;
                 self.query.clear();
                 self.next_list = Instant::now();
                 self.save();
@@ -975,7 +1028,14 @@ impl Mobile {
                 self.idle_polls = 0;
                 self.next_read = Instant::now()
             }
-            (Task::Configure | Task::Close(_) | Task::Rename | Task::Interrupt, Response::Ok) => {
+            (Task::Close(id), Response::Ok) => {
+                // The user explicitly confirmed discarding this pane's draft.
+                self.local.panes.remove(&id);
+                self.save();
+                self.next_list = Instant::now();
+                self.next_read = Instant::now();
+            }
+            (Task::Configure | Task::Rename | Task::Interrupt, Response::Ok) => {
                 self.next_list = Instant::now();
                 self.next_read = Instant::now();
             }
@@ -990,6 +1050,7 @@ impl Mobile {
         let id = self.data.active.clone();
         match cmd {
             Poll => (),
+            ReviewDraft { id, discard } => self.review_draft(id, discard),
             SyncSettings { action, value } => self.sync_command(&action, Zeroizing::new(value)),
             Locale { language } => {
                 self.chinese = language.to_lowercase().starts_with("zh");

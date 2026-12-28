@@ -10,6 +10,8 @@ fn invoke(app: &mut Mobile, v: Value) -> Value {
 fn session(name: &str) -> Pane {
     Pane {
         previous: None,
+        origin: None,
+        launch_id: None,
         id: PaneId {
             address: "stoat-42/t1".into(),
             created_ms: 123,
@@ -243,6 +245,7 @@ fn model_change_keeps_draft_and_rejects_inputs_for_previous_pane() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = Mobile::new(dir.path().into(), "Phone");
     let mut p = session("codex");
+    p.id.address = "t1".into();
     app.reconcile(vec![p.clone()], endpoint(true));
     let old = app.data.active.clone();
     app.command(Command::Draft {
@@ -277,4 +280,85 @@ fn model_change_while_phone_stopped_keeps_draft() {
     assert_eq!(app.local.panes.values().next().unwrap().draft, "unsent");
     app.reconcile(vec![p], vec![]);
     assert_eq!(app.local.panes[&app.data.active].draft, "unsent");
+}
+
+#[test]
+fn offline_multiple_model_changes_keep_draft_selection_recipients_and_unread() {
+    let dir = tempfile::tempdir().unwrap();
+    let make =
+        |name: &str, address: &str, created: u64, previous: Option<(&str, u64)>, log: &str| {
+            let pane = session(name);
+            let mut value = serde_json::to_value(pane).unwrap();
+            value["id"] = json!({"address":address,"created_ms":created});
+            value["previous"] = json!(previous.map(|(address, created_ms)| PaneId {
+                address: address.into(),
+                created_ms
+            }));
+            value["launch_id"] = json!(log);
+            serde_json::from_value::<Pane>(value).unwrap()
+        };
+    let log = "2f77965d-c02a-4ad7-bebb-14634b26ef4f";
+    let other = "bae552ee-a18a-464a-a94c-9fb407044ee9";
+    let a = make("codex", "t1", 1, None, log);
+    let b = make("claude", "t2", 2, None, other);
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    app.local.bind("same-pair");
+    app.reconcile(vec![a.clone(), b.clone()], vec![]);
+    app.command(Command::Select { id: key(&a) });
+    app.command(Command::Draft {
+        text: "unsent".into(),
+    });
+    app.command(Command::Recipient { id: key(&b) });
+    app.command(Command::ToggleView);
+    app.local.panes.get_mut(&key(&b)).unwrap().unread = true;
+    app.save();
+    drop(app);
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    app.local.bind("same-pair");
+    let x = make("codex", "t9", 9, Some(("t3", 3)), log);
+    let y = make("claude", "t8", 8, Some(("t4", 4)), other);
+    app.reconcile(vec![x.clone(), y.clone()], vec![]);
+    assert_eq!(app.data.active, key(&x));
+    assert_eq!(app.local.panes[&key(&x)].draft, "unsent");
+    assert_eq!(app.local.panes[&key(&x)].recipient, key(&y));
+    assert!(app.local.panes[&key(&y)].unread);
+    assert!(app.data.terminal);
+    assert!(!app.local.panes.contains_key(&key(&a)));
+    let stale = invoke(
+        &mut app,
+        json!({"op":"send","expected":key(&a),"text":"unsafe"}),
+    );
+    assert!(!stale["error"].as_str().unwrap().is_empty());
+    app.local.bind("second-pair");
+    assert!(app.local.panes.is_empty());
+}
+
+#[test]
+fn missing_local_pane_draft_is_recoverable_but_not_actionable() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let mut p = session("codex");
+    p.id.address = "t1".into();
+    app.local.bind("one-pair");
+    app.reconcile(vec![p.clone()], Vec::new());
+    app.command(Command::Draft {
+        text: "not delivered".into(),
+    });
+    app.reconcile(Vec::new(), Vec::new());
+    assert!(app.panes.is_empty());
+    assert_eq!(app.local.panes[&key(&p)].draft, "not delivered");
+    app.data.connection = "connected".into();
+    let before = invoke(
+        &mut app,
+        json!({"op":"review_draft","id":key(&p),"discard":true}),
+    );
+    assert_eq!(before["recoverable"][0], key(&p));
+    assert!(before["preview"].is_null());
+    let preview = invoke(&mut app, json!({"op":"review_draft","id":key(&p)}));
+    assert_eq!(preview["preview"]["text"], "not delivered");
+    app.stop_worker();
+    assert!(app.data.preview.is_none());
+    assert!(app.data.recoverable.is_empty());
+    app.local.bind("another-pair");
+    assert!(app.local.panes.is_empty());
 }

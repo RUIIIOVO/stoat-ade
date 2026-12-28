@@ -170,6 +170,7 @@ impl Mobile {
         }
         self.receipts.sending = None;
         self.local.settle(ticket, outcome);
+        self.refresh_recoveries();
         self.save();
         self.next_list = Instant::now();
         self.next_read = Instant::now();

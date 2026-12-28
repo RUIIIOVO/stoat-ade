@@ -1,7 +1,9 @@
 //! Authenticated, device-bound remote access to explicitly shared Stoat terminals.
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub mod continuity;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PaneId {
     pub address: String,
     pub created_ms: u64,
@@ -11,6 +13,10 @@ pub struct Pane {
     pub id: PaneId,
     #[serde(default)]
     pub previous: Option<PaneId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<PaneId>,
     pub cwd: String,
     pub title: String,
     pub agent: Option<String>,
@@ -136,7 +142,7 @@ pub enum Response {
         waiting: bool,
     },
     Created {
-        pane: Pane,
+        pane: Box<Pane>,
     },
     Output {
         bytes: Vec<u8>,

@@ -245,6 +245,11 @@ fn pane(t: &Terminal) -> Pane {
                 .to_owned(),
         });
     Pane {
+        launch_id: t.launch_id().map(str::to_owned),
+        origin: t.origin().map(|(address, created_ms)| PaneId {
+            address,
+            created_ms,
+        }),
         previous: t.previous().map(|(address, created_ms)| PaneId {
             address,
             created_ms,
@@ -620,7 +625,9 @@ impl Session {
                     return Err("offline: host unavailable".into());
                 }
                 let t = client.run(host, cwd.as_deref(), agent.as_deref(), 96, 28)?;
-                return Ok(Response::Created { pane: pane(&t) });
+                return Ok(Response::Created {
+                    pane: Box::new(pane(&t)),
+                });
             }
             Request::Split {
                 pane: id,
@@ -632,7 +639,9 @@ impl Session {
                     return Err("missing: split source unavailable".into());
                 }
                 let t = client.split(&source, &axis, agent.as_deref(), 96, 28)?;
-                return Ok(Response::Created { pane: pane(&t) });
+                return Ok(Response::Created {
+                    pane: Box::new(pane(&t)),
+                });
             }
             Request::Rename { pane: id, title } => {
                 target(&snapshot, &id)?;

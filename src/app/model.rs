@@ -53,6 +53,8 @@ pub struct Pane {
     pub id: u64,
     pub host: u64,
     pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_id: Option<String>,
     pub created_ms: u64,
     pub cwd: String,
     pub title: String,
@@ -175,6 +177,27 @@ impl State {
         for message in &mut self.unsent {
             message.remember_hosts(&self.panes);
         }
+    }
+    pub(super) fn take_unmatched_drafts(&mut self, ids: &[u64]) -> Vec<Unsent> {
+        let mut drafts = Vec::new();
+        for &id in ids {
+            let Some(pane) = self
+                .panes
+                .get_mut(&id)
+                .filter(|p| p.host == 0 && !p.draft.is_empty())
+            else {
+                continue;
+            };
+            let recipient = pane.recipient;
+            let text = std::mem::take(&mut pane.draft);
+            let mut message = self.message(id, recipient, text);
+            message.error = self.settings.t(
+                "无法确认原会话，已保留草稿。请核对后复制到正确的会话。",
+                "The original session could not be identified. Check the draft before copying it to another conversation.",
+            ).into();
+            drafts.push(message);
+        }
+        drafts
     }
     pub fn remove_host_messages(&mut self, host: u64) {
         let keep = |m: &mut Unsent| {
@@ -399,6 +422,7 @@ mod tests {
             host,
             kind: Kind::Terminal,
             address: format!("t{id}"),
+            launch_id: None,
             created_ms: id,
             cwd: "/work".into(),
             title: "sh".into(),
@@ -577,5 +601,30 @@ mod tests {
         assert_eq!(state.unsent.len(), 1);
         state.remove_host_messages(42);
         assert!(state.unsent.is_empty());
+    }
+
+    #[test]
+    fn drafts_remember_both_hosts_if_source_and_recipient_disappear_together() {
+        let mut state = State::default();
+        let local = terminal(&mut state, 0, None);
+        let destination = terminal(&mut state, 42, None);
+        let keep = terminal(&mut state, 0, None);
+        state.panes.get_mut(&local).unwrap().draft = "to remote".into();
+        state.panes.get_mut(&local).unwrap().recipient = Some(destination);
+        state.panes.get_mut(&keep).unwrap().draft = "keep".into();
+        let gone = [destination, local, keep];
+        let drafts = state.take_unmatched_drafts(&gone);
+        for id in gone {
+            state.forget(id);
+        }
+        assert_eq!(drafts[0].source_host, Some(0));
+        assert_eq!(drafts[0].recipient_host, Some(42));
+        assert!(!drafts[0].can_restore(&state.panes));
+        state.unsent.extend(drafts);
+        let mut state: State =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        state.remove_host_messages(42);
+        assert_eq!(state.unsent.len(), 1);
+        assert_eq!(state.unsent[0].text, "keep");
     }
 }
