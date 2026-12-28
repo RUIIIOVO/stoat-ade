@@ -62,7 +62,7 @@ fn desktop_lifecycle() {
     let core = stoat_herdr::Client::connect().unwrap();
     assert!(core.list().unwrap().terminals.is_empty());
     let ctx = Context::default();
-    let mut app = App::from_context(&ctx);
+    let mut app = App::from_context(&ctx).unwrap();
     until(&mut app, &ctx, |a| {
         a.online(0) && a.available.contains_key(&0)
     });
@@ -131,7 +131,7 @@ fn desktop_lifecycle() {
     drop(app);
 
     let ctx = Context::default();
-    let mut app = App::from_context(&ctx);
+    let mut app = App::from_context(&ctx).unwrap();
     until(&mut app, &ctx, |a| a.attached.len() == 3);
     assert_eq!(app.state.panes[&original].title, "workspace terminal");
     assert_eq!(

@@ -17,7 +17,7 @@ struct Desktop {
 impl Desktop {
     fn new() -> Self {
         let ctx = Context::default();
-        let app = App::from_context(&ctx);
+        let app = App::from_context(&ctx).unwrap();
         let mut d = Self {
             ctx,
             app,

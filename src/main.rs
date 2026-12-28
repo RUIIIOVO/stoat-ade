@@ -50,6 +50,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Stoat",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
+        Box::new(|cc| Ok(Box::new(app::Window::new(cc)))),
     )
 }

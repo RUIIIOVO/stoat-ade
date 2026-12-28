@@ -4,6 +4,8 @@ mod close;
 mod model;
 mod storage;
 mod sync;
+mod window;
+pub use window::Window;
 
 use crate::{
     conversation::{self, ConversationUi},
@@ -48,20 +50,17 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        Self::from_context(&cc.egui_ctx)
-    }
-    fn from_context(ctx: &Context) -> Self {
-        let (storage, mut state, warning) = Storage::load();
+    fn from_context(ctx: &Context) -> std::io::Result<Self> {
+        visual::install(ctx);
+        let (storage, mut state, warning) = Storage::load()?;
         state.recover_messages();
         state.settings.apply_theme(ctx);
-        visual::install(ctx);
         if !state.settings.restore {
             state.active = None;
             state.zoom = None;
         }
         let focus = state.active;
-        Self {
+        Ok(Self {
             state,
             storage,
             configuring: HashSet::new(),
@@ -85,7 +84,7 @@ impl App {
             notification: warning.map(|msg| (msg, Instant::now() + Duration::from_secs(10))),
             offline: None,
             next_save: Instant::now() + Duration::from_secs(1),
-        }
+        })
     }
     pub fn notice(&mut self, message: impl Into<String>) {
         self.notification = Some((message.into(), Instant::now() + Duration::from_secs(6)));
@@ -719,9 +718,7 @@ impl App {
         }
     }
     fn save_workspace(&mut self) {
-        if let Err(e) = self.storage.save(&self.state) {
-            self.notice(e.to_string());
-        }
+        self.storage.save(&self.state);
     }
 }
 impl App {
@@ -739,6 +736,17 @@ impl App {
             settings::dispatch(ctx, self);
         } else {
             self.settings_ui.cancel_terminal_key();
+        }
+        if let Some(error) = &self.storage.error {
+            egui::TopBottomPanel::bottom("workspace-save-error").show(ctx, |ui| {
+                ui.colored_label(
+                    visual::palette(ctx).negative,
+                    self.state.settings.t(
+                        "工作区未保存。请检查磁盘空间和目录权限，Stoat 会自动重试。",
+                        "Workspace not saved. Check disk space and folder permissions. Stoat will retry.",
+                    ),
+                ).on_hover_text(error.to_string());
+            });
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -758,17 +766,6 @@ impl App {
         ctx.request_repaint_after(self.next_save.saturating_duration_since(now));
     }
 }
-impl eframe::App for App {
-    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        #[cfg(target_os = "macos")]
-        crate::macos::update(ctx, _frame);
-        self.frame(ctx);
-    }
-    fn on_exit(&mut self) {
-        self.save_workspace();
-    }
-}
-
 #[cfg(all(test, unix))]
 mod integration;
 
