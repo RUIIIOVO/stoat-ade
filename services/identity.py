@@ -73,6 +73,14 @@ def initialize():
             CREATE TABLE IF NOT EXISTS grants(challenge TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES accounts(id), expires INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS sent(email TEXT, at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS snapshots(account TEXT PRIMARY KEY REFERENCES accounts(id), revision INTEGER NOT NULL, ciphertext BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS history_policy(
+                account TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+                enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), generation INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS preference_history(
+                account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL, archived_at INTEGER NOT NULL, ciphertext BLOB NOT NULL,
+                PRIMARY KEY(account,revision));
+            CREATE INDEX IF NOT EXISTS history_age ON preference_history(archived_at);
             CREATE TABLE IF NOT EXISTS revocations(
                 ticket TEXT PRIMARY KEY, session TEXT NOT NULL UNIQUE REFERENCES sessions(token) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS finished_logins(challenge TEXT PRIMARY KEY, expires INTEGER NOT NULL);
