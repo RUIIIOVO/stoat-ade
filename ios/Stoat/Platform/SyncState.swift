@@ -48,7 +48,7 @@ struct SyncVersion: Decodable, Equatable, Identifiable {
 extension MobileState {
     /// Wake for an operation in progress or its next deadline. An idle
     /// signed-out workspace with no terminal connection needs no polling.
-    func nextDelay(now: TimeInterval) -> Duration? {
+    func nextDelay(now: TimeInterval, linkWakeMs: Int? = nil) -> Duration? {
         var delays: [Duration] = []
         if let ms = cloud?.wakeMs { delays.append(.milliseconds(max(50, ms))) }
         if account?.busy == true { delays.append(.milliseconds(250)) }
@@ -56,7 +56,9 @@ extension MobileState {
         if syncSignedIn == true, let expires = account?.expiresAt {
             delays.append(.seconds(max(60, Double(expires) - now + 1)))
         }
-        if connection == "connected" && terminal {
+        if let linkWakeMs {
+            if linkWakeMs > 0 { delays.append(.milliseconds(linkWakeMs)) }
+        } else if connection == "connected" && terminal {
             delays.append(.milliseconds(120))
         } else if busy || ["connecting", "pairing", "connected"].contains(connection) {
             delays.append(.milliseconds(350))

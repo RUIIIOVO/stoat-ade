@@ -141,14 +141,16 @@ private struct VaultRequest: Decodable {
 
 private struct Response: Decodable {
     let state: MobileState?
+    let linkWakeMs: Int?
     let accountVault: VaultRequest?
     let secret: String
     let forgetSecret: Bool
 
-    enum CodingKeys: String, CodingKey { case unchanged, secret, forgetSecret, accountVault }
+    enum CodingKeys: String, CodingKey { case unchanged, secret, forgetSecret, accountVault, linkWakeMs }
 
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
+        linkWakeMs = try fields.decodeIfPresent(Int.self, forKey: .linkWakeMs)
         if try fields.decodeIfPresent(Bool.self, forKey: .unchanged) == true {
             state = nil
             accountVault = nil
@@ -274,7 +276,7 @@ private final class Engine: @unchecked Sendable {
         }
     }
 
-    func execute(_ request: Data, op: String) throws -> MobileState? {
+    func execute(_ request: Data, op: String) throws -> (state: MobileState?, linkWakeMs: Int?) {
         if handle == nil { try create() }
         do {
             try preparePairing()
@@ -285,18 +287,18 @@ private final class Engine: @unchecked Sendable {
             // but never expose a workspace until pairing storage is usable.
             guard ["poll", "sync_settings", "sync_cloud", "sync_foreground", "prefs"].contains(op) else { throw MobileFailure.keychain }
             let reply = try invoke(request)
-            guard var snapshot = reply.state else { return nil }
+            guard var snapshot = reply.state else { return (nil, reply.linkWakeMs) }
             guard ["unpaired", "revoked"].contains(snapshot.connection),
                   reply.secret.isEmpty else { throw MobileFailure.keychain }
             if !pairingWarningShown {
                 snapshot.error = MobileFailure.keychain.localized
                 pairingWarningShown = true
             }
-            return snapshot
+            return (snapshot, reply.linkWakeMs)
         }
         let reply = try invoke(request)
         try persist(reply)
-        return reply.state
+        return (reply.state, reply.linkWakeMs)
     }
 
     private func persist(_ reply: Response) throws {
@@ -347,7 +349,7 @@ final class MobileStore: ObservableObject {
     private var polling: Task<Void, Never>?
     private var pendingPoll = false
     private var receivedSnapshot = false
-    private var resumeConnection = false
+    private var linkWakeMs: Int?
     private var foreground = false
     private var sequence: UInt64 = 0
     private var lastEdit: UInt64 = 0
@@ -368,49 +370,34 @@ final class MobileStore: ObservableObject {
         case .active:
             foreground = true
             call("sync_foreground", ["active": true])
-            if resumeConnection {
-                resumeConnection = false
-                call("reconnect")
-            } else {
-                call("poll")
-            }
-            schedule()
         case .inactive:
             if foreground { call("sync_foreground", ["active": false]) }
             foreground = false
             polling?.cancel()
             polling = nil
         case .background:
-            if foreground { call("sync_foreground", ["active": false]) }
             foreground = false
             polling?.cancel()
             polling = nil
-            if ["connected", "connecting"].contains(state.connection) {
-                resumeConnection = true
-                call("disconnect")
+            if sequence != 0 {
+                // The serial queue, rather than a potentially stale view, knows
+                // whether this connection needs to resume on the next activation.
+                call("sync_foreground", ["active": false, "suspend": true])
             }
         @unknown default: break
         }
     }
 
     private func schedule() {
-        guard foreground, polling == nil, pollDelay != nil else { return }
+        polling?.cancel()
+        polling = nil
+        guard foreground, !pendingPoll,
+              let delay = state.nextDelay(now: Date().timeIntervalSince1970, linkWakeMs: linkWakeMs)
+        else { return }
         polling = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let delay = self?.pollDelay else {
-                    self?.polling = nil
-                    return
-                }
-                do { try await Task.sleep(for: delay) } catch { return }
-                if self?.foreground == true {
-                    self?.call("poll")
-                }
-            }
+            do { try await Task.sleep(for: delay) } catch { return }
+            if !Task.isCancelled, self?.foreground == true { self?.call("poll") }
         }
-    }
-
-    private var pollDelay: Duration? {
-        state.nextDelay(now: Date().timeIntervalSince1970)
     }
 
     func sync(_ cloud: SyncState, _ action: String, _ fields: [String: Any] = [:]) {
@@ -494,7 +481,7 @@ final class MobileStore: ObservableObject {
         }
         var command = fields
         command["op"] = op
-        if op == "poll", receivedSnapshot {
+        if receivedSnapshot && ["poll", "write", "resize"].contains(op) {
             command["if_revision"] = state.revision
         }
         switch op {
@@ -541,7 +528,10 @@ final class MobileStore: ObservableObject {
                 }
                 switch result {
                 case let .success(response):
-                    guard var next = response else { return }
+                    // The next wake can change without any display changes.
+                    self.linkWakeMs = response.linkWakeMs
+                    defer { self.schedule() }
+                    guard var next = response.state else { return }
                     self.receivedSnapshot = true
                     if self.lastEdit > token, self.state.active == next.active {
                         next.draft = self.state.draft
@@ -554,16 +544,7 @@ final class MobileStore: ObservableObject {
                         self.inputTimer = nil
                         self.input = TerminalBurst()
                     }
-                    if next != self.state {
-                        let now = Date().timeIntervalSince1970
-                        let oldDelay = self.state.nextDelay(now: now)
-                        self.state = next
-                        if oldDelay != next.nextDelay(now: now) {
-                            self.polling?.cancel()
-                            self.polling = nil
-                        }
-                    }
-                    self.schedule()
+                    if next != self.state { self.state = next }
                 case let .failure(error):
                     if case MobileFailure.keychain = error {
                         // Never leave an authorized workspace visible if key removal
@@ -571,7 +552,7 @@ final class MobileStore: ObservableObject {
                         let prefs = self.state.prefs
                         self.state = MobileState(prefs: prefs)
                         self.receivedSnapshot = false
-                        self.resumeConnection = false
+                        self.linkWakeMs = nil
                     }
                     self.failure = ((error as? MobileFailure) ?? .initialization).localized
                 }

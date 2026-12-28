@@ -32,6 +32,8 @@ internal class MobileController(app: Application) : AndroidViewModel(app) {
     val issue = localError.asStateFlow()
     private var queuedDraft: Runnable? = null
     private var pendingSave: String? = null
+    // Scheduling belongs to the bridge queue, not Compose's observable model.
+    private var linkWakeMs: Long? = null
     val settingsFiles = SettingsFileTransfer(app, viewModelScope) {
         dispatch("sync_settings", "action" to "import", "value" to it)
     }
@@ -39,7 +41,6 @@ internal class MobileController(app: Application) : AndroidViewModel(app) {
     private val poll = Runnable {
         if (visible.get() && core != 0L) {
             execute("poll", "if_revision" to current.value.revision)
-            schedulePoll()
         }
     }
 
@@ -72,17 +73,17 @@ internal class MobileController(app: Application) : AndroidViewModel(app) {
 
     private fun schedulePoll() {
         io.removeCallbacks(poll)
-        if (visible.get()) current.value.nextDelay()?.let { io.postDelayed(poll, it) }
+        if (visible.get()) current.value.nextDelay(linkWakeMs = linkWakeMs)?.let { io.postDelayed(poll, it) }
     }
 
-    fun foreground(active: Boolean) {
+    fun foreground(active: Boolean, suspendLink: Boolean = !active) {
         visible.set(active)
         io.removeCallbacks(poll)
+        if (!active) flushDraft()
         io.post {
-            execute("sync_foreground", "active" to active)
+            execute("sync_foreground", "active" to active, "suspend" to suspendLink)
             if (active) execute("locale", "language" to java.util.Locale.getDefault().language)
         }
-        if (!active) flushDraft()
     }
 
     fun sync(cloud: SyncState, action: String, fields: Map<String, Any>) {
@@ -138,7 +139,9 @@ internal class MobileController(app: Application) : AndroidViewModel(app) {
         try {
             val request = JSONObject().put("op", op)
             for ((key, value) in fields) request.put(key, value)
+            if (op == "write" || op == "resize") request.put("if_revision", current.value.revision)
             val response = JSONObject(NativeBridge.call(core, request.toString()))
+            linkWakeMs = if (response.has("link_wake_ms")) response.getLong("link_wake_ms") else null
             if (response.optBoolean("unchanged")) return
             response.optJSONObject("account_vault")?.let(::accountStorage)
             if (response.optBoolean("forget_secret")) {
@@ -151,9 +154,10 @@ internal class MobileController(app: Application) : AndroidViewModel(app) {
             }
             response.optString("secret").takeIf { it.isNotBlank() }?.let(::saveCredential)
             current.value = Workspace.read(response)
-            if (op != "poll") schedulePoll()
         } catch (_: Exception) {
             localError.value = "core"
+        } finally {
+            schedulePoll()
         }
     }
 

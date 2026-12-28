@@ -22,22 +22,37 @@ fn until(phone: &mut Mobile, condition: impl Fn(&Value) -> bool) -> Value {
             return v;
         }
         assert!(Instant::now() < deadline, "waiting for local fixture");
-        thread::sleep(Duration::from_millis(120));
+        let delay = phone.link_wake().unwrap_or(120);
+        assert!(delay > 0, "active fixture lost its wakeup");
+        thread::sleep(Duration::from_millis(delay));
     }
 }
 #[test]
 #[ignore = "requires a fresh isolated sqa-phone-* Herdr session with STOAT_LINK_LOOPBACK=1"]
 fn terminal_echo_with_delayed_rpc() {
-    measure(false);
+    measure(Mode::Delayed);
+}
+
+#[test]
+#[ignore = "one minute, requires a fresh isolated sqa-phone-* Herdr session with STOAT_LINK_LOOPBACK=1"]
+fn terminal_idle_then_write() {
+    measure(Mode::Idle);
 }
 
 #[test]
 #[ignore = "requires previously authorized ephemeral loopback-only relay credentials"]
 fn private_relay_echo() {
-    measure(true);
+    measure(Mode::Private);
 }
 
-fn measure(private: bool) {
+enum Mode {
+    Delayed,
+    Private,
+    Idle,
+}
+
+fn measure(mode: Mode) {
+    let private = matches!(mode, Mode::Private);
     let session = std::env::var("STOAT_HERDR_SESSION").unwrap();
     assert!(session.starts_with("sqa-phone-"));
     for key in ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "STOAT_DATA_DIR"] {
@@ -60,7 +75,7 @@ fn measure(private: bool) {
     if private {
         let config = std::fs::read_to_string(std::env::var("STOAT_QA_MOBILE").unwrap()).unwrap();
         step(&mut phone, json!({"op":"import_relay","config":config}));
-    } else {
+    } else if matches!(mode, Mode::Delayed) {
         phone.one_way = Duration::from_millis(150);
     }
     let invitation = server.view().code.unwrap();
@@ -70,17 +85,76 @@ fn measure(private: bool) {
     }
     until(&mut phone, |_| server.view().pending.is_some());
     let peer = server.view().pending.unwrap().id;
+    let approve = Instant::now();
     server.approve(&peer).unwrap();
+    until(&mut phone, |v| v["connection"] == "connected");
+    let connected = approve.elapsed();
     until(&mut phone, |v| {
         v["connection"] == "connected" && !v["hosts"].as_array().unwrap().is_empty()
     });
+    let hosts = approve.elapsed();
+    let start = Instant::now();
     step(&mut phone, json!({"op":"open","kind":"terminal","cwd":dir}));
     let ready = until(&mut phone, |v| {
         v["terminal_ready"] == true && !v["screen"].as_str().unwrap().is_empty()
     });
+    println!(
+        "approved to connected {connected:?}, hosts {hosts:?}, launch to first frame {:?}",
+        start.elapsed()
+    );
     let id = ready["active"].as_str().unwrap();
     let addr = client.list().unwrap().terminals[0].address.clone();
     let metrics = phone.worker.as_ref().unwrap().samples.clone();
+    if matches!(mode, Mode::Idle) {
+        let settle = Instant::now() + Duration::from_secs(20);
+        while phone.idle_polls < 9 {
+            assert!(Instant::now() < settle, "terminal did not settle");
+            thread::sleep(Duration::from_millis(phone.link_wake().unwrap()));
+            step(&mut phone, json!({"op":"poll"}));
+        }
+        metrics.lock().unwrap().clear();
+        let end = Instant::now() + Duration::from_secs(60);
+        let mut wakes = 0;
+        let mut snapshots = 0;
+        loop {
+            let remaining = end.saturating_duration_since(Instant::now());
+            let delay = Duration::from_millis(phone.data.link_wake_ms.unwrap());
+            assert!(!delay.is_zero());
+            thread::sleep(delay.min(remaining));
+            if Instant::now() >= end {
+                break;
+            }
+            let revision = phone.data.revision;
+            let response = step(&mut phone, json!({"op":"poll","if_revision":revision}));
+            wakes += 1;
+            if response["unchanged"] != true {
+                snapshots += 1;
+            }
+        }
+        let calls = metrics.lock().unwrap().len();
+        println!("60s idle: bridge wakes={wakes}, full snapshots={snapshots}, RPC={calls}");
+        assert!(wakes > 0 && calls > 0);
+        let start = Instant::now();
+        step(
+            &mut phone,
+            json!({"op":"write","expected":id,"text":"printf 'awake-%d\\n' 1234\r"}),
+        );
+        until(&mut phone, |v| {
+            v["screen"].as_str().unwrap().contains("awake-1234")
+        });
+        println!("echo after idle {:?}", start.elapsed());
+        assert_eq!(
+            client
+                .read(&addr, 128)
+                .unwrap()
+                .matches("awake-1234")
+                .count(),
+            1
+        );
+        client.kill(&addr).unwrap();
+        server.stop().unwrap();
+        return;
+    }
     let n = if private { 8 } else { 12 };
     for burst in [false, true] {
         let mut samples = Vec::new();
@@ -145,7 +219,7 @@ fn measure(private: bool) {
         }
         samples.sort_unstable();
         println!(
-            "private={private} burst={burst} N={n} 120ms UI polls: median {} p90 {} max {} ms",
+            "private={private} burst={burst} N={n} adaptive UI polls: median {} p90 {} max {} ms",
             (samples[n / 2 - 1] + samples[n / 2]) / 2,
             samples[(n * 9).div_ceil(10) - 1],
             samples[n - 1]

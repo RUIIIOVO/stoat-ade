@@ -430,3 +430,105 @@ fn queued_input_and_untargeted_confirmation_cannot_bypass_close_guard() {
             .all(|(_, request)| !matches!(request, Request::Close { .. }))
     );
 }
+
+#[test]
+fn background_drains_sent_messages_then_schedules_one_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let (events, tasks) = connected(&mut app);
+    let send = stage_forward(&mut app, &tasks);
+    let paused = invoke(
+        &mut app,
+        json!({"op":"sync_foreground","active":false,"suspend":true}),
+    );
+    // No more work can be added; the existing submission still owns its receipt.
+    assert_eq!(paused["link_wake_ms"], 0);
+    assert!(matches!(
+        tasks.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    ));
+    assert_eq!(app.local.deliveries.len(), 1);
+    events.send(Reply::Data(send, Ok(Response::Ok))).unwrap();
+    drop(events);
+    let paused = invoke(&mut app, json!({"op":"poll"}));
+    assert!(app.local.deliveries.is_empty());
+    assert!(app.worker.is_none());
+    assert!(app.reconnect_at.is_some());
+    assert_eq!(paused["link_wake_ms"], 0);
+    app.command(Command::Disconnect);
+    let foreground = invoke(&mut app, json!({"op":"sync_foreground","active":true}));
+    assert!(app.worker.is_none());
+    assert_eq!(foreground["connection"], "offline");
+    assert_eq!(foreground["link_wake_ms"], 0);
+}
+
+#[test]
+fn quiet_transport_does_not_starve_an_interactive_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let (events, tasks) = connected(&mut app);
+    let id = app.data.active.clone();
+    app.attached = id.clone();
+    app.data.terminal = true;
+    app.idle_polls = 32;
+    app.next_read = Instant::now() + Duration::from_millis(930);
+    let revision = app.data.revision;
+    let idle = invoke(&mut app, json!({"op":"poll","if_revision":revision}));
+    assert!(idle["link_wake_ms"].as_u64().unwrap() >= 750);
+    let revision = app.data.revision;
+    let edit = invoke(
+        &mut app,
+        json!({"op":"write","text":"x","expected":id,"if_revision":revision}),
+    );
+    assert_eq!(edit["unchanged"], true);
+    assert!(edit["link_wake_ms"].as_u64().unwrap() <= 40);
+    let (tag, request) = tasks.try_recv().unwrap();
+    assert!(matches!(request, Request::WriteEcho { .. }));
+    events
+        .send(Reply::Data(
+            tag,
+            Ok(Response::Output {
+                bytes: b"x".to_vec(),
+            }),
+        ))
+        .unwrap();
+    let echoed = invoke(&mut app, json!({"op":"poll","if_revision":revision}));
+    assert!(echoed["screen"].as_str().unwrap().contains("x"));
+}
+
+#[test]
+fn rotation_keeps_the_pairing_and_no_duplicate_refreshes_are_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let (_events, tasks) = connected(&mut app);
+    app.next_list = Instant::now();
+    app.next_read = Instant::now();
+    invoke(&mut app, json!({"op":"sync_foreground","active":false}));
+    invoke(&mut app, json!({"op":"sync_foreground","active":true}));
+    assert_eq!(app.data.connection, "connected");
+    assert_eq!(tasks.try_iter().count(), 1);
+}
+
+#[test]
+fn offline_backoff_is_bounded_even_if_only_the_initial_welcome_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    for attempt in 1..=9 {
+        let (events, _tasks) = connected(&mut app);
+        events
+            .send(Reply::Open {
+                computer: "local".into(),
+                relay_url: String::new(),
+                secret: "temporary".to_string().into(),
+            })
+            .unwrap();
+        events.send(Reply::Error("offline".into())).unwrap();
+        let offline = invoke(&mut app, json!({"op":"poll"}));
+        let delay = offline["link_wake_ms"].as_u64().unwrap();
+        let expected = (1u64 << attempt.min(5)) * 1000;
+        assert!(
+            (expected - 100..=expected).contains(&delay),
+            "unexpected delay {delay}"
+        );
+    }
+}

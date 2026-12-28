@@ -86,8 +86,9 @@ internal data class SyncHistory(
 internal data class SyncVersion(val revision: Long, val archivedAt: Long, val expiresAt: Long)
 
 // A signed-out, unpaired device with no outstanding work has no periodic wake.
-internal fun Workspace.nextDelay(nowMs: Long = System.currentTimeMillis()): Long? {
+internal fun Workspace.nextDelay(nowMs: Long = System.currentTimeMillis(), linkWakeMs: Long? = null): Long? {
     val terminalDelay = when {
+        linkWakeMs != null -> linkWakeMs.takeIf { it > 0L }
         connected && terminal -> 120L
         busy || connection in setOf("connecting", "pairing", "connected") -> 400L
         connection == "offline" -> 2_000L

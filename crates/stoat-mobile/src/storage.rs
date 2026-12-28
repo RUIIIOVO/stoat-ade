@@ -12,6 +12,7 @@ use std::{
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -56,11 +57,14 @@ fn read_sync<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Local {
-    pub fn bind(&mut self, secret: &str) {
+    pub fn bind(&mut self, secret: &str) -> bool {
         let owner = blake3::hash(secret.as_bytes()).to_hex().to_string();
         if self.owner != owner {
             self.clear();
             self.owner = owner;
+            true
+        } else {
+            false
         }
     }
     pub fn clear(&mut self) {
@@ -73,7 +77,9 @@ impl Local {
 }
 
 enum WriteRequest {
+    Draft,
     Latest,
+    Flush(mpsc::Sender<bool>),
     Checkpoint(Vec<u8>, mpsc::Sender<bool>),
 }
 
@@ -102,18 +108,39 @@ impl Store {
         let slot = pending.clone();
         let file = path.clone();
         let worker = thread::spawn(move || {
-            while let Ok(request) = rx.recv() {
+            while let Ok(mut request) = rx.recv() {
+                // Collapse an editing burst into its most recent value. Bound
+                // the window even during continuous input. Checkpoints,
+                // foreground changes and shutdown cut the window short.
+                let until = Instant::now() + Duration::from_millis(200);
+                while matches!(request, WriteRequest::Draft) {
+                    let remaining = until.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let Ok(next) = rx.recv_timeout(remaining) else {
+                        break;
+                    };
+                    request = next;
+                }
                 match request {
-                    WriteRequest::Latest => {
+                    WriteRequest::Latest | WriteRequest::Draft | WriteRequest::Flush(_) => {
                         let next = slot.lock().ok().and_then(|mut d| d.take());
-                        if writable
-                            && let Some(bytes) = next
-                            && save(&file, &bytes, false).is_err()
-                        {
+                        let durable = matches!(request, WriteRequest::Flush(_));
+                        let saved = next
+                            .is_none_or(|bytes| writable && save(&file, &bytes, durable).is_ok());
+                        if let WriteRequest::Flush(ack) = request {
+                            let _ = ack.send(saved);
+                        } else if !saved && writable {
                             let _ = err.try_send(());
                         }
                     }
                     WriteRequest::Checkpoint(bytes, ack) => {
+                        // The serial producer waits for this receipt. Any
+                        // pending edit here necessarily precedes this snapshot.
+                        if let Ok(mut pending) = slot.lock() {
+                            *pending = None;
+                        }
                         let _ = ack.send(writable && save(&file, &bytes, true).is_ok());
                     }
                 }
@@ -131,10 +158,28 @@ impl Store {
     }
 
     pub fn changed(&self, data: &Local) {
+        self.enqueue(data, WriteRequest::Latest);
+    }
+
+    pub fn draft(&self, data: &Local) {
+        self.enqueue(data, WriteRequest::Draft);
+    }
+
+    /// Queue a barrier even if the writer has already taken the bytes.
+    /// The native lifecycle callback runs on a private serial queue.
+    pub fn flush_edits(&self) -> bool {
+        let Some(signal) = &self.signal else {
+            return false;
+        };
+        let (tx, rx) = mpsc::channel();
+        signal.send(WriteRequest::Flush(tx)).is_ok() && rx.recv() == Ok(true)
+    }
+
+    fn enqueue(&self, data: &Local, request: WriteRequest) {
         if let Ok(mut pending) = self.pending.lock() {
             *pending = serde_json::to_vec(data).ok();
             if let Some(signal) = &self.signal {
-                let _ = signal.try_send(WriteRequest::Latest);
+                let _ = signal.try_send(request);
             }
         }
     }
@@ -217,5 +262,31 @@ mod tests {
         store.changed(&local);
         drop(store);
         assert_eq!(fs::read(path).unwrap(), b"{corrupt");
+    }
+
+    #[test]
+    fn draft_bursts_never_undo_checkpoints_or_lose_the_final_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, mut data) = Store::load(dir.path().into());
+        for n in 1..=50 {
+            data.panes.entry("pane".into()).or_default().draft = "edit".repeat(n);
+            store.draft(&data);
+        }
+        data.panes.get_mut("pane").unwrap().draft = "submitted".into();
+        assert!(store.checkpoint(&data));
+        let read = || {
+            let bytes = fs::read(dir.path().join("mobile-v1.json")).unwrap();
+            let local = serde_json::from_slice::<Local>(&bytes).unwrap();
+            local.panes["pane"].draft.clone()
+        };
+        assert_eq!(read(), "submitted");
+        data.panes.get_mut("pane").unwrap().draft = "background".into();
+        store.draft(&data);
+        assert!(store.flush_edits());
+        assert_eq!(read(), "background");
+        data.panes.get_mut("pane").unwrap().draft = "last".into();
+        store.draft(&data);
+        drop(store);
+        assert_eq!(read(), "last");
     }
 }

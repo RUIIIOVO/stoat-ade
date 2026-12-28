@@ -122,6 +122,10 @@ pub struct VaultRequest {
 
 #[derive(Serialize, Default)]
 pub struct View {
+    /// Next native wake for the terminal link only. Zero indicates a
+    /// manually disconnected or background link, independent of account sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_wake_ms: Option<u64>,
     pub account: AccountView,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_vault: Option<VaultRequest>,
@@ -181,6 +185,8 @@ pub(crate) struct Envelope {
 pub enum Command {
     SyncForeground {
         active: bool,
+        #[serde(default)]
+        suspend: bool,
     },
     SyncCloud {
         epoch: u64,

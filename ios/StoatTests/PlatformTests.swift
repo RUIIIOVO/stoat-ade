@@ -15,6 +15,12 @@ final class PlatformTests: XCTestCase {
         state.connection = "connected"
         state.terminal = true
         XCTAssertEqual(state.nextDelay(now: 100), .milliseconds(120))
+        XCTAssertEqual(state.nextDelay(now: 100, linkWakeMs: 24), .milliseconds(24))
+        XCTAssertEqual(state.nextDelay(now: 100, linkWakeMs: 1000), .milliseconds(150))
+        XCTAssertEqual(state.nextDelay(now: 100, linkWakeMs: 0), .milliseconds(150))
+        state.cloud = nil
+        XCTAssertNil(state.nextDelay(now: 100, linkWakeMs: 0))
+        XCTAssertEqual(state.nextDelay(now: 100, linkWakeMs: 1000), .seconds(1))
     }
 
     @MainActor
