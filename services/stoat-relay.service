@@ -1,0 +1,27 @@
+[Unit]
+Description=Stoat Iroh relay
+After=network.target stoat-sync.service
+Wants=stoat-sync.service
+
+[Service]
+DynamicUser=yes
+ExecStart=/opt/stoat/iroh-relay --config-path /opt/stoat/relay-us.toml
+Environment=TOKIO_WORKER_THREADS=2
+Environment=RUST_LOG=warn
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=160M
+CPUQuota=40%
+LimitNOFILE=512
+
+[Install]
+WantedBy=multi-user.target

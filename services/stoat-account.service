@@ -1,0 +1,27 @@
+[Unit]
+Description=Stoat sign-in and preference sync
+After=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=stoat-account
+StateDirectoryMode=0700
+EnvironmentFile=/etc/stoat/account.env
+WorkingDirectory=/opt/stoat
+ExecStart=/usr/bin/python3 -s -B /opt/stoat/accounts.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=128M
+TasksMax=60
+CPUQuota=40%
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

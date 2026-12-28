@@ -1,0 +1,26 @@
+[Unit]
+Description=Stoat local relay permits
+After=network.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=stoat-sync
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -I -B /opt/stoat/stoat_sync.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+RestrictAddressFamilies=AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=96M
+CPUQuota=25%
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
