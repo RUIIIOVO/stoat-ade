@@ -14,8 +14,14 @@ import javax.crypto.spec.GCMParameterSpec
 internal class CredentialVault(
     dir: File,
     private val alias: String = "dev.stoat.mobile.pairing.v1",
+    filename: String = "desktop.credential",
 ) {
-    private val file = AtomicFile(File(dir, "desktop.credential"))
+    companion object {
+        fun account(dir: File) =
+            CredentialVault(dir, "dev.stoat.mobile.account.v1", "account.credential")
+    }
+
+    private val file = AtomicFile(File(dir, filename))
     private val store by lazy { KeyStore.getInstance("AndroidKeyStore").apply { load(null) } }
 
     private fun existingKey() = store.getKey(alias, null) as? SecretKey
@@ -35,9 +41,14 @@ internal class CredentialVault(
         return generator.generateKey()
     }
 
-    fun read(): String? {
-        if (!file.baseFile.exists()) return null
-        val bytes = file.readFully()
+    fun readBytes(): ByteArray? {
+        // AtomicFile may need to recover its backup even when the base is absent.
+        val bytes = try {
+            file.readFully()
+        } catch (error: java.io.FileNotFoundException) {
+            if (file.baseFile.exists() || File(file.baseFile.path + ".bak").exists()) throw error
+            return null
+        }
         require(bytes.size >= 29 && bytes.first() == 1.toByte())
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(
@@ -45,7 +56,11 @@ internal class CredentialVault(
             checkNotNull(existingKey()),
             GCMParameterSpec(128, bytes, 1, 12),
         )
-        val plain = cipher.doFinal(bytes, 13, bytes.size - 13)
+        return cipher.doFinal(bytes, 13, bytes.size - 13)
+    }
+
+    fun read(): String? {
+        val plain = readBytes() ?: return null
         return try {
             String(plain, Charsets.UTF_8)
         } finally {
@@ -54,16 +69,20 @@ internal class CredentialVault(
     }
 
     fun save(value: String) {
+        val plain = value.toByteArray(Charsets.UTF_8)
+        try {
+            saveBytes(plain)
+        } finally {
+            plain.fill(0)
+        }
+    }
+
+    fun saveBytes(plain: ByteArray) {
+        require(plain.isNotEmpty())
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, existingKey() ?: newKey())
         require(cipher.iv.size == 12)
-        val plain = value.toByteArray(Charsets.UTF_8)
-        val ciphertext =
-            try {
-                cipher.doFinal(plain)
-            } finally {
-                plain.fill(0)
-            }
+        val ciphertext = cipher.doFinal(plain)
         val out = file.startWrite()
         try {
             out.write(1)
@@ -74,10 +93,19 @@ internal class CredentialVault(
             file.failWrite(out)
             throw failure
         }
+        // Some Android versions only log a failed atomic rename. Do not
+        // acknowledge the replacement until the new record is readable.
+        val stored = checkNotNull(readBytes())
+        try {
+            check(stored.contentEquals(plain))
+        } finally {
+            stored.fill(0)
+        }
     }
 
     fun forget() {
         file.delete()
         if (store.containsAlias(alias)) store.deleteEntry(alias)
+        check(!file.baseFile.exists() && !File(file.baseFile.path + ".bak").exists())
     }
 }

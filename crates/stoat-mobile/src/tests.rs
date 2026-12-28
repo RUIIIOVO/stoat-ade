@@ -362,3 +362,58 @@ fn missing_local_pane_draft_is_recoverable_but_not_actionable() {
     app.local.bind("another-pair");
     assert!(app.local.panes.is_empty());
 }
+
+#[test]
+fn account_storage_and_pairing_do_not_reset_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    app.account.load();
+    let startup = invoke(&mut app, json!({"op":"poll"}));
+    let id = startup["account_vault"]["id"].as_u64().unwrap();
+    assert_eq!(startup["account_vault"]["op"], "load");
+    assert!(app.account.value(id).is_none());
+    app.account_complete(id, false, b"");
+    let locked = invoke(
+        &mut app,
+        json!({"op":"poll","if_revision":startup["revision"]}),
+    );
+    assert_eq!(locked["account"]["status"], "locked");
+    let export = invoke(&mut app, json!({"op":"sync_settings","action":"export"}));
+    assert!(
+        export["sync_preview"]
+            .as_str()
+            .unwrap()
+            .contains("language")
+    );
+    let retry = invoke(
+        &mut app,
+        json!({"op":"sync_settings","action":"retry_account"}),
+    );
+    let next = retry["account_vault"]["id"].as_u64().unwrap();
+    assert_ne!(id, next);
+    let fake = "sensitive-account-fixture";
+    app.account_complete(id, true, b"");
+    app.account_complete(next, true, fake.as_bytes());
+    let damaged = invoke(&mut app, json!({"op":"poll"}));
+    assert!(!damaged.to_string().contains(fake));
+    assert_eq!(damaged["account"]["status"], "damaged");
+    let unpaired = invoke(&mut app, json!({"op":"forget"}));
+    assert_eq!(unpaired["account"]["status"], "damaged");
+    assert_eq!(unpaired["forget_secret"], true);
+    app.data.connection = "offline".into();
+    app.secret = Zeroizing::new("paired-secret-fixture".into());
+    let remove = invoke(
+        &mut app,
+        json!({"op":"sync_settings","action":"remove_account"}),
+    );
+    app.account_complete(remove["account_vault"]["id"].as_u64().unwrap(), true, b"");
+    let removed = invoke(&mut app, json!({"op":"poll"}));
+    assert_eq!(removed["account"]["status"], "forgotten");
+    assert_eq!(removed["connection"], "offline");
+    assert_eq!(removed["forget_secret"], false);
+    assert!(app.secret.as_str() == "paired-secret-fixture");
+    drop(app);
+    let bytes = std::fs::read_to_string(dir.path().join("mobile-v1.json")).unwrap();
+    assert!(!bytes.contains(fake));
+    assert!(!bytes.contains("paired-secret-fixture"));
+}

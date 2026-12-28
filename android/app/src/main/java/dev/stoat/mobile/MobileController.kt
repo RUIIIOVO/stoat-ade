@@ -23,6 +23,7 @@ internal class MobileController(app: Application) : AndroidViewModel(app) {
     private val io = Handler(thread.looper)
     private val main = Handler(Looper.getMainLooper())
     private val vault = CredentialVault(app.noBackupFilesDir)
+    private val accountVault = CredentialVault.account(app.noBackupFilesDir)
     private var core = 0L
     private val visible = AtomicBoolean(false)
     private val current = MutableStateFlow(Workspace())
@@ -69,8 +70,9 @@ internal class MobileController(app: Application) : AndroidViewModel(app) {
                     io.postDelayed(
                         this,
                         when {
-                            current.value.connection in setOf("unpaired", "revoked") -> 1500L
                             current.value.connected && current.value.terminal -> 120L
+                            current.value.account.busy || current.value.syncStatus == "busy" -> 250L
+                            current.value.connection in setOf("unpaired", "revoked") -> 1500L
                             else -> 400L
                         },
                     )
@@ -99,6 +101,37 @@ internal class MobileController(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun accountStorage(request: JSONObject) {
+        val id = request.getLong("id")
+        var data = ByteArray(0)
+        var ok = false
+        try {
+            when (request.getString("op")) {
+                "load" -> data = accountVault.readBytes() ?: ByteArray(0)
+                "store" -> {
+                    val value = checkNotNull(NativeBridge.accountValue(core, id))
+                    try {
+                        accountVault.saveBytes(value)
+                    } finally {
+                        value.fill(0)
+                    }
+                }
+                "clear" -> accountVault.forget()
+                else -> return
+            }
+            ok = true
+        } catch (_: Exception) {
+            // Rust retains the pending operation. A locked Keystore must not
+            // disconnect a terminal or look like an absent account.
+        } finally {
+            try {
+                NativeBridge.accountComplete(core, id, ok, data)
+            } finally {
+                data.fill(0)
+            }
+        }
+    }
+
     private fun execute(op: String, vararg fields: Pair<String, Any>) {
         if (core == 0L) return
         try {
@@ -106,6 +139,7 @@ internal class MobileController(app: Application) : AndroidViewModel(app) {
             for ((key, value) in fields) request.put(key, value)
             val response = JSONObject(NativeBridge.call(core, request.toString()))
             if (response.optBoolean("unchanged")) return
+            response.optJSONObject("account_vault")?.let(::accountStorage)
             if (response.optBoolean("forget_secret")) {
                 pendingSave = null
                 try {
@@ -116,6 +150,10 @@ internal class MobileController(app: Application) : AndroidViewModel(app) {
             }
             response.optString("secret").takeIf { it.isNotBlank() }?.let(::saveCredential)
             current.value = Workspace.read(response)
+            if (op == "sync_settings" && visible.get() && current.value.account.busy) {
+                io.removeCallbacks(poll)
+                io.postDelayed(poll, 200L)
+            }
         } catch (_: Exception) {
             localError.value = "core"
         }

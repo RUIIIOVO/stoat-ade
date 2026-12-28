@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 type Service = Arc<Mutex<Mobile>>;
 static CLIENTS: LazyLock<Mutex<HashMap<usize, Service>>> =
@@ -23,7 +23,9 @@ fn create(dir: &str, name: &str) -> usize {
         return 0;
     }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let app = Arc::new(Mutex::new(Mobile::new(dir.into(), name)));
+    let mut mobile = Mobile::new(dir.into(), name);
+    mobile.account.load();
+    let app = Arc::new(Mutex::new(mobile));
     let Ok(mut map) = CLIENTS.lock() else {
         return 0;
     };
@@ -35,6 +37,24 @@ fn call(id: usize, input: &str) -> Option<String> {
     let app = CLIENTS.lock().ok()?.get(&id)?.clone();
     let mut app = app.lock().ok()?;
     Some(app.call(input))
+}
+
+// Account secrets are transported separately from serializable snapshots.
+// The sequence number also rejects late callbacks after another vault change.
+const MAX_CREDENTIAL: usize = 1024;
+
+fn account_value(id: usize, request: u64) -> Option<Zeroizing<String>> {
+    let app = CLIENTS.lock().ok()?.get(&id)?.clone();
+    app.lock().ok()?.account.value(request)
+}
+
+fn account_complete(id: usize, request: u64, success: bool, bytes: &[u8]) {
+    let Some(app) = CLIENTS.lock().ok().and_then(|map| map.get(&id).cloned()) else {
+        return;
+    };
+    if let Ok(mut mobile) = app.lock() {
+        mobile.account_complete(request, success, bytes);
+    }
 }
 
 fn destroy(id: usize) {
@@ -75,9 +95,40 @@ unsafe extern "C" fn stoat_mobile_call(core: *mut c_void, input: *const c_char) 
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn stoat_mobile_account_value(core: *mut c_void, request: u64) -> *mut c_char {
+    catch_unwind(|| {
+        let mut data = account_value(core as usize, request)?;
+        Some(CString::new(std::mem::take(&mut *data)).ok()?.into_raw())
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn stoat_mobile_account_complete(
+    core: *mut c_void,
+    request: u64,
+    success: bool,
+    bytes: *const u8,
+    len: usize,
+) {
+    let _ = catch_unwind(|| {
+        let valid = len <= MAX_CREDENTIAL && (len == 0 || !bytes.is_null());
+        let value = if valid && len > 0 {
+            // SAFETY: The native worker owns len readable bytes for this call.
+            unsafe { std::slice::from_raw_parts(bytes, len) }
+        } else {
+            &[]
+        };
+        account_complete(core as usize, request, success && valid, value);
+    });
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn stoat_mobile_free(result: *mut c_char) {
     if !result.is_null() {
-        // SAFETY: result came from stoat_mobile_call and is freed exactly once.
+        // SAFETY: result is an owned C string returned by this library, freed once.
         unsafe { CString::from_raw(result) }
             .into_bytes_with_nul()
             .zeroize();
@@ -94,8 +145,8 @@ mod android {
     use super::*;
     use jni::{
         JNIEnv,
-        objects::{GlobalRef, JObject, JString},
-        sys::{jlong, jstring},
+        objects::{GlobalRef, JByteArray, JObject, JString},
+        sys::{jboolean, jbyteArray, jlong, jstring},
     };
     use std::sync::OnceLock;
     static APPLICATION: OnceLock<GlobalRef> = OnceLock::new();
@@ -153,6 +204,47 @@ mod android {
                 .map(JString::into_raw)
                 .unwrap_or(ptr::null_mut())
         })
+    }
+
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_dev_stoat_mobile_NativeBridge_accountValue(
+        env: JNIEnv,
+        _bridge: JObject,
+        id: jlong,
+        request: jlong,
+    ) -> jbyteArray {
+        catch_unwind(AssertUnwindSafe(|| {
+            let data = account_value(id as usize, request as u64)?;
+            Some(env.byte_array_from_slice(data.as_bytes()).ok()?.into_raw())
+        }))
+        .ok()
+        .flatten()
+        .unwrap_or(ptr::null_mut())
+    }
+
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_dev_stoat_mobile_NativeBridge_accountComplete(
+        env: JNIEnv,
+        _bridge: JObject,
+        id: jlong,
+        request: jlong,
+        success: jboolean,
+        bytes: JByteArray,
+    ) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let data = env
+                .get_array_length(&bytes)
+                .ok()
+                .filter(|size| (*size as usize) <= MAX_CREDENTIAL)
+                .and_then(|_| env.convert_byte_array(&bytes).ok())
+                .map(Zeroizing::new);
+            account_complete(
+                id as usize,
+                request as u64,
+                success != 0 && data.is_some(),
+                data.as_ref().map_or(&[], |v| v.as_slice()),
+            );
+        }));
     }
 
     #[unsafe(no_mangle)]

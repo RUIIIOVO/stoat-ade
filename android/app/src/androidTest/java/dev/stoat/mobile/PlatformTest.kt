@@ -46,6 +46,55 @@ class PlatformTest {
     }
 
     @Test
+    fun accountAndPairingUseDifferentEncryptedRecords() = isolated { dir ->
+        val alias = "test.stoat." + UUID.randomUUID()
+        val pairing = CredentialVault(dir, alias)
+        fun account() = CredentialVault(dir, "$alias.account", "account.credential")
+        try {
+            pairing.save("phone")
+            account().saveBytes("login".toByteArray())
+            assertEquals("login", account().read())
+            account().saveBytes("revoke".toByteArray())
+            assertEquals("phone", pairing.read())
+            pairing.forget()
+            assertEquals("revoke", account().read())
+            pairing.save("new phone")
+            account().forget()
+            assertEquals("new phone", pairing.read())
+            assertNull(account().read())
+        } finally {
+            pairing.forget()
+            account().forget()
+        }
+    }
+
+    @Test
+    fun failedAccountLookupCanRetryWithoutPublishingTheCredential() = isolated { dir ->
+        val core = NativeBridge.create(app, dir.absolutePath, "Android")
+        fun poll() = JSONObject(NativeBridge.call(core, """{"op":"poll"}"""))
+        try {
+            val initial = poll()
+            val read = initial.getJSONObject("account_vault")
+            assertEquals("load", read.getString("op"))
+            val id = read.getLong("id")
+            assertNull(NativeBridge.accountValue(core, id))
+            NativeBridge.accountComplete(core, id, false, ByteArray(0))
+            assertEquals("locked", Workspace.read(poll()).account.status)
+            val reply = NativeBridge.call(core, """{"op":"sync_settings","action":"retry_account"}""")
+            val next = JSONObject(reply).getJSONObject("account_vault").getLong("id")
+            assertNotEquals(id, next)
+            NativeBridge.accountComplete(core, id, true, ByteArray(0))
+            NativeBridge.accountComplete(core, next, true, "private-fixture".toByteArray())
+            val result = poll()
+            assertEquals("damaged", Workspace.read(result).account.status)
+            assertFalse(result.toString().contains("private-fixture"))
+            assertEquals("unpaired", Workspace.read(result).connection)
+        } finally {
+            NativeBridge.destroy(core)
+        }
+    }
+
+    @Test
     fun nativeLifecycleAndPreferencesAreIsolated() = isolated { dir ->
         fun start() = NativeBridge.create(app, dir.absolutePath, "Android 验收")
         fun call(core: Long, data: JSONObject): Workspace =
