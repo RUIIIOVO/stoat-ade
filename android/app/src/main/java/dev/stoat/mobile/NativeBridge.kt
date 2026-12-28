@@ -147,6 +147,9 @@ internal data class AccountInfo(
     val canLogout: Boolean = false,
     val emailHint: String = "",
     val providers: List<String> = emptyList(),
+    val linkable: List<String> = emptyList(),
+    val linkProvider: String = "",
+    val linkCode: String = "",
     val emailEnabled: Boolean = false,
     val expiresAt: Long = 0,
 ) {
@@ -154,6 +157,7 @@ internal data class AccountInfo(
         fun read(json: JSONObject?): AccountInfo {
             if (json == null) return AccountInfo()
             val providers = json.optJSONArray("providers") ?: JSONArray()
+            val linkable = json.optJSONArray("linkable") ?: JSONArray()
             return AccountInfo(
                 status = json.optString("status", "guest"),
                 message = json.optString("message"),
@@ -163,6 +167,9 @@ internal data class AccountInfo(
                 canLogout = json.optBoolean("can_logout"),
                 emailHint = json.optString("email_hint"),
                 providers = List(providers.length()) { providers.getString(it) },
+                linkable = List(linkable.length()) { linkable.getString(it) },
+                linkProvider = json.optString("link_provider"),
+                linkCode = json.optString("link_code"),
                 emailEnabled = json.optBoolean("email_enabled"),
                 expiresAt = json.optLong("expires_at"),
             )

@@ -89,6 +89,9 @@ struct AccountInfo: Decodable, Equatable {
     let status, message, emailHint: String
     let busy, retry, canLogin, canRetry, canLogout: Bool
     let providers: [String]
+    var linkable: [String]? = nil
+    var linkProvider: String? = nil
+    var linkCode: String? = nil
     let emailEnabled: Bool
     let expiresAt: UInt64
 }

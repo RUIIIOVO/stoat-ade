@@ -11,6 +11,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 import identity as auth
+import linking
 import login_view
 import stoat_sync
 
@@ -36,6 +37,9 @@ class Flow:
     attempts: int = 0
     deadline: float = 0
     verified: bool = False
+    link: linking.Request | None = None
+    provider_email: str = ""
+    resend: str = "1"
 
 
 def inputs(value):
@@ -84,7 +88,21 @@ class Login(stoat_sync.Preferences):
                 return token
         return ""
 
+    def manage_link(self):
+        status, reply = linking.device(self.command, self.token(), self.headers.get("X-Stoat-Link", ""),
+                                       self.headers.get("X-Stoat-Provider", ""))
+        if reply:
+            return self.respond(status, data=json.dumps(reply).encode(), mime="application/json")
+        return self.respond(status)
+
+    def do_PUT(self):
+        if self.path == "/v1/links":
+            return self.manage_link()
+        return super().do_PUT()
+
     def do_DELETE(self):
+        if self.path == "/v1/links":
+            return self.manage_link()
         if self.path != "/v1/session":
             return self.respond(404)
         # Repeating a sign-out is safe when the first response was lost.
@@ -96,6 +114,8 @@ class Login(stoat_sync.Preferences):
         self.respond(204)
 
     def do_POST(self):
+        if self.path == "/v1/links":
+            return self.manage_link()
         if self.path == "/v1/session":
             if not self.token():
                 return self.respond(401)
@@ -123,6 +143,8 @@ class Login(stoat_sync.Preferences):
     def browser(self):
         try:
             path = urlsplit(self.path)
+            if self.command == "GET" and self.path == "/link":
+                return self.begin(None)
             if self.command == "GET" and path.path == "/login":
                 return self.begin(inputs(path.query).get("request", ""))
             cookie = SimpleCookie(self.headers.get("Cookie", ""))
@@ -152,11 +174,13 @@ class Login(stoat_sync.Preferences):
             return self.page(self.view.error())
 
     def begin(self, challenge):
-        if not re.fullmatch("[a-f0-9]{64}", challenge):
+        if challenge is not None and not re.fullmatch("[a-f0-9]{64}", challenge):
             raise auth.Denied("请从 Stoat 设置发起登录。")
         now = time.monotonic()
         sid = secrets.token_urlsafe()
-        flow = Flow(challenge, now + auth.LOGIN_TTL)
+        flow = Flow(challenge or "", now + auth.LOGIN_TTL)
+        if challenge is None:
+            flow.stage = "device"
         with FLOW_LOCK:
             for key in list(FLOWS):
                 if FLOWS[key].expires <= now:
@@ -164,6 +188,8 @@ class Login(stoat_sync.Preferences):
             if len(FLOWS) >= 512:
                 return self.page(self.view.error("busy"), status=429)
             FLOWS[sid] = flow
+        if flow.stage == "device":
+            return self.page(self.view.link_device(flow.csrf), sid)
         enabled = {key for key in (*LABELS, "email") if auth.configured(key)}
         self.page(self.view.choose(flow.csrf, enabled), sid)
 
@@ -177,6 +203,15 @@ class Login(stoat_sync.Preferences):
         flow.verifier = flow.nonce = ""
         subject, email, trusted = auth.profile(flow.provider, args["code"], verifier, nonce)
         flow.subject = subject
+        if flow.link:
+            if trusted and email and not email.lower().endswith("@users.noreply.github.com"):
+                flow.provider_email = auth.email_key(email)
+            linking.check(flow.link, subject, flow.provider_email)
+            # Never accept a replacement destination, from the provider or the form.
+            flow.claim = auth.Claim(flow.link.email, flow.provider, subject)
+            flow.stage = "verify_address"
+            return self.page(self.view.link_proof(flow.csrf, flow.provider, auth.email_hint(flow.link.email),
+                                                  self.link_identity(flow)))
         flow.claim = auth.propose(flow.provider, subject, email, trusted)
         if not flow.claim:
             flow.stage = "address"
@@ -187,7 +222,15 @@ class Login(stoat_sync.Preferences):
             return self.page(self.view.verify_address(flow.csrf, flow.provider, flow.claim.email))
         return self.confirm(flow)
 
+    @staticmethod
+    def link_identity(flow):
+        if flow.provider_email:
+            return auth.email_hint(flow.provider_email)
+        return LABELS[flow.provider] + " · …" + flow.subject[-4:]
+
     def challenge(self, flow):
+        if flow.link:
+            linking.check(flow.link, flow.subject, flow.provider_email)
         try:
             code = auth.send_otp(flow.claim.email)
         except auth.Denied:
@@ -198,19 +241,37 @@ class Login(stoat_sync.Preferences):
         flow.attempts = 5
         flow.deadline = time.monotonic() + 300
         flow.stage = "otp"
+        if flow.link:
+            # A page reload must not resubmit an earlier resend button.
+            flow.resend = secrets.token_urlsafe()
         return self.otp_page(flow)
 
     def otp_page(self, flow, status=""):
-        self.page(self.view.otp(flow.csrf, flow.claim.email, status))
+        email = auth.email_hint(flow.link.email) if flow.link else flow.claim.email
+        self.page(self.view.otp(flow.csrf, email, status, flow.resend))
 
     def confirm(self, flow):
         flow.stage = "confirm"
+        if flow.link:
+            linking.check(flow.link, flow.subject, flow.provider_email)
+            return self.page(self.view.link_proof(flow.csrf, flow.provider, auth.email_hint(flow.link.email),
+                                                  self.link_identity(flow), confirm=True))
         self.page(self.view.confirm(flow.csrf, flow.claim.email, flow.challenge, flow.provider,
                                    linked=bool(flow.claim.linked_account), existing=flow.claim.existing))
 
     def submit(self, flow, path, body):
         provider = path[1:]
-        if flow.stage == "choose" and provider in auth.PROVIDERS and auth.configured(provider):
+        if path == "/link" and flow.stage == "device":
+            flow.link = linking.claim(body.get("device", ""))
+            flow.provider = flow.link.provider
+            flow.stage = "link_choice"
+            flow.expires = min(flow.expires, flow.link.expires)
+            return self.page(self.view.link_choice(flow.csrf, flow.provider, auth.email_hint(flow.link.email)))
+        if flow.stage in ("choose", "link_choice") and provider in auth.PROVIDERS and auth.configured(provider):
+            if flow.link:
+                if provider != flow.link.provider:
+                    return self.page(self.view.error("stale"), status=403)
+                linking.check(flow.link)
             flow.provider = provider
             flow.stage = "oauth"
             flow.verifier = secrets.token_urlsafe(48)
@@ -225,7 +286,7 @@ class Login(stoat_sync.Preferences):
             flow.claim = auth.Claim(address, flow.provider, flow.subject)
             return self.challenge(flow)
         elif path == "/email" and (flow.stage == "verify_address" or (
-                flow.stage == "otp" and body.get("resend") == "1")):
+                flow.stage == "otp" and matches(flow.resend, body.get("resend", "")))):
             return self.challenge(flow)
         elif path == "/verify" and flow.stage == "otp":
             if flow.deadline <= time.monotonic() or flow.attempts <= 0:
@@ -239,6 +300,11 @@ class Login(stoat_sync.Preferences):
             return self.confirm(flow)
         elif path == "/approve" and flow.stage == "confirm":
             flow.stage = "done"
+            if flow.link:
+                if not flow.verified or not flow.subject or flow.deadline <= time.monotonic():
+                    raise auth.Denied("验证码已失效，请重新登录。")
+                remaining = linking.check(flow.link, flow.subject, flow.provider_email, approve=True)
+                return self.page(self.view.link_success(remaining))
             auth.approve(flow.challenge, flow.claim, flow.verified)
             self.page(self.view.success(auth.GRANT_TTL))
         else:

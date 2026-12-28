@@ -199,6 +199,7 @@ def _session(db, token, now):
         "profile": {
             "id": user, "email_hint": email_hint(email), "providers": providers,
             "email_enabled": configured("email"), "expires_at": expires,
+            "linkable": [p for p in PROVIDERS if p not in providers and configured(p) and configured("email")],
         },
     }
 

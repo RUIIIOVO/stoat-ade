@@ -36,12 +36,15 @@ pub struct AccountProfile {
     pub email_hint: String,
     /// Third-party identities linked to this account, independent of email OTP.
     pub providers: Vec<String>,
+    /// Older servers do not advertise manual linking.
+    #[serde(default)]
+    pub linkable: Vec<String>,
     pub email_enabled: bool,
     /// Absolute expiration according to the server, in UTC Unix seconds.
     pub expires_at: u64,
 }
 
-fn sha256_hex(data: &[u8]) -> String {
+pub(super) fn sha256_hex(data: &[u8]) -> String {
     digest(&SHA256, data)
         .as_ref()
         .iter()
@@ -191,6 +194,26 @@ impl Account {
             return Err(Error::Code);
         }
         restore(self.token.clone(), self.ticket.clone(), self.active.clone())
+    }
+
+    pub(super) async fn linked_profile(
+        &self,
+        response: reqwest::Response,
+        provider: &str,
+    ) -> Result<Arc<Account>, Error> {
+        let updated = read_session(
+            response,
+            Some((&self.token, &self.ticket)),
+            self.active.clone(),
+        )
+        .await?;
+        if updated.profile.id != self.profile.id
+            || updated.profile.expires_at != self.profile.expires_at
+            || !updated.profile.providers.iter().any(|p| p == provider)
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(updated)
     }
 
     /// Replace the live credential with this delete-only ticket in the vault
@@ -348,6 +371,7 @@ fn decode(
             .profile
             .providers
             .iter()
+            .chain(data.profile.linkable.iter())
             .any(|s| !matches!(s.as_str(), "google" | "github"))
     {
         return Err(Error::Invalid);
@@ -396,6 +420,21 @@ mod tests {
             Arc::new(AtomicBool::new(true)),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn linking_is_opt_in_and_requires_a_live_session_and_an_available_method() {
+        let legacy = account(&wire());
+        assert!(legacy.profile().linkable.is_empty());
+        assert!(matches!(legacy.link("github"), Err(Error::Conflict)));
+        assert!(matches!(legacy.link("email"), Err(Error::Invalid)));
+        let mut data = wire();
+        data["profile"]["providers"] = json!(["google"]);
+        data["profile"]["linkable"] = json!(["github"]);
+        let user = account(&data);
+        assert!(matches!(user.link("google"), Err(Error::Conflict)));
+        user.deactivate();
+        assert!(matches!(user.link("github"), Err(Error::Code)));
     }
 
     #[test]

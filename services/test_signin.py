@@ -1,4 +1,5 @@
 """Exercise browser and native handoff with a disposable DB and local mail sink."""
+import concurrent.futures
 import http.client
 import json
 import os
@@ -27,6 +28,7 @@ class SigninTests(unittest.TestCase):
         self.mail = self.enterContext(patch.object(accounts.auth, "send_otp", return_value="010234"))
         self.profile = self.enterContext(patch.object(accounts.auth, "profile"))
         self.enterContext(patch.object(accounts, "FLOWS", {}))
+        self.enterContext(patch.object(accounts.linking, "PENDING", {}))
         accounts.auth.initialize()
         self.server = self.enterContext(accounts.ThreadingHTTPServer(("127.0.0.1", 0), accounts.Login))
         self.runner = threading.Thread(target=self.server.serve_forever, kwargs=dict(poll_interval=0.01), daemon=True)
@@ -211,6 +213,211 @@ class SigninTests(unittest.TestCase):
         second = self.finish()
         self.assertNotEqual(second["profile"]["id"],first["profile"]["id"])
 
+
+    def device_login(self, email="owner@example.org"):
+        proof = secrets.token_urlsafe(32)
+        accounts.auth.approve(accounts.auth.digest(proof), accounts.auth.Claim(email), True)
+        return accounts.auth.redeem(proof)
+
+    def device(self, issued, method, code="ABCDE-FG234", provider="github"):
+        headers = {"X-Stoat-Link": accounts.auth.digest(code.replace("-", "")),
+                   "X-Stoat-Provider": provider}
+        if issued:
+            headers["Authorization"] = "Bearer " + issued["token"]
+        return self.request(method, "/v1/links", headers=headers)
+
+    def link_page(self, code="ABCDE-FG234", locale="zh"):
+        status, page = self.request("GET", "/link", headers={"Accept-Language": locale})
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"@example.org", page)
+        self.assertIn(b'action="/link"', page)
+        self.assertNotIn(b"?request=", page)
+        self.csrf = re.search(rb'name="csrf" value="([^"]+)"',page)[1].decode()
+        return self.submit("/link",device=code)[1].decode()
+
+    def link_start(self, owner, identity=("456", "different@example.org", True), provider="github"):
+        self.assertEqual(self.device(owner,"PUT",provider=provider)[0],201)
+        page = self.link_page()
+        self.assertIn("o***@example.org",page)
+        self.assertNotIn("owner@example.org",page)
+        self.assertIn(f'action="/{provider}"',page)
+        self.assertNotIn(owner["token"],page)
+        self.assertNotIn(owner["key"],page)
+        self.assertEqual(self.submit("/email")[0],403)
+        self.assertEqual(self.submit("/"+("github" if provider=="google" else "google"))[0],403)
+        self.profile.return_value = identity
+        return self.callback(provider,self.oauth(provider)["state"]).decode()
+
+    def link_verify(self):
+        self.mail.assert_not_called()
+        self.assertEqual(self.submit("/approve")[0],403)
+        page = self.submit("/email",email="bystander@example.net")[1]
+        self.mail.assert_called_once_with("owner@example.org")
+        self.assertNotIn(b"owner@example.org",page)
+        self.assertEqual(self.submit("/approve")[0],403)
+        page = self.submit("/verify",code="010234")[1].decode()
+        self.assertIn("确认绑定",page)
+        self.assertNotIn("owner@example.org",page)
+
+    def test_explicit_link_is_not_an_account_or_a_session(self):
+        owner = self.device_login()
+        self.assertEqual(set(owner["profile"]["linkable"]),{"google","github"})
+        page = self.link_start(owner)
+        self.assertIn("d***@example.org",page)
+        self.assertNotIn("different@example.org",page)
+        self.assertEqual(self.device(owner,"POST")[0],202)
+        self.link_verify()
+        self.assertEqual(self.device(owner,"POST")[0],202)
+        self.assertIn("已确认绑定请求",self.submit("/approve")[1].decode())
+        self.assertNotIn("已确认绑定请求",self.submit("/approve")[1].decode())
+        # The browser cannot log the user in or redeem the device approval.
+        self.assertEqual(self.exchange()[0],202)
+        self.assertEqual(accounts.auth.restore(owner["token"])["profile"]["providers"],[])
+        status, payload = self.device(owner,"POST")
+        self.assertEqual(status,200)
+        restored = json.loads(payload)
+        self.assertNotIn("token",restored)
+        self.assertNotIn("ticket",restored)
+        self.assertEqual(restored["key"],owner["key"])
+        self.assertEqual(restored["profile"]["id"],owner["profile"]["id"])
+        self.assertEqual(restored["profile"]["expires_at"],owner["profile"]["expires_at"])
+        self.assertEqual(restored["profile"]["providers"],["github"])
+        self.assertEqual(restored["profile"]["linkable"],["google"])
+        self.assertEqual(self.device(owner,"POST")[0],200)
+        self.assertEqual(self.device(owner,"PUT","ABCDE-FG235")[0],409)
+        with accounts.auth.transaction() as db:
+            self.assertEqual(db.execute("SELECT email FROM accounts").fetchall(),[("owner@example.org",)])
+            self.assertEqual(db.execute("SELECT count(*) FROM sessions").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM identities").fetchone()[0],1)
+        self.begin()
+        self.profile.return_value = ("456","renamed@example.com",True)
+        self.callback("github", self.oauth("github")["state"])
+        self.assertEqual(self.finish()["profile"]["id"], owner["profile"]["id"])
+
+    def test_link_only_accepts_one_browser_and_same_active_session(self):
+        owner = self.device_login()
+        second = self.device_login()
+        self.assertEqual(self.device(None,"PUT")[0],401)
+        self.assertEqual(self.device({"token":owner["ticket"]},"PUT")[0],401)
+        self.assertEqual(self.device(owner,"PUT",provider="email")[0],400)
+        self.assertEqual(self.device(owner,"PUT")[0],201)
+        self.assertEqual(self.device(owner,"PUT")[0],409)
+        self.assertEqual(self.device(second,"DELETE")[0],410)
+        self.assertEqual(self.device(second,"POST")[0],410)
+        self.assertNotIn("o***@example.org",self.link_page("wrong"))
+        self.assertIn("o***@example.org",self.link_page())
+        self.assertNotIn("o***@example.org",self.link_page())
+        self.assertEqual(self.device(owner,"DELETE")[0],204)
+        self.assertEqual(self.device(owner,"POST")[0],410)
+        self.mail.assert_not_called()
+
+    def test_revoke_or_cancel_before_email_prevents_sending(self):
+        for action in ("revoke","cancel","replace","expire"):
+            with self.subTest(action=action):
+                accounts.linking.PENDING.clear()
+                owner = self.device_login()
+                self.link_start(owner,("google-sub","thirdparty@example.com",False),"google")
+                if action=="revoke":
+                    accounts.auth.revoke(owner["ticket"],by_ticket=True)
+                elif action=="cancel":
+                    self.assertEqual(self.device(owner,"DELETE")[0],204)
+                elif action=="replace":
+                    self.assertEqual(self.device(owner,"PUT","ABCDE-FG235")[0],201)
+                else:
+                    next(iter(accounts.linking.PENDING.values())).expires = 0
+                self.assertNotIn("查看邮箱",self.submit("/email")[1].decode())
+                self.mail.assert_not_called()
+
+    def test_browser_approval_does_not_override_revoke_or_conflict(self):
+        for action in ("revoke", "cancel", "taken", "existing", "registered", "expire"):
+            with self.subTest(action=action):
+                accounts.linking.PENDING.clear()
+                self.mail.reset_mock()
+                with accounts.auth.transaction() as db:
+                    db.execute("DELETE FROM identities")
+                owner = self.device_login()
+                self.link_start(owner,("456",action+"@example.net",True))
+                self.link_verify()
+                self.submit("/approve")
+                if action=="revoke":
+                    accounts.auth.revoke(owner["token"])
+                elif action=="cancel":
+                    self.device(owner,"DELETE")
+                elif action=="expire":
+                    next(iter(accounts.linking.PENDING.values())).expires = 0
+                elif action=="registered":
+                    self.device_login("registered@example.net")
+                else:
+                    competitor = self.device_login("other@example.com") if action=="taken" else owner
+                    with accounts.auth.transaction() as db:
+                        db.execute("INSERT INTO identities VALUES (?,?,?)",
+                                   ("github","456" if action=="taken" else "999",competitor["profile"]["id"]))
+                self.assertIn(self.device(owner,"POST")[0],(401,409,410))
+                with accounts.auth.transaction() as db:
+                    self.assertIsNone(db.execute("SELECT 1 FROM identities WHERE user_id=? AND subject='456'",
+                                                (owner["profile"]["id"],)).fetchone())
+
+    def test_preexisting_identity_or_distinct_account_stops_before_mail(self):
+        owner = self.device_login()
+        other = self.device_login("other@example.net")
+        with accounts.auth.transaction() as db:
+            db.execute("INSERT INTO identities VALUES ('github','123',?)",(other["profile"]["id"],))
+        for subject, email in [("123",""),("456","other@example.net")]:
+            accounts.linking.PENDING.clear()
+            self.assertIn("账号不会合并",self.link_start(owner,(subject,email,True)))
+            self.assertEqual(self.device(owner,"POST")[0],409)
+            self.assertEqual(self.submit("/email")[0],403)
+            self.mail.assert_not_called()
+
+    def test_link_google_with_unverified_address_requires_original_mail_and_confirmation(self):
+        owner = self.device_login()
+        page = self.link_start(owner,("google-sub","another@example.org",False),"google")
+        self.assertIn("Google",page)
+        self.assertNotIn("another@example.org",page)
+        self.link_verify()
+        self.submit("/approve")
+        self.assertEqual(json.loads(self.device(owner,"POST")[1])["profile"]["providers"], ["google"])
+        self.mail.assert_called_once()
+
+    def test_resend_requires_a_fresh_click_and_rejects_expired_confirmation(self):
+        owner = self.device_login()
+        self.link_start(owner)
+        page = self.submit("/email")[1]
+        button = re.search(rb'name="resend" value="([^"]+)"',page)[1].decode()
+        self.assertEqual(self.submit("/email")[0],403)
+        self.assertEqual(self.submit("/email",resend="1")[0],403)
+        self.mail.assert_called_once()
+        self.mail.return_value = "654321"
+        self.submit("/email",resend=button)
+        self.assertEqual(self.submit("/email",resend=button)[0],403)
+        self.assertEqual(self.mail.call_count,2)
+        self.assertNotIn("确认绑定",self.submit("/verify",code="010234")[1].decode())
+        self.assertIn("确认绑定",self.submit("/verify",code="654321")[1].decode())
+        flow = next(f for f in accounts.FLOWS.values() if f.stage=="confirm")
+        flow.deadline = 0
+        self.assertNotIn("已确认绑定请求",self.submit("/approve")[1].decode())
+        self.assertEqual(self.device(owner,"POST")[0],202)
+        self.assertEqual(accounts.auth.restore(owner["token"])["profile"]["providers"],[])
+
+    def test_conflicting_devices_cannot_claim_same_subject_or_poll_after_expiry(self):
+        pending = []
+        for i in range(3):
+            user = self.device_login(f"user{i}@example.org")
+            code = "ABCDE-FG23" + str(i+2)
+            self.assertEqual(self.device(user,"PUT",code)[0],201)
+            link = accounts.linking.claim(code)
+            accounts.linking.check(link, "123", approve=True)
+            pending.append((user,code))
+        user,code = pending.pop()
+        with accounts.auth.transaction() as db:
+            db.execute("UPDATE sessions SET expires=0 WHERE token=?",(accounts.auth.digest(user["token"]),))
+        self.assertEqual(self.device(user,"POST",code)[0],401)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            results=list(pool.map(lambda x:self.device(x[0],"POST",x[1])[0],pending))
+        self.assertEqual(sorted(results),[200,409])
+        with accounts.auth.transaction() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM identities").fetchone(),(1,))
+            self.assertEqual(db.execute("SELECT count(*) FROM accounts").fetchone(),(3,))
 
 if __name__=="__main__":
     unittest.main()
