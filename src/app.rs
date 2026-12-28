@@ -62,13 +62,14 @@ impl App {
             state.zoom = None;
         }
         let focus = state.active;
+        let settings_ui = SettingsUi::for_workspace(&storage.workspace_path);
         Ok(Self {
             state,
             storage,
             configuring: HashSet::new(),
             focus,
             settings_open: false,
-            settings_ui: SettingsUi::default(),
+            settings_ui,
             phone: crate::phone::Phone::new(ctx.clone()),
             workspace_ui: WorkspaceUi::default(),
             conversation_ui: ConversationUi::default(),
@@ -502,6 +503,11 @@ impl App {
                 self.settings_open = true;
                 self.settings_ui.open_hosts();
             }
+            "account" => {
+                self.workspace_ui.close_tree();
+                self.settings_open = true;
+                self.settings_ui.open_account();
+            }
             "mobile" => {
                 self.workspace_ui.close_tree();
                 self.settings_open = true;
@@ -727,6 +733,7 @@ impl App {
         self.state.settings.apply_theme(ctx);
         visual::apply(ctx);
         self.pump(ctx);
+        self.settings_ui.poll_account(ctx);
         self.phone.sync(&self.state, |id| self.agents(id));
         if !self.workspace_ui.modal_open()
             && !conversation::paste_pending(&self.conversation_ui)

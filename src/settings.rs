@@ -178,10 +178,11 @@ enum Section {
     Shortcuts,
     Hosts,
     Mobile,
+    Account,
 }
 
 impl Section {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::General,
         Self::Appearance,
         Self::Agents,
@@ -189,6 +190,7 @@ impl Section {
         Self::Shortcuts,
         Self::Hosts,
         Self::Mobile,
+        Self::Account,
     ];
 
     fn info(self, s: &Settings) -> (&'static str, &'static str) {
@@ -200,6 +202,7 @@ impl Section {
             Self::Shortcuts => ("keyboard", s.t("快捷键", "Shortcuts")),
             Self::Hosts => ("server", s.t("远程主机", "Remote hosts")),
             Self::Mobile => ("smartphone", s.t("手机连接", "Mobile access")),
+            Self::Account => ("shield-check", s.t("账号与同步", "Account & sync")),
         }
     }
 }
@@ -231,6 +234,22 @@ enum Dialog {
 }
 
 impl SettingsUi {
+    pub fn for_workspace(path: &std::path::Path) -> Self {
+        let mut settings = Self::default();
+        settings.sync.init(path);
+        settings
+    }
+    pub fn poll_account(&mut self, ctx: &Context) {
+        self.sync.poll(ctx);
+    }
+    pub fn writing_account(&self) -> bool {
+        self.sync.writing_account()
+    }
+    pub fn open_account(&mut self) {
+        self.open();
+        self.section = Section::Account;
+    }
+
     // Use real widget focus so tabbing or clicking a control immediately
     // gives arrow keys back to the editor, dropdown or shortcut recorder.
     fn navigate(&mut self, ui: &Ui, settings: &Settings, compact: bool) -> bool {
@@ -603,11 +622,8 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 app.settings_ui.focus_body(ui.ctx());
             }
             match section {
-                Section::General => {
-                    pages::general(ui, &mut app.state.settings);
-                    ui.add_space(sp::SETTINGS_GAP);
-                    app.settings_ui.sync.show(ui, &mut app.state.settings);
-                }
+                Section::General => pages::general(ui, &mut app.state.settings),
+                Section::Account => app.settings_ui.sync.show(ui, &mut app.state.settings),
                 Section::Appearance => pages::appearance(ui, &mut app.state.settings),
                 Section::Agents => pages::agents(ui, app),
                 Section::Terminal => pages::terminal(ui, &mut app.state.settings),

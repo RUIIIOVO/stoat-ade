@@ -27,8 +27,12 @@ url = "2"
 glob = "0.3"
 shlex = "2"
 zeroize = "1"
+blake3 = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "linux-native"] }
 
 [dev-dependencies]
+tempfile = "3"
 rqrr = { version = "0.11", default-features = false }
 stoat-mobile = { path = "crates/stoat-mobile" }
 

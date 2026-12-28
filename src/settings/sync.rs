@@ -1,7 +1,11 @@
 //! Manual sync is deliberately separate from terminal permissions and pairing.
+mod account;
+mod session;
+mod vault;
 use super::{Appearance, Cursor, Language, Settings, controls::*};
 use crate::{spacing as sp, visual::palette};
 use egui::{RichText, Ui};
+use session::{Session, State, Task};
 use std::{
     io::{Read, Write},
     time::Duration,
@@ -68,8 +72,7 @@ impl Settings {
 
 #[derive(Default)]
 pub(super) struct SyncUi {
-    login: Option<cloud::Login>,
-    session: Option<std::sync::Arc<cloud::Account>>,
+    session: Session,
     remote_keys: Shortcuts,
     loaded: bool,
     include_keys: bool,
@@ -122,8 +125,34 @@ fn import() -> Result<Option<Preferences>, &'static str> {
 }
 
 impl SyncUi {
+    pub(super) fn init(&mut self, path: &std::path::Path) {
+        self.session.init(path);
+    }
+    pub(super) fn writing_account(&self) -> bool {
+        matches!(
+            self.session.task(),
+            Some(Task::Save | Task::Logout | Task::Erase)
+        )
+    }
+    fn clear_cloud(&mut self) {
+        self.pending = None;
+        self.loaded = false;
+        self.revision = 0;
+        self.remote_keys.clear();
+        if self.preview.as_ref().is_some_and(|(_, v)| v.is_some()) {
+            self.preview = None;
+        }
+        if matches!(
+            self.status,
+            "busy" | "uploaded" | "offline" | "limited" | "missing" | "conflict" | "code"
+        ) {
+            self.status = "";
+        }
+    }
     fn start(&mut self, action: Action) {
-        let Some(account) = &self.session else { return };
+        let Some(account) = self.session.account() else {
+            return;
+        };
         match cloud::start(account, action) {
             Ok(job) => {
                 self.pending = Some(job);
@@ -132,19 +161,14 @@ impl SyncUi {
             Err(e) => self.status = e.status(),
         }
     }
-    fn poll(&mut self, ui: &Ui) {
-        if let Some(sign_in) = &self.login {
-            ui.ctx().request_repaint_after(Duration::from_millis(300));
-            if let Some(result) = sign_in.poll() {
-                self.login = None;
-                match result {
-                    Ok(account) => {
-                        self.session = Some(account);
-                        self.start(Action::Download);
-                    }
-                    Err(e) => self.status = e.status(),
-                }
-            }
+    // Keep completing account work even when the user switches sections.
+    pub(super) fn poll(&mut self, ctx: &egui::Context) {
+        if self.session.poll(ctx) && self.preview.is_none() {
+            self.start(Action::Download);
+        }
+        if self.session.account().is_none() {
+            self.clear_cloud();
+            return;
         }
         let Some(job) = &self.pending else { return };
         match job.try_recv() {
@@ -160,8 +184,7 @@ impl SyncUi {
                 }
             }
             Ok(Err(cloud::Error::Code)) => {
-                *self = Self::default();
-                self.status = "code";
+                self.clear_cloud();
             }
             Ok(Err(cloud::Error::Missing)) => {
                 self.loaded = true;
@@ -172,7 +195,7 @@ impl SyncUi {
             Ok(Err(e)) => self.status = e.status(),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => self.status = "offline",
             Err(_) => {
-                ui.ctx().request_repaint_after(Duration::from_millis(120));
+                ctx.request_repaint_after(Duration::from_millis(120));
                 return;
             }
         }
@@ -215,93 +238,103 @@ impl SyncUi {
         }
     }
     pub(super) fn show(&mut self, ui: &mut Ui, s: &mut Settings) {
-        self.poll(ui);
         let muted = palette(ui.ctx()).muted;
         let t = |zh: &'static str, en: &'static str| s.t(zh, en);
         let mut apply = false;
-        group(ui, t("Stoat 云同步", "Stoat Sync"), |ui| {
+        self.session.show(ui, s, self.pending.is_some());
+        let signed_in = self.session.account().is_some();
+        if !signed_in {
+            self.clear_cloud();
+        }
+        group(ui, t("云同步", "Cloud sync"), |ui| {
             ui.add_space(sp::ITEM_GAP);
-            ui.label(RichText::new(t("同步外观、语言、终端显示和快捷键。主机、对话和设备授权留在本机。","Sync appearance, language, terminal display and shortcuts. Hosts, chats and device access stay local.")).color(muted));
-            ui.add_space(sp::ITEM_GAP);
-            if let Some(login) = &self.login {
-                ui.label(format!(
-                    "{}  {}",
-                    t("浏览器核对码", "Browser code"),
-                    login.check
-                ));
-                let url = login.url.clone();
-                ui.horizontal(|ui| {
-                    ui.hyperlink_to(t("重新打开登录页", "Reopen sign-in"), url);
-                    if ui.button(t("取消", "Cancel")).clicked() {
-                        self.login = None;
-                    }
-                });
-            } else if self.session.is_none() {
-                let r = row_rect(ui, sp::SETTINGS_ROW);
-                if button(
-                    ui,
-                    left_box(r, 176.),
-                    "account-login",
-                    t("登录或注册", "Sign in or register"),
-                    true,
-                )
-                .clicked()
-                {
-                    match cloud::Login::begin() {
-                        Ok(login) => {
-                            ui.ctx().open_url(egui::OpenUrl::new_tab(&login.url));
-                            self.login = Some(login);
-                            self.status = "";
-                        }
-                        Err(e) => self.status = e.status(),
-                    }
-                }
-            } else {
-                ui.label(format!("{} · v{}", t("已登录", "Signed in"), self.revision));
-                ui.add_enabled_ui(self.pending.is_none() && self.preview.is_none(), |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if self.loaded
-                            && ui
-                                .button(t("上传本机设置", "Upload local settings"))
-                                .clicked()
-                        {
-                            let mut prefs = s.portable();
-                            let mut merged = self.remote_keys.clone();
-                            merged.append(&mut prefs.shortcuts);
-                            prefs.shortcuts = merged;
-                            self.start(if self.revision == 0 {
-                                Action::Create(prefs)
-                            } else {
-                                Action::Upload(prefs, self.revision)
-                            })
-                        }
-                        if ui.button(t("下载并预览", "Download and review")).clicked() {
-                            self.start(Action::Download)
-                        }
-                        if ui.button(t("退出登录", "Sign out")).clicked() {
-                            if let Some(account) = self.session.take() {
-                                account.logout();
+            ui.add(egui::Label::new(RichText::new(t(
+                "手动同步外观、语言、终端显示和快捷键。快捷键按操作系统分别保存。主机、对话和手机授权留在本机。",
+                "Manually sync appearance, language, terminal display and shortcuts. Shortcuts are saved per operating system. Hosts, chats and phone access stay local."
+            )).color(muted)).wrap());
+            if signed_in {
+                ui.add_space(sp::CONTROL_GAP);
+                ui.add_enabled_ui(
+                    self.session.task().is_none()
+                        && self.pending.is_none()
+                        && self.preview.is_none(),
+                    |ui| {
+                        let r = row_rect(ui, sp::SETTINGS_ROW);
+                        if self.loaded {
+                            if button(
+                                ui,
+                                left_box(r, 166.),
+                                "cloud-upload",
+                                t("上传本机设置", "Upload local settings"),
+                                false,
+                            )
+                            .clicked()
+                            {
+                                let mut prefs = s.portable();
+                                let mut merged = self.remote_keys.clone();
+                                merged.append(&mut prefs.shortcuts);
+                                prefs.shortcuts = merged;
+                                self.start(if self.revision == 0 {
+                                    Action::Create(prefs)
+                                } else {
+                                    Action::Upload(prefs, self.revision)
+                                });
                             }
-                            *self = Self::default();
+                            if self.revision > 0 {
+                                text(
+                                    ui,
+                                    r.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    &format!("v{}", self.revision),
+                                    13.,
+                                    muted,
+                                );
+                            }
+                        } else {
+                            title_detail(
+                                ui,
+                                egui::Rect::from_min_max(r.min, r.max - egui::vec2(176., 0.)),
+                                t(
+                                    "上传前请先核对云端设置",
+                                    "Review cloud settings before uploading",
+                                ),
+                                "",
+                            );
                         }
-                    });
-                });
+                        if button(
+                            ui,
+                            right_box(r, 162.),
+                            "cloud-download",
+                            t("下载并预览", "Download and review"),
+                            false,
+                        )
+                        .clicked()
+                        {
+                            self.start(Action::Download);
+                        }
+                    },
+                );
+            } else {
+                ui.add_space(sp::ITEM_GAP);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(t(
+                            "工作区、手机配对和本地配置无需登录。",
+                            "No sign-in needed for workspaces, phone pairing or local settings.",
+                        ))
+                        .color(muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(sp::ITEM_GAP);
             }
-            ui.add_space(sp::ITEM_GAP);
-            ui.label(
-                RichText::new(t(
-                    "按操作系统分别同步快捷键。手机配对无需登录。",
-                    "Shortcuts sync per operating system. Phone pairing needs no account.",
-                ))
-                .color(muted),
-            );
-            ui.add_space(sp::ITEM_GAP);
         });
-        ui.add_space(sp::SETTINGS_GAP);
         group(ui, t("本地配置", "Local settings"), |ui| {
             let r = row_rect(ui, sp::SETTINGS_ROW);
             ui.add_enabled_ui(
-                self.login.is_none() && self.pending.is_none() && self.preview.is_none(),
+                !matches!(self.session.state, State::Browser(_))
+                    && self.pending.is_none()
+                    && self.preview.is_none(),
                 |ui| {
                     if button(
                         ui,
