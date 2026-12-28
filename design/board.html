@@ -65,12 +65,12 @@ const $=s=>document.querySelector(s),frame=$('iframe'),paper=$('#paper'),preview
 const icon=n=>'<svg class="ic" aria-hidden="true"><use href="#i-'+n+'"/></svg>';
 const groups=[
   ['工作区',{workspace:'对话与终端',sidebar:'侧边栏',drawer:'全屏导航',statuses:'会话状态','local-only':'仅本机',pi:'Pi 对话','long-list':'长会话列表',remote:'远程主机',offline:'断开连接',empty:'新对话',dark:'深色模式'}],
-  ['操作',{focus:'焦点切换',session:'窗格菜单','new-tab':'新建标签页',search:'搜索',split:'分屏预览',grid:'混合分屏',single:'放大窗格',cli:'终端视图',shell:'独立终端',model:'切换模型',peers:'发送给智能体',many:'多对话选择',recipient:'已选收件人',approval:'操作审批',confirm:'关闭确认'}],
+  ['操作',{focus:'侧栏焦点','pane-focus':'分屏焦点',session:'窗格菜单','new-tab':'新建标签页',search:'搜索',split:'分屏预览',grid:'混合分屏',single:'放大窗格',cli:'终端视图',shell:'独立终端',model:'切换模型',peers:'发送给智能体',many:'多对话选择',recipient:'已选收件人',approval:'操作审批',confirm:'关闭确认'}],
   ['设置',{settings:'设置首页',general:'通用',appearance:'外观',agents:'智能体',terminal:'终端',keyboard:'快捷键',conflict:'快捷键冲突',hosts:'远程主机',mobile:'手机连接'}],
   ['连接',{ 'new-space':'打开目录','add-host':'添加主机',pair:'手机配对'}]
 ];
 let current='workspace',mobile=innerWidth<650,fit=true,measure=false,count=0,last;
-const phoneOnly=['drawer','settings'],deskOnly=['sidebar','single','grid'];
+const phoneOnly=['drawer','settings'],deskOnly=['sidebar','single','grid','pane-focus'];
 function renderList(){
   let index=0;$('#scenes').replaceChildren();
   $('nav').innerHTML=groups.map(([name,items])=>{

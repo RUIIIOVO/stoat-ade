@@ -43,6 +43,8 @@ mobile = desktop | values(PHONE.split("@media", 1)[0])
 rust = HEADER
 swift = HEADER + "import CoreGraphics\n\nenum Spacing {\n"
 kotlin = HEADER + "package dev.stoat.mobile\n\nimport androidx.compose.ui.unit.dp\n\ninternal object Spacing {\n"
+for name in ["picker-width", "picker-height"]:
+    rust += f"pub const {name.upper().replace('-', '_')}: f32 = {resolve(desktop, name)}.;\n"
 for name in TOKENS:
     pt = resolve(desktop, name)
     dp = resolve(mobile, name)

@@ -48,7 +48,8 @@
   --rail-footer: 64px;
   --overlay-gap: var(--s2);
   --edge-gap: var(--s3);
-  --picker-top: calc(4 * var(--s8));
+  --picker-width: 600px;
+  --picker-height: 576px;
   --field-gap: var(--s5);
   --rail-inset: var(--s3);
   --row-inset: var(--s3);

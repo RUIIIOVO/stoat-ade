@@ -1,4 +1,6 @@
 // Generated from design/tokens.css by python3 scripts/spacing.py.
+pub const PICKER_WIDTH: f32 = 600.;
+pub const PICKER_HEIGHT: f32 = 576.;
 pub const DETAIL_GAP: f32 = 4.;
 pub const CONTROL_GAP: f32 = 8.;
 pub const ITEM_GAP: f32 = 12.;

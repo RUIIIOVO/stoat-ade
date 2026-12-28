@@ -107,7 +107,7 @@ const en = () =>
   pref.language === 'en' || (pref.language === 'auto' && !navigator.language.startsWith('zh'));
 const t = (zh, eng) => (en() ? eng : zh);
 const keyName = () => ({
-  focusSwitch: t('侧栏与输入框切换焦点', 'Switch sidebar and input focus'),
+  focusSwitch: t('在侧栏和主区域间切换焦点', 'Switch focus between sidebar and content'),
   paneLeft: t('聚焦左侧窗格', 'Focus pane to the left'),
   paneRight: t('聚焦右侧窗格', 'Focus pane to the right'),
   paneUp: t('聚焦上方窗格', 'Focus pane above'),
@@ -121,8 +121,8 @@ const keyName = () => ({
   claude: t('新建 Claude Code 对话', 'New Claude Code chat'),
   pi: t('新建 Pi 对话', 'New Pi chat'),
   terminal: t('新建终端', 'New terminal'),
-  focusTree: t('聚焦目录树', 'Focus folders'),
-  focusEditor: t('回到输入框', 'Focus input'),
+  focusTree: t('聚焦侧栏', 'Focus sidebar'),
+  focusEditor: t('聚焦主区域', 'Focus content'),
   nextPane: t('下一个窗格', 'Next pane'),
   space: t('新建工作空间', 'New workspace'),
   new: t('新建标签页', 'New tab'),

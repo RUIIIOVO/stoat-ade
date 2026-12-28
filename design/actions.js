@@ -62,19 +62,21 @@ function showMenu(rect, items, cls = '', point = null) {
   if (!phone.matches) {
     const w = panel.offsetWidth,
       h = panel.offsetHeight;
+    const gap = spacePx('--overlay-gap'), edge = spacePx('--edge-gap');
+    const near = (position, extent, limit) =>
+      position + extent + gap <= limit - edge ? position + gap : position - gap - extent;
     const x = point
-      ? point.x
+      ? near(point.x, w, innerWidth)
       : cls === 'newTabMenu' || rect.right > innerWidth - w || rect.left > innerWidth / 2
         ? rect.right - w
         : rect.left;
-    const gap = spacePx('--overlay-gap'), edge = spacePx('--edge-gap');
     const below = innerHeight - edge - rect.bottom - gap;
     const above = rect.top - edge - gap;
     const flip = below < h && above > below;
     const available = point ? innerHeight - 2 * edge : Math.max(above, below);
     const height = Math.min(available, h);
     if (h > height) panel.style.maxHeight = height + 'px';
-    const y = point ? point.y : flip ? rect.top - height - gap : rect.bottom + gap;
+    const y = point ? near(point.y, height, innerHeight) : flip ? rect.top - height - gap : rect.bottom + gap;
     panel.style.left = Math.min(innerWidth - w - edge, Math.max(edge, x)) + 'px';
     panel.style.top = Math.min(innerHeight - height - edge, Math.max(edge, y)) + 'px';
   }
@@ -186,25 +188,29 @@ function splitMenu(el, id) {
   );
 }
 function sessionOptions(id) {
-  const p = panes[id],
-    online = hostOf(id).online;
-  return (
-    (p.kind !== 'terminal' && online
-      ? option(
-          'view:' + id,
-          p.mode === 'gui' ? 'terminal' : 'message-square',
-          p.mode === 'gui' ? t('切换到终端', 'Terminal view') : t('切换到对话', 'Chat view'),
-          pref.shortcuts.view,
-        )
-      : '') +
-    option('rename:' + id, 'pencil', t('重命名', 'Rename')) +
-    option('close:' + id, 'x', t('关闭窗格', 'Close pane'), pref.shortcuts.close)
-  );
+  const pane = panes[id];
+  const items = [option('rename:' + id, 'pencil', t('重命名', 'Rename'))];
+  if (!hostOf(id).online) {
+    items.push(option('connect:' + spaceOf(id).host, 'wifi', t('重新连接', 'Reconnect')));
+    return items.join('');
+  }
+  if (pane.kind !== 'terminal') {
+    const chat = pane.mode === 'gui';
+    items.push(option('view:' + id, chat ? 'terminal' : 'message-square',
+      chat ? t('切换为终端', 'Show terminal') : t('切换为对话', 'Show chat'), pref.shortcuts.view));
+  }
+  items.push(option('split:' + id + ':x:' + pane.kind, 'columns-2', t('向右分屏', 'Split right'), pref.shortcuts.right));
+  items.push(option('split:' + id + ':y:' + pane.kind, 'rows', t('向下分屏', 'Split down'), pref.shortcuts.down));
+  if (!phone.matches && leaves(tabOf(id)).length > 1) {
+    const full = zoom === id;
+    items.push(option('zoom:' + id, full ? 'shrink' : 'expand',
+      full ? t('还原窗格', 'Restore pane') : t('放大窗格', 'Zoom pane'), pref.shortcuts.zoom));
+  }
+  items.push(option('close:' + id, 'x', t('关闭窗格', 'Close pane'), pref.shortcuts.close));
+  return items.join('');
 }
-function paneMenu(el, id) {
-  const s = spaceOf(id);
-  const reconnect = hostOf(id).online ? '' : option('connect:' + s.host, 'wifi', t('重新连接', 'Reconnect'));
-  menu(el, reconnect + sessionOptions(id));
+function paneMenu(el, id, point = null) {
+  menu(el, sessionOptions(id), '', point);
 }
 function preview(el) {
   $('.preview')?.remove();
@@ -396,26 +402,38 @@ function runCommand(p) {
 }
 
 function toggleRail() {
-  const old = $('.sidebar [data-act="toggle"]') || $('.unfold');
-  const start = old?.getBoundingClientRect();
+  const oldRail = $('.desk > .sidebar:not([inert])');
+  const start = oldRail?.getBoundingClientRect();
+  const stageLeft = $('.stage')?.getBoundingClientRect().left;
   if (isOverlayRail()) drawer = !drawer;
   else collapsed = !collapsed;
   render();
   const button = $('.sidebar [data-act="toggle"]') || $('.unfold');
   button?.focus({ preventScroll: true });
   if (drawer) $('.session.selected')?.scrollIntoView({ block: 'nearest' });
-  if (!start || !button || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
 
-  const motion = { duration: 180, easing: 'cubic-bezier(.2,.75,.25,1)' };
-  if (!phone.matches) {
-    const dx = start.x - button.getBoundingClientRect().x;
-    button.animate([{ transform: 'translateX(' + dx + 'px)' }, { transform: 'none' }], motion);
+  const motion = { duration: 220, easing: 'cubic-bezier(.4,0,.2,1)' };
+  const stage = $('.stage');
+  if (stage && stageLeft != null) {
+    const delta = stageLeft - stage.getBoundingClientRect().left;
+    if (delta) stage.animate([{ marginLeft: delta + 'px' }, { marginLeft: '0px' }], motion);
   }
   const rail = $('.sidebar');
-  if (!rail) return;
-  const nodes = phone.matches ? [rail] : rail.querySelectorAll('.brand > :not(button), .quickActions, .tree, footer');
-  for (const node of nodes) node.animate([{ opacity: 0, transform: 'translateX(-8px)' },
-    { opacity: 1, transform: 'none' }], motion);
+  const hidden = { opacity: 0, transform: 'translateX(-100%)' };
+  const visible = { opacity: 1, transform: 'translateX(0)' };
+  if (rail) {
+    rail.animate([hidden, visible], motion);
+  } else if (oldRail) {
+    oldRail.inert = true;
+    Object.assign(oldRail.style, {
+      position: 'fixed', top: start.top + 'px', left: start.left + 'px',
+      width: start.width + 'px', height: start.height + 'px', zIndex: 7,
+      background: 'var(--panel)', pointerEvents: 'none'
+    });
+    $('.desk').append(oldRail);
+    oldRail.animate([visible, hidden], motion).onfinish = () => oldRail.remove();
+  }
 }
 
 function act(el) {
@@ -501,6 +519,7 @@ function act(el) {
       );
       break;
     case 'zoom':
+      activate(id, true);
       zoom = zoom === id ? '' : id;
       render(id);
       break;
@@ -761,6 +780,11 @@ document.addEventListener(
       changeKey(record, key);
       return;
     }
+    const action = Object.keys(pref.shortcuts).find((k) => key && pref.shortcuts[k] === key);
+    if (settingsKeys(ev, action)) {
+      ev.preventDefault();
+      return;
+    }
     if (ev.target.id === 'findKey' && ['Enter', 'ArrowDown'].includes(ev.key)) {
       ev.preventDefault();
       $('#bindings .keys')?.focus();
@@ -771,15 +795,6 @@ document.addEventListener(
       const keys = $$('#bindings .keys');
       const next = keys.indexOf(ev.target) + (ev.key === 'ArrowUp' ? -1 : 1);
       (next < 0 ? $('#findKey') : keys[next])?.focus();
-      return;
-    }
-    if (settings && ev.target.matches('.settingLink') && ['ArrowUp','ArrowDown','ArrowRight'].includes(ev.key)) {
-      ev.preventDefault();
-      const links = $$('.settingLink'), n = links.indexOf(ev.target);
-      if (ev.key === 'ArrowRight') {
-        ev.target.click();
-        $('.settingsBody :is(.setting button,select,input,.swatch):not(:disabled)')?.focus();
-      } else links[(n + (ev.key === 'ArrowUp' ? -1 : 1) + links.length) % links.length].focus();
       return;
     }
     if (ev.repeat && ev.key === 'Enter' && ev.target.matches('button')) {
@@ -793,7 +808,6 @@ document.addEventListener(
       if (!ev.repeat) sessionPicker(document.activeElement, null, true);
       return;
     }
-    const action = Object.keys(pref.shortcuts).find((k) => key && pref.shortcuts[k] === key);
     if (action && (!settings || action === 'settings')) {
       ev.preventDefault();
       if (!ev.repeat || Object.hasOwn(focusDirections, action)) dispatch(action);
@@ -857,13 +871,22 @@ document.addEventListener('click', (ev) => {
   if (term && !getSelection().toString()) focusEditor(term.dataset.tty);
 });
 document.addEventListener('contextmenu', (ev) => {
-  const row = ev.target.closest('[data-node]'),
-    folder = ev.target.closest('[data-space]');
-  if (!folder) return;
+  const pane = ev.target.closest('[data-pane]');
+  const row = ev.target.closest('[data-node]');
+  const folder = ev.target.closest('[data-space]');
+  if (!folder && !pane) return;
+  if (pane && (ev.altKey || ev.target.closest('input,textarea,[contenteditable]'))) return;
   ev.preventDefault();
   const point = { x: ev.clientX, y: ev.clientY };
-  if (row) menu(row.querySelector('.rowAction'), sessionOptions(row.dataset.node), '', point);
-  else folderMenu(folder.querySelector('.treeLabel'), folder.dataset.space, point);
+  if (pane) {
+    const id = pane.dataset.pane;
+    focusOnly(id);
+    paneMenu(pane.querySelector('[data-act^="paneMenu:"]') || pane, id, point);
+  } else if (row) {
+    paneMenu(row.querySelector('.rowAction'), row.dataset.node, point);
+  } else {
+    folderMenu(folder.querySelector('.treeLabel'), folder.dataset.space, point);
+  }
 });
 document.addEventListener('input', (ev) => {
   const el = ev.target;
@@ -1053,6 +1076,11 @@ function scene() {
   if (id === 'approval') activate('f');
   if (id === 'offline') activate('log');
   if (['drawer', 'new-tab', 'sidebar'].includes(id) && isOverlayRail()) drawer = true;
+  if (id === 'pane-focus') {
+    removePane('z');
+    insertSplit('a', 'x', 'codex');
+    activate('a');
+  }
   if (id === 'mixed') insertSplit('a', 'x', 'terminal');
   if (id === 'shell') activate('z');
   if (id === 'cli') panes.a.mode = 'cli';
@@ -1068,6 +1096,7 @@ function scene() {
   if (id === 'pair') settings = 'mobile';
   if (id === 'add-host') settings = 'hosts';
   render();
+  if (id === 'pane-focus') focusEditor(active);
   if (id === 'pair') accessDialog();
   if (id === 'add-host') hostDialog();
   if (id === 'new-space') spaceDialog('local');

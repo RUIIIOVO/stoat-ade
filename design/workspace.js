@@ -146,6 +146,12 @@ function paneTitle(p, small = false) {
   return menuButton + (!small && label
     ? `<span class="paneContext trim" title="${e(label)}">${e(label)}</span>` : '');
 }
+function viewButton(p) {
+  if (!p || p.kind === 'terminal' || !hostOf(p.id).online) return '';
+  const chat = p.mode === 'gui';
+  return ib('view:' + p.id, chat ? 'terminal' : 'message-square',
+    shortcut('view', chat ? t('切换为终端', 'Show terminal') : t('切换为对话', 'Show chat')));
+}
 function paneBar(p, first) {
   const id = p.id,
     online = hostOf(id).online;
@@ -153,6 +159,7 @@ function paneBar(p, first) {
   return `<header class="bar paneBar">
     ${first ? foldButton() : ''}${paneTitle(p)}
     <div class="barActions end">
+      ${viewButton(p)}
       ${online ? ib('splitMenu:' + id, 'columns-2', t('分屏', 'Split pane')) : ''}
       ${currentIDs().length > 1 ? ib('zoom:' + id, zoomed ? 'shrink' : 'expand', shortcut('zoom', zoomed ? t('还原窗格', 'Restore pane') : t('放大窗格', 'Zoom pane'))) : ''}
       ${ib('close:' + id, 'x', shortcut('close'))}
@@ -163,6 +170,7 @@ function phoneBar(p) {
   return `<header class="bar phoneBar">${foldButton()}
     ${p ? paneTitle(p, true) : text('Stoat')}
     <div class="end barActions">
+      ${viewButton(p)}
       ${p && currentIDs().length > 1 ? ib('pickPane:' + p.id, 'list-tree', t('切换窗格', 'Switch pane')) : ''}
       ${p ? (hostOf(p.id).online ? ib('splitMenu:' + p.id, 'columns-2', t('分屏', 'Split pane')) : '') : ib('space:local', 'plus', keyName().space)}
     </div>

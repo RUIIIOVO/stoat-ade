@@ -42,7 +42,7 @@ function settingsNav() {
   ];
   const links = categories();
   return `<aside class="settingsNav">
-    <div class="bar">${op('back', icon('arrow-left') + t('工作区', 'Workspace'), 'return')}</div>
+    <div class="bar">${op('back', icon('arrow-left') + t('返回', 'Back'), 'return')}</div>
     <nav>${sections.map(([title, keys]) =>
       `<section><h2>${title}</h2>${keys.map((key) => {
         const [glyph, label] = links[key];
@@ -108,8 +108,7 @@ function preferences() {
         ) +
         group(
           t('文字', 'Text'),
-          setting(t('对话字号', 'Conversation size'), stepper('body', t('对话字号', 'text size'))) +
-            `<div class="textSample">${t('新窗格沿用当前主机和目录。', 'New panes keep the current host and directory.')}</div>`,
+          setting(t('对话字号', 'Conversation size'), stepper('body', t('对话字号', 'text size'))),
         )
       );
     case 'agents':
