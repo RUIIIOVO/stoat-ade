@@ -42,12 +42,23 @@ impl Layout {
     pub fn split(&mut self, target: u64, new: u64, branch: u64, axis: Axis) -> bool {
         // A perpendicular split starts a separate row/column. Rebalance
         // only the contiguous group containing the new pane, once.
-        self.insert(target, new, branch, axis, None)
+        self.split_at(target, new, branch, axis, false)
+    }
+    pub fn split_at(
+        &mut self,
+        target: u64,
+        new: u64,
+        branch: u64,
+        axis: Axis,
+        before: bool,
+    ) -> bool {
+        let pair = if before { [new, target] } else { [target, new] };
+        self.insert(target, pair, branch, axis, None)
     }
     fn insert(
         &mut self,
         target: u64,
-        new: u64,
+        pair: [u64; 2],
         branch: u64,
         axis: Axis,
         parent: Option<Axis>,
@@ -58,8 +69,8 @@ impl Layout {
                     id: branch,
                     axis,
                     ratio: 0.5,
-                    a: Box::new(Self::Pane(target)),
-                    b: Box::new(Self::Pane(new)),
+                    a: Box::new(Self::Pane(pair[0])),
+                    b: Box::new(Self::Pane(pair[1])),
                 };
                 true
             }
@@ -68,8 +79,8 @@ impl Layout {
                 a, b, axis: here, ..
             } => {
                 let here = *here;
-                let changed = a.insert(target, new, branch, axis, Some(here))
-                    || b.insert(target, new, branch, axis, Some(here));
+                let changed = a.insert(target, pair, branch, axis, Some(here))
+                    || b.insert(target, pair, branch, axis, Some(here));
                 if changed && here == axis && parent != Some(axis) && self.in_group(target, axis) {
                     self.balance(axis);
                 }

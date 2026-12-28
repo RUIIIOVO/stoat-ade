@@ -181,11 +181,7 @@ impl App {
         }
     }
     pub fn set_ratio(&mut self, id: u64, value: f32) {
-        for space in &mut self.state.spaces {
-            if space.tabs.iter_mut().any(|l| l.set_ratio(id, value)) {
-                break;
-            }
-        }
+        self.state.resize_split(id, value);
     }
     fn target(&self, p: &Pane) -> backend::Target {
         backend::Target {
@@ -433,17 +429,12 @@ impl App {
         let Some(active) = self.state.active else {
             return;
         };
-        let Some((s, t)) = self.state.locate(active) else {
+        let Some((s, _)) = self.state.locate(active) else {
             return;
         };
         let mut tabs: Vec<Vec<u64>> = match action {
-            "next" | "prev" => self.state.spaces[s]
-                .tabs
-                .iter()
-                .map(Layout::leaves)
-                .collect(),
-            "nextPane" => self.state.spaces[s].tabs[t]
-                .leaves()
+            "next" | "prev" => self.state.tabs_in(s),
+            "nextPane" => self.state.layout(active).map(Layout::leaves).unwrap_or_default()
                 .into_iter()
                 .map(|id| vec![id])
                 .collect(),

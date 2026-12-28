@@ -1,4 +1,5 @@
 //! Workspace layout in logical pixels. The renderer owns transient UI state only.
+mod dock;
 mod picker;
 mod popup;
 mod sidebar;
@@ -378,12 +379,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     let mut layout = app.layout();
     // Present one pane when the full grid cannot fit. Leave the layout tree
     // and its split ratios untouched so expanding the window restores them.
-    app.workspace_ui.stacked = layout.as_ref().is_some_and(|l| {
-        matches!(l, Layout::Split { .. })
-            && (bounds.width() <= 760.
-                || minimum(l, Axis::X, false) > bounds.width() - 2. * GAP
-                || minimum(l, Axis::Y, false) > bounds.height() - 2. * GAP)
-    });
+    app.workspace_ui.stacked = layout.as_ref().is_some_and(|l| needs_stack(l, bounds));
     if app.workspace_ui.stacked {
         layout = app.state.active.map(Layout::Pane);
     }
@@ -397,11 +393,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     {
         app.workspace_ui.resize = None;
     }
-    let narrow = app.workspace_ui.stacked
-        || bounds.width() <= 960.
-        || layout
-            .as_ref()
-            .is_some_and(|l| minimum(l, Axis::X, true) + rail + GAP > bounds.width());
+    let narrow = app.workspace_ui.stacked || needs_drawer(layout.as_ref(), bounds, rail);
     let permanent = !narrow && !app.state.collapsed;
     app.workspace_ui.narrow = narrow;
     if permanent {
@@ -491,6 +483,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
             app.focus = app.state.active;
         }
     }
+    dock::show(ui, app, bounds, stage, rail, &c);
     popup::show(ui.ctx(), app, &c);
     picker::show(ui.ctx(), app, &c);
 }
@@ -516,6 +509,47 @@ fn unfold(ui: &Ui, app: &mut App, area: Rect, c: &Palette) {
     }
 }
 
+fn needs_stack(layout: &Layout, bounds: Rect) -> bool {
+    matches!(layout, Layout::Split { .. })
+        && (bounds.width() <= 760.
+            || minimum(layout, Axis::X, false) > bounds.width() - 2. * GAP
+            || minimum(layout, Axis::Y, false) > bounds.height() - 2. * GAP)
+}
+
+fn needs_drawer(layout: Option<&Layout>, bounds: Rect, rail: f32) -> bool {
+    bounds.width() <= 960.
+        || layout.is_some_and(|l| minimum(l, Axis::X, true) + rail + GAP > bounds.width())
+}
+
+// Rendering and the drag preview must agree on minimum sizes and dividers.
+struct Division {
+    first: Rect,
+    second: Rect,
+    min: f32,
+    max: f32,
+    cut: f32,
+    span: f32,
+}
+
+fn divide(area: Rect, axis: Axis, ratio: f32, a: &Layout, b: &Layout) -> Division {
+    let x = axis == Axis::X;
+    let length = if x { area.width() } else { area.height() } - GAP;
+    let min = minimum(a, axis, false);
+    let max = (length - minimum(b, axis, false)).max(min);
+    let span = length + 2. * GAP;
+    let cut = (span * ratio - GAP).round().clamp(min, max);
+    let mut first = area;
+    let mut second = area;
+    if x {
+        first.max.x = area.left() + cut;
+        second.min.x = first.right() + GAP;
+    } else {
+        first.max.y = area.top() + cut;
+        second.min.y = first.bottom() + GAP;
+    }
+    Division { first, second, min, max, cut, span }
+}
+
 fn split(
     ui: &mut Ui,
     app: &mut App,
@@ -539,21 +573,8 @@ fn split(
             b,
         } => {
             let x = *axis == Axis::X;
-            let length = if x { area.width() } else { area.height() } - GAP;
-            let min = minimum(a, *axis, false);
-            let max = (length - minimum(b, *axis, false)).max(min);
-            // Split by divider centers, counting half a gap at each outside edge.
-            let span = length + 2. * GAP;
-            let cut = (span * ratio - GAP).round().clamp(min, max);
-            let mut first = area;
-            let mut second = area;
-            if x {
-                first.max.x = area.left() + cut;
-                second.min.x = first.right() + GAP;
-            } else {
-                first.max.y = area.top() + cut;
-                second.min.y = first.bottom() + GAP;
-            }
+            let Division { first, second, min, max, cut, span } =
+                divide(area, *axis, *ratio, a, b);
             split(ui, app, a, first, unfold, multi, c);
             split(ui, app, b, second, false, multi, c);
             let handle = if x {

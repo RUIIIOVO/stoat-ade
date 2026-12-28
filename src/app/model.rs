@@ -89,6 +89,10 @@ pub struct Unsent {
 pub struct State {
     pub settings: Settings,
     pub spaces: Vec<Space>,
+    // A dragged layout can span hosts. Its sidebar entries stay in their
+    // original folders as individual leaves, independent of screen order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    docked: Vec<Layout>,
     pub panes: BTreeMap<u64, Pane>,
     pub active: Option<u64>,
     pub zoom: Option<u64>,
@@ -135,9 +139,104 @@ impl State {
             .enumerate()
             .find_map(|(s, v)| v.tabs.iter().position(|t| t.contains(id)).map(|t| (s, t)))
     }
+    fn dock(&self, id: u64) -> Option<usize> {
+        self.docked.iter().position(|layout| layout.contains(id))
+    }
     pub fn layout(&self, id: u64) -> Option<&Layout> {
+        if let Some(index) = self.dock(id) {
+            return Some(&self.docked[index]);
+        }
         let (s, t) = self.locate(id)?;
         Some(&self.spaces[s].tabs[t])
+    }
+    pub fn resize_split(&mut self, branch: u64, ratio: f32) {
+        for tab in self
+            .docked
+            .iter_mut()
+            .chain(self.spaces.iter_mut().flat_map(|s| &mut s.tabs))
+        {
+            if tab.set_ratio(branch, ratio) {
+                break;
+            }
+        }
+    }
+
+    pub fn tabs_in(&self, space: usize) -> Vec<Vec<u64>> {
+        // Visiting another folder's tab must not change the host used for
+        // the next new terminal. Cycle only through this folder's entries.
+        let mut tabs: Vec<Vec<u64>> = Vec::new();
+        let mut positions = BTreeMap::new();
+        for tab in &self.spaces[space].tabs {
+            if let Layout::Pane(id) = tab
+                && let Some(group) = self.dock(*id)
+            {
+                let slot = *positions.entry(group).or_insert_with(|| {
+                    tabs.push(Vec::new());
+                    tabs.len() - 1
+                });
+                tabs[slot].push(*id);
+            } else {
+                tabs.push(tab.leaves());
+            }
+        }
+        tabs
+    }
+
+    pub fn drop_layout(
+        &self,
+        source: u64,
+        target: u64,
+        axis: Axis,
+        before: bool,
+    ) -> Option<Layout> {
+        if source == target
+            || !self.panes.contains_key(&source)
+            || !self.panes.contains_key(&target)
+        {
+            return None;
+        }
+        self.locate(source)?;
+        let mut layout = self.layout(target)?.clone();
+        if layout.contains(source) {
+            layout = layout.remove(source)?;
+        }
+        layout
+            .split_at(target, source, self.serial.checked_add(1)?, axis, before)
+            .then_some(layout)
+    }
+
+    // Promote native tabs only when first rearranged. Older saved workspaces
+    // therefore need no migration, and sidebar ordering is stable on every drop.
+    fn promote(&mut self, id: u64) {
+        let Some((s, t)) = self.locate(id) else {
+            return;
+        };
+        let tabs = &mut self.spaces[s].tabs;
+        if matches!(tabs[t], Layout::Split { .. }) {
+            let layout = tabs.remove(t);
+            tabs.splice(t..t, layout.leaves().into_iter().map(Layout::Pane));
+            self.docked.push(layout);
+        }
+    }
+    fn detach_from_dock(&mut self, id: u64) {
+        if let Some(i) = self.dock(id)
+            && let Some(rest @ Layout::Split { .. }) = self.docked.swap_remove(i).remove(id)
+        {
+            self.docked.push(rest);
+        }
+    }
+    pub fn dock_pane(&mut self, source: u64, target: u64, axis: Axis, before: bool) -> bool {
+        let Some(new) = self.drop_layout(source, target, axis, before) else {
+            return false;
+        };
+        self.promote(source);
+        self.promote(target);
+        self.detach_from_dock(source);
+        self.docked.retain(|tab| !tab.contains(target));
+        self.docked.push(new);
+        self.next_id();
+        self.zoom = None;
+        true
     }
     pub fn place(&mut self, pane: Pane, parent: Option<u64>, split: Option<(u64, Axis)>) {
         let id = pane.id;
@@ -148,7 +247,12 @@ impl State {
             && let Some((s, t)) = self.locate(target)
         {
             let branch = self.next_id();
-            self.spaces[s].tabs[t].split(target, id, branch, axis);
+            if let Some(group) = self.dock(target) {
+                self.docked[group].split(target, id, branch, axis);
+                self.spaces[s].tabs.insert(t + 1, Layout::Pane(id));
+            } else {
+                self.spaces[s].tabs[t].split(target, id, branch, axis);
+            }
             return;
         }
         if let Some(space) = self.spaces.iter_mut().find(|s| {
@@ -168,15 +272,17 @@ impl State {
         }
     }
     pub fn forget(&mut self, id: u64) {
+        let neighbor = self.layout(id).and_then(|old| {
+            old.neighbor(id, Axis::X, true)
+                .or_else(|| old.neighbor(id, Axis::X, false))
+                .or_else(|| old.neighbor(id, Axis::Y, true))
+                .or_else(|| old.neighbor(id, Axis::Y, false))
+        });
+        self.detach_from_dock(id);
         self.panes.remove(&id);
         if let Some((s, t)) = self.locate(id) {
             let tabs = &mut self.spaces[s].tabs;
             let old = tabs.remove(t);
-            let neighbor = old
-                .neighbor(id, Axis::X, true)
-                .or_else(|| old.neighbor(id, Axis::X, false))
-                .or_else(|| old.neighbor(id, Axis::Y, true))
-                .or_else(|| old.neighbor(id, Axis::Y, false));
             if let Some(rem) = old.remove(id) {
                 tabs.insert(t, rem);
             }
