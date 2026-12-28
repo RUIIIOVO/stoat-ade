@@ -3,7 +3,7 @@
 use super::Kind;
 use crate::layout::Axis;
 use std::sync::{
-    Arc,
+    Arc, Weak,
     atomic::{AtomicBool, Ordering},
 };
 use std::{
@@ -79,6 +79,7 @@ pub enum Request {
     Launch(Launch),
     Send {
         ticket: u64,
+        pending: Weak<()>,
         target: Target,
         expected_editor: Option<String>,
         text: String,
@@ -104,7 +105,6 @@ pub enum Event {
     Choices(String, u64, stoat_link::Choices),
     Configured(u64),
     Delivery(u64, Result<Option<u64>, String>),
-    Submitted(u64, u64),
     Snapshot(Snapshot),
     Transcript(String, u64, Vec<crate::conversation::Entry>),
     Agents(u64, Vec<Kind>),
@@ -115,7 +115,6 @@ pub enum Event {
     InvalidPath(String),
     Failed(String),
     Offline(String),
-    Rejected(u64, Option<u64>, String, String),
     Attached(u64, u16, u16),
     Detached(u64),
     Output(u64, Vec<u8>),
@@ -279,6 +278,7 @@ fn transcripts(rx: Receiver<Snapshot>, sink: Sink) {
 struct Message {
     client: Client,
     ticket: u64,
+    pending: Weak<()>,
     target: Target,
     expected_editor: Option<String>,
     text: String,
@@ -286,8 +286,16 @@ struct Message {
 
 fn send_queue(rx: Receiver<Message>, sink: Sink) {
     for message in rx {
+        if message.pending.upgrade().is_none() {
+            continue;
+        }
         let result = message.target.live(&message.client).and_then(|terminal| {
             message.target.confirm_agent(&terminal)?;
+            // Resolving the target may have taken time. Either endpoint's
+            // host may have been removed before delivery started.
+            if message.pending.upgrade().is_none() {
+                return Err("Message cancelled".into());
+            }
             // Shell-launched agents can return to an ordinary shell. Ask
             // Core to recheck their reported state at delivery time.
             message.client.send_message(
@@ -444,6 +452,7 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
             }
             Request::Send {
                 ticket,
+                pending,
                 target,
                 expected_editor,
                 text,
@@ -452,6 +461,7 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
                     .send(Message {
                         client: client.clone(),
                         ticket,
+                        pending,
                         target,
                         expected_editor,
                         text,

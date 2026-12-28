@@ -599,9 +599,9 @@ pub(super) fn edit(ctx: &Context, app: &mut App, form: &mut Form) -> bool {
         let changes_target = form.changes_target(s);
         let warning = changes_target.then(|| {
             s.t(
-            "更改地址或端口会移除旧主机的本地目录和会话记录。",
-            "Changing the destination removes the old host’s local workspace and session records.",
-        )
+                "更改地址或端口会清除旧主机的本地目录、会话、草稿和相关待处理消息。",
+                "Replacing this host clears its local folders, sessions, drafts and pending messages.",
+            )
         });
         if let Some(message) = form.error.or(warning) {
             ui.add_space(sp::CONTROL_GAP);
@@ -662,10 +662,13 @@ pub(super) fn remove(ctx: &Context, app: &mut App, id: u64) -> bool {
         s.t("关闭", "Close"),
         |ui| {
             let message = if s.zh() {
-                format!("同时从本机移除“{}”的目录和会话记录。", host.name)
+                format!(
+                    "同时从本机移除“{}”的目录、会话、草稿和相关待处理消息。",
+                    host.name
+                )
             } else {
                 format!(
-                    "This removes the local folders and session records for {}.",
+                    "This removes local folders, sessions, drafts and related pending messages for {}.",
                     host.name
                 )
             };

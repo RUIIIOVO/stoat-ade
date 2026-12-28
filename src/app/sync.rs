@@ -106,8 +106,12 @@ impl App {
         }
     }
     pub fn remove_host(&mut self, id: u64) {
-        if id == 0 {
+        if id == 0 || self.host(id).is_none() {
             return;
+        }
+        self.state.remove_host_messages(id);
+        if self.state.unsent.is_empty() {
+            self.recovering = false;
         }
         self.disconnect(id);
         let ids: Vec<_> = self
@@ -117,12 +121,12 @@ impl App {
             .filter(|p| p.host == id)
             .map(|p| p.id)
             .collect();
-        self.state.remove_host_messages(&ids);
         for id in ids {
             self.forget(id);
         }
         self.state.settings.hosts.retain(|h| h.id != id);
         self.available.remove(&id);
+        self.save_workspace();
     }
     fn forget(&mut self, id: u64) {
         let was_active = self.state.active == Some(id);
@@ -349,34 +353,48 @@ impl App {
             self.focus = self.state.active;
         }
     }
+    fn delivery(&mut self, ticket: u64, result: Result<Option<u64>, String>) {
+        // A removed host has already discarded these records. A late reply
+        // must never recreate the message or restore its recipient.
+        let Some(mut message) = self.state.pending_messages.remove(&ticket) else {
+            return;
+        };
+        match result {
+            Ok(Some(created)) => {
+                if let Some(p) = self.state.panes.get_mut(&message.source)
+                    && p.created_ms == created
+                {
+                    p.mirror.original = None;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let s = &self.state.settings;
+                message.error = match error.split_once(':').map(|(code, _)| code) {
+                    Some("draft") => s
+                        .t(
+                            "终端草稿与当前消息不一致。请到终端核对，当前草稿已保留。",
+                            "Check the draft in the terminal first. Your chat draft is saved.",
+                        )
+                        .to_owned(),
+                    Some("blocked") => s
+                        .t(
+                            "请先在目标终端处理当前提示。当前草稿已保留。",
+                            "Finish the prompt in the target terminal first. Your draft is saved.",
+                        )
+                        .to_owned(),
+                    _ => error,
+                };
+                self.reject(message)
+            }
+        }
+    }
     pub(super) fn pump(&mut self, ctx: &Context) {
         let start = Instant::now();
         while let Ok(e) = self.backend.events.try_recv() {
-            // Resolve the ticket before updating the UI. A removed host has
-            // already discarded its pending messages, including late replies.
-            let e = match e {
-                Event::Delivery(ticket, result) => {
-                    let Some(m) = self.state.pending_messages.remove(&ticket) else {
-                        continue;
-                    };
-                    match result {
-                        Ok(Some(created)) => Event::Submitted(m.source, created),
-                        Ok(None) => continue,
-                        Err(reason) => Event::Rejected(m.source, m.recipient, m.text, reason),
-                    }
-                }
-                other => other,
-            };
             match e {
-                Event::Delivery(..) => unreachable!(),
                 Event::Snapshot(s) => self.reconcile(s),
-                Event::Submitted(id, created) => {
-                    if let Some(p) = self.state.panes.get_mut(&id)
-                        && p.created_ms == created
-                    {
-                        p.mirror.original = None;
-                    }
-                }
+                Event::Delivery(ticket, result) => self.delivery(ticket, result),
                 Event::Configured(id) => {
                     self.configuring.remove(&id);
                 }
@@ -444,23 +462,6 @@ impl App {
                     });
                 }
                 Event::Failed(e) => self.notice(e),
-                Event::Rejected(id, to, text, error) => {
-                    let reason =
-                        if error.starts_with("draft:") {
-                            self.state.settings.t(
-                            "终端草稿与当前消息不一致。请到终端核对，当前草稿已保留。",
-                            "Check the draft in the terminal first. Your chat draft is saved.",
-                        ).to_owned()
-                        } else if error.starts_with("blocked:") {
-                            self.state.settings.t(
-                            "请先在目标终端处理当前提示。当前草稿已保留。",
-                            "Finish the prompt in the target terminal first. Your draft is saved.",
-                        ).to_owned()
-                        } else {
-                            error
-                        };
-                    self.reject(id, to, text, reason)
-                }
                 Event::Attached(id, w, h) => {
                     self.attaching.remove(&id);
                     if self

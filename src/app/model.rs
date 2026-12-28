@@ -81,8 +81,39 @@ pub struct Space {
 pub struct Unsent {
     pub source: u64,
     pub recipient: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_host: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipient_host: Option<u64>,
     pub text: String,
     pub error: String,
+    // The backend holds only a weak reference while the message is queued.
+    #[serde(skip)]
+    pub(super) pending: std::sync::Arc<()>,
+}
+
+impl Unsent {
+    // Old records may only identify panes. Resolve them while they still
+    // exist. Never infer a host from a reused title, path or display name.
+    fn remember_hosts(&mut self, panes: &BTreeMap<u64, Pane>) {
+        if self.source_host.is_none() {
+            self.source_host = panes.get(&self.source).map(|p| p.host);
+        }
+        if self.recipient_host.is_none() {
+            self.recipient_host = self.recipient.and_then(|id| panes.get(&id)).map(|p| p.host);
+        }
+    }
+    pub(super) fn can_restore(&self, panes: &BTreeMap<u64, Pane>) -> bool {
+        panes.get(&self.source).is_some_and(|p| {
+            self.source_host == Some(p.host)
+                && p.draft.is_empty()
+                && (p.recipient.is_none() || p.recipient == self.recipient)
+        }) && self.recipient.is_none_or(|id| {
+            panes
+                .get(&id)
+                .is_some_and(|p| self.recipient_host == Some(p.host))
+        })
+    }
 }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -117,17 +148,40 @@ pub fn home() -> String {
 }
 
 impl State {
+    pub(super) fn message(&self, source: u64, recipient: Option<u64>, text: String) -> Unsent {
+        let mut m = Unsent {
+            source,
+            recipient,
+            source_host: None,
+            recipient_host: None,
+            text,
+            error: self
+                .settings
+                .t(
+                    "发送结果未知，请核对会话后再决定是否重发。",
+                    "Delivery unknown. Check the conversation before resending.",
+                )
+                .into(),
+            pending: Default::default(),
+        };
+        m.remember_hosts(&self.panes);
+        m
+    }
     // Do not replay an uncertain submission. The process may have stopped
     // between Core accepting the message and the UI receiving its reply.
     pub fn recover_messages(&mut self) {
         self.unsent
             .extend(std::mem::take(&mut self.pending_messages).into_values());
+        for message in &mut self.unsent {
+            message.remember_hosts(&self.panes);
+        }
     }
-    pub fn remove_host_messages(&mut self, ids: &[u64]) {
-        let keep = |m: &Unsent| {
-            !ids.contains(&m.source) && !m.recipient.is_some_and(|id| ids.contains(&id))
+    pub fn remove_host_messages(&mut self, host: u64) {
+        let keep = |m: &mut Unsent| {
+            m.remember_hosts(&self.panes);
+            m.source_host != Some(host) && m.recipient_host != Some(host)
         };
-        self.unsent.retain(keep);
+        self.unsent.retain_mut(keep);
         self.pending_messages.retain(|_, m| keep(m));
         // Keep a stale recipient bound to any remaining draft; never silently
         // redirect that draft to its source pane.
@@ -284,6 +338,15 @@ impl State {
         }
     }
     pub fn forget(&mut self, id: u64) {
+        for message in self
+            .unsent
+            .iter_mut()
+            .chain(self.pending_messages.values_mut())
+        {
+            if message.source == id || message.recipient == Some(id) {
+                message.remember_hosts(&self.panes);
+            }
+        }
         let neighbor = self.layout(id).and_then(|old| {
             old.neighbor(id, Axis::X, true)
                 .or_else(|| old.neighbor(id, Axis::X, false))
@@ -368,23 +431,100 @@ mod tests {
     #[test]
     fn restart_recovers_unacknowledged_messages_without_replaying_removed_hosts() {
         let mut state = State::default();
-        for id in 1..=3 {
-            state.pending_messages.insert(
-                id,
-                Unsent {
-                    source: id,
-                    recipient: Some(id + 1),
-                    text: "unsure".into(),
-                    error: "unknown".into(),
-                },
-            );
+        let local = terminal(&mut state, 0, None);
+        let removed = terminal(&mut state, 42, None);
+        let keep = terminal(&mut state, 43, None);
+        for (id, to) in [(local, removed), (removed, keep), (keep, local)] {
+            let msg = state.message(id, Some(to), "unsure".into());
+            state.pending_messages.insert(id, msg);
         }
-        state.remove_host_messages(&[2]);
+        state.remove_host_messages(42);
         let mut restored: State =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         restored.recover_messages();
         assert_eq!(restored.unsent.len(), 1);
-        assert_eq!(restored.unsent[0].source, 3);
+        assert_eq!(restored.unsent[0].source, keep);
         assert!(restored.pending_messages.is_empty());
+    }
+
+    #[test]
+    fn remove_host_after_closing_panes_purges_only_related_messages() {
+        let mut state = State::default();
+        let local = terminal(&mut state, 0, None);
+        let source = terminal(&mut state, 42, None);
+        let destination = terminal(&mut state, 42, None);
+        let other = terminal(&mut state, 43, None);
+        // Older workspaces only have pane IDs. Bind them while the pane metadata exists.
+        let legacy = |src: u64, to: Option<u64>, title: &str| {
+            serde_json::from_value::<Unsent>(serde_json::json!({
+                "source":src,"recipient":to,"text":title,"error":"unknown"
+            }))
+            .unwrap()
+        };
+        state
+            .unsent
+            .push_back(legacy(source, Some(local), "remote source"));
+        state
+            .unsent
+            .push_back(legacy(local, Some(destination), "remote target"));
+        state.unsent.push_back(legacy(local, Some(other), "keep"));
+        state
+            .unsent
+            .push_back(legacy(990, None, "unknown ownership"));
+        state.recover_messages();
+        state
+            .pending_messages
+            .insert(100, legacy(source, None, "queued"));
+        state
+            .pending_messages
+            .insert(101, legacy(local, Some(destination), "directed"));
+        state
+            .pending_messages
+            .insert(102, legacy(local, Some(other), "unrelated"));
+        state.panes.get_mut(&local).unwrap().draft = "local edit".into();
+        state.panes.get_mut(&local).unwrap().recipient = Some(destination);
+        state.forget(source);
+        state.forget(destination);
+        let mut state: State =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        let pending = std::sync::Arc::downgrade(&state.pending_messages[&101].pending);
+        state.remove_host_messages(42);
+        assert!(pending.upgrade().is_none());
+        assert_eq!(
+            state
+                .unsent
+                .iter()
+                .map(|m| m.text.as_str())
+                .collect::<Vec<_>>(),
+            ["keep", "unknown ownership"]
+        );
+        assert_eq!(
+            state.pending_messages.keys().copied().collect::<Vec<_>>(),
+            [102]
+        );
+        assert_eq!(state.panes[&local].draft, "local edit");
+        assert_eq!(state.panes[&local].recipient, Some(destination));
+    }
+
+    #[test]
+    fn draft_restore_checks_both_hosts_and_does_not_replace_an_edit() {
+        let mut state = State::default();
+        let source = terminal(&mut state, 0, None);
+        let destination = terminal(&mut state, 42, None);
+        let original = state.message(source, Some(destination), "draft".into());
+        assert!(original.can_restore(&state.panes));
+        state.panes.get_mut(&source).unwrap().draft = "new".into();
+        assert!(!original.can_restore(&state.panes));
+        state.panes.get_mut(&source).unwrap().draft.clear();
+        state.panes.get_mut(&source).unwrap().host = 43;
+        assert!(!original.can_restore(&state.panes));
+        state.panes.get_mut(&source).unwrap().host = 0;
+        state.panes.get_mut(&destination).unwrap().host = 43;
+        assert!(!original.can_restore(&state.panes));
+        state.unsent.push_back(original);
+        state.remove_host_messages(43);
+        assert_eq!(state.unsent.len(), 1);
+        state.remove_host_messages(42);
+        assert!(state.unsent.is_empty());
     }
 }

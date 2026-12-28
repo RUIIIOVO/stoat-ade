@@ -372,6 +372,7 @@ impl App {
         } else {
             None
         };
+        let mut message = self.state.message(id, recipient, text);
         let target = recipient.unwrap_or(id);
         let Some(p) = self
             .state
@@ -379,59 +380,37 @@ impl App {
             .get(&target)
             .filter(|p| self.online(p.host) && p.kind != Kind::Terminal)
         else {
-            self.reject(
-                id,
-                recipient,
-                text,
-                self.state
-                    .settings
-                    .t("会话不可用。", "Conversation unavailable.")
-                    .to_owned(),
-            );
+            message.error = self
+                .state
+                .settings
+                .t("会话不可用。", "Conversation unavailable.")
+                .into();
+            self.reject(message);
             return;
         };
         let target = self.target(p);
         let ticket = self.state.next_id();
-        self.state.pending_messages.insert(
+        let request = Request::Send {
             ticket,
-            model::Unsent {
-                source: id,
-                recipient,
-                text: text.clone(),
-                error: self
-                    .state
-                    .settings
-                    .t(
-                        "发送结果未知，请核对会话后再决定是否重发。",
-                        "Delivery unknown. Check the conversation before resending.",
-                    )
-                    .into(),
-            },
-        );
-        self.save_workspace();
-        self.backend.request(Request::Send {
-            ticket,
+            pending: std::sync::Arc::downgrade(&message.pending),
             target,
             expected_editor,
-            text,
-        });
+            text: message.text.clone(),
+        };
+        self.state.pending_messages.insert(ticket, message);
+        self.save_workspace();
+        self.backend.request(request);
     }
-    fn reject(&mut self, id: u64, recipient: Option<u64>, text: String, error: String) {
-        if let Some(p) = self.state.panes.get_mut(&id)
-            && p.draft.is_empty()
-            && (p.recipient.is_none() || p.recipient == recipient)
+    fn reject(&mut self, message: model::Unsent) {
+        if message.can_restore(&self.state.panes)
+            && let Some(p) = self.state.panes.get_mut(&message.source)
         {
-            p.recipient = recipient;
-            p.draft = text;
-            self.notice(error);
+            p.recipient = message.recipient;
+            p.draft = message.text;
+            self.notice(message.error);
             return;
         }
-        self.state.unsent.push_back(model::Unsent {
-            source: id,
-            recipient,
-            text,
-            error,
-        });
+        self.state.unsent.push_back(message);
         self.recovering = true;
     }
     pub fn interrupt(&mut self, id: u64) {
@@ -596,11 +575,7 @@ impl App {
                 let mut later = false;
                 let target = msg.recipient.unwrap_or(msg.source);
                 let pane = self.state.panes.get(&target);
-                let can_restore = pane.is_some()
-                    && self.state.panes.get(&msg.source).is_some_and(|p| {
-                        p.draft.is_empty()
-                            && (p.recipient.is_none() || p.recipient == msg.recipient)
-                    });
+                let can_restore = msg.can_restore(&self.state.panes);
                 let modal = Modal::new(Id::new("recover-unsent")).show(ctx, |ui| {
                     ui.set_width(380.);
                     ui.spacing_mut().item_spacing.y = crate::spacing::ITEM_GAP;
