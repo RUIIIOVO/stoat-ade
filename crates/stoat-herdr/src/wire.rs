@@ -38,7 +38,7 @@ impl Drop for Ready {
 }
 enum Sink {
     // Field order matters: disconnect the receiver before its final wake.
-    Terminal(SyncSender<Vec<u8>>, Ready),
+    Terminal(SyncSender<Vec<u8>>, Ready, Arc<()>),
     Invalidate(SyncSender<()>),
 }
 
@@ -165,7 +165,7 @@ fn listen(connection: Weak<Transport>, mut reader: impl Read) -> Result<(), Stri
                 let consumed = bytes.len() as u32;
                 let mut routes = conn.routes.lock().unwrap();
                 let remains_open = match routes.streams.get(&ch) {
-                    Some(Sink::Terminal(sender, ready)) => {
+                    Some(Sink::Terminal(sender, ready, _)) => {
                         let sent = sender.try_send(bytes).is_ok();
                         if sent {
                             ready.notify();
@@ -310,15 +310,17 @@ impl Transport {
         on_ready: Option<Waker>,
     ) -> Result<Attachment, String> {
         let (send, output) = mpsc::sync_channel(256);
+        let lease = Arc::new(());
         let reply = self.request(
             "terminal.attach",
             json!({"terminal":id,"cols":cols,"rows":rows,"history":history}),
-            Some(Sink::Terminal(send, Ready(on_ready))),
+            Some(Sink::Terminal(send, Ready(on_ready), lease.clone())),
         )?;
         let channel = channel_id(&reply).ok_or("Missing Herdr terminal channel")?;
         Ok(Attachment {
             output,
             channel,
+            lease,
             conn: self.clone(),
         })
     }
@@ -327,23 +329,35 @@ impl Transport {
 pub struct Attachment {
     pub output: Receiver<Vec<u8>>,
     channel: u32,
+    lease: Arc<()>,
     conn: Arc<Transport>,
 }
 
 impl Attachment {
-    pub fn write(&self, data: &[u8]) -> Result<(), String> {
-        for chunk in data.chunks(32 * 1024) {
-            if !self
-                .conn
-                .routes
-                .lock()
-                .unwrap()
-                .streams
-                .contains_key(&self.channel)
-            {
+    fn frame(&self, kind: u8, bytes: &[u8]) -> Result<(), String> {
+        // Check after acquiring the writer: a slow pipe may have queued us
+        // behind CLOSE. A reused channel number belongs to a different view.
+        let mut output = self.conn.output.lock().unwrap();
+        {
+            let mut routes = self.conn.routes.lock().unwrap();
+            if !matches!(
+                routes.streams.get(&self.channel),
+                Some(Sink::Terminal(_, _, owner)) if Arc::ptr_eq(owner, &self.lease)
+            ) {
                 return Err("detached: terminal stream closed".into());
             }
-            self.conn.frame(self.channel, DATA, chunk)?;
+            if kind == CLOSE {
+                routes.streams.remove(&self.channel);
+            }
+        }
+        // Never hold the route table during blocking I/O. Core does not
+        // acknowledge raw input; a later close must not trigger a replay.
+        write_frame(&mut *output, self.channel, kind, bytes).map_err(|e| format!("Herdr: {e}"))
+    }
+
+    pub fn write(&self, data: &[u8]) -> Result<(), String> {
+        for chunk in data.chunks(32 * 1024) {
+            self.frame(DATA, chunk)?;
         }
         Ok(())
     }
@@ -355,27 +369,17 @@ impl Attachment {
         let mut size = [0; 4];
         size[..2].copy_from_slice(&cols.to_le_bytes());
         size[2..].copy_from_slice(&rows.to_le_bytes());
-        self.conn.frame(self.channel, RESIZE, &size)
+        self.frame(RESIZE, &size)
     }
 
     pub fn focus(&self, focused: bool) -> Result<(), String> {
-        self.conn.frame(self.channel, FOCUS, &[u8::from(focused)])
+        self.frame(FOCUS, &[u8::from(focused)])
     }
 }
 
 impl Drop for Attachment {
     fn drop(&mut self) {
-        if self
-            .conn
-            .routes
-            .lock()
-            .unwrap()
-            .streams
-            .remove(&self.channel)
-            .is_some()
-        {
-            let _ = self.conn.frame(self.channel, CLOSE, &[]);
-        }
+        let _ = self.frame(CLOSE, &[]);
     }
 }
 
@@ -403,3 +407,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+mod guard_tests;

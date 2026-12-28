@@ -451,6 +451,10 @@ impl Mobile {
                 "未能更改模型或推理强度。请确保当前会话空闲且终端没有草稿。",
                 "Could not apply settings. Check that the session is idle and has no terminal draft.",
             ),
+            "editor" => self.error(
+                "无法确认终端输入框是否为空。草稿已保留，请到终端核对后发送。",
+                "Check the terminal input before sending. Your draft is saved.",
+            ),
             "draft" => self.error(
                 "原生终端保留了未发送的文字。请切换到终端确认后再发送。",
                 "The terminal has unsent text. Review it in terminal view before sending.",

@@ -445,20 +445,30 @@ impl App {
                 }
                 Event::Failed(e) => self.notice(e),
                 Event::Rejected(id, to, text, error) => {
-                    let reason =
-                        if error.starts_with("draft:") {
-                            self.state.settings.t(
-                            "终端草稿与当前消息不一致。请到终端核对，当前草稿已保留。",
-                            "Check the draft in the terminal first. Your chat draft is saved.",
-                        ).to_owned()
-                        } else if error.starts_with("blocked:") {
-                            self.state.settings.t(
+                    let reason = if error.starts_with("editor:") {
+                        self.state
+                            .settings
+                            .t(
+                                "无法确认终端输入框是否为空。草稿已保留，请到终端核对后发送。",
+                                "Check the terminal input before sending. Your draft is saved.",
+                            )
+                            .to_owned()
+                    } else if error.starts_with("draft:") {
+                        self.state
+                            .settings
+                            .t(
+                                "终端草稿与当前消息不一致。请到终端核对，当前草稿已保留。",
+                                "Check the draft in the terminal first. Your chat draft is saved.",
+                            )
+                            .to_owned()
+                    } else if error.starts_with("blocked:") {
+                        self.state.settings.t(
                             "请先在目标终端处理当前提示。当前草稿已保留。",
                             "Finish the prompt in the target terminal first. Your draft is saved.",
                         ).to_owned()
-                        } else {
-                            error
-                        };
+                    } else {
+                        error
+                    };
                     self.reject(id, to, text, reason)
                 }
                 Event::Attached(id, w, h) => {
