@@ -110,7 +110,7 @@ pub enum Event {
     Agents(u64, Vec<Kind>),
     Created(Launch, Box<Terminal>),
     Closed(u64),
-    ConfirmClose(u64),
+    ConfirmClose(u64, bool),
 
     InvalidPath(String),
     Failed(String),
@@ -290,9 +290,12 @@ fn send_queue(rx: Receiver<Message>, sink: Sink) {
             message.target.confirm_agent(&terminal)?;
             // Shell-launched agents can return to an ordinary shell. Ask
             // Core to recheck their reported state at delivery time.
-            message
-                .client
-                .send_message(&terminal, &message.text, message.target.shell, message.expected_editor.as_deref())
+            message.client.send_message(
+                &terminal,
+                &message.text,
+                message.target.shell,
+                message.expected_editor.as_deref(),
+            )
         });
         let mirror = message.expected_editor.is_some().then_some(message.target.created_ms);
         sink.emit(Event::Delivery(message.ticket, result.map(|()| mirror)));
@@ -459,9 +462,14 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
                 .live(client)
                 .and_then(|_| client.label(&target.address, "title", &title)),
             Request::Close(id, target, confirm) => target.live(client).and_then(|t| {
-                if confirm && (t.has_active_task() || (t.agent.is_some() && client.read(&t.address, 0).ok()
-                    .is_some_and(|screen| t.editor(&screen).is_some_and(|v| v.draft.as_deref() != Some(""))))) {
-                    sink.emit(Event::ConfirmClose(id));
+                let draft = confirm
+                    && t.agent.is_some()
+                    && client.read(&t.address, 0).ok().is_some_and(|screen| {
+                        t.editor(&screen)
+                            .is_some_and(|v| v.draft.as_deref() != Some(""))
+                    });
+                if confirm && (t.has_active_task() || draft) {
+                    sink.emit(Event::ConfirmClose(id, draft));
                     Ok(())
                 } else {
                     client

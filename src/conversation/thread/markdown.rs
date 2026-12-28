@@ -117,7 +117,14 @@ impl Paragraph {
                     }
                     match target {
                         Link::Web(url) => {
-                            if response.hovered() && !galley.text().chars().skip(range.start).take(range.len()).eq(url.chars()) {
+                            if response.hovered()
+                                && !galley
+                                    .text()
+                                    .chars()
+                                    .skip(range.start)
+                                    .take(range.len())
+                                    .eq(url.chars())
+                            {
                                 response.clone().on_hover_text(url);
                             }
                             if response.clicked() {

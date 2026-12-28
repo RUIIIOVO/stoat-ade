@@ -35,6 +35,10 @@ enum WorkspacePage: Equatable { case content, drawer, settings }
 private extension MobileState {
     var hasCloseDraft: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
+    func needsCloseConfirmation(_ session: MobileSession) -> Bool {
+        hasCloseDraft || (prefs.confirm && ["running", "waiting"].contains(session.status))
+    }
+
     func closeTitle(_ session: MobileSession?) -> String {
         guard let session else { return t("关闭会话？", "Close session?") }
         let name = friendlyTitle(session)
@@ -61,6 +65,7 @@ private extension MobileState {
 
 struct WorkspaceView: View {
     @EnvironmentObject private var store: MobileStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var page: WorkspacePage = .content
     @State private var sheet: WorkspaceSheet?
     @State private var scanning = false
@@ -75,11 +80,16 @@ struct WorkspaceView: View {
             if page == .settings {
                 PreferencesView { page = previousPage }
             } else if state.connected {
-                if page == .drawer {
-                    SessionDrawer(page: $page, sheet: $sheet, settings: settings)
-                } else {
-                    workspace
+                ZStack {
+                    if page == .drawer {
+                        SessionDrawer(page: $page, sheet: $sheet, settings: settings)
+                            .transition(.move(edge: .leading))
+                            .zIndex(1)
+                    } else {
+                        workspace.transition(.opacity)
+                    }
                 }
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: page == .drawer)
             } else {
                 ConnectComputer(sheet: $sheet, scanning: $scanning, settings: settings)
             }
@@ -185,6 +195,37 @@ struct WorkspaceView: View {
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .contextMenu {
+            if let session = state.current, session.online, state.connected, !state.busy {
+                Button {
+                    if store.state.active == session.id { sheet = .rename(session) }
+                } label: { Label(state.t("重命名", "Rename"), systemImage: "pencil") }
+                if session.kind != "terminal" {
+                    Button {
+                        store.call("toggle_view", ["expected": session.id])
+                    } label: {
+                        Label(state.terminal ? state.t("切换为对话", "Show chat") : state.t("切换为终端", "Show terminal"),
+                              systemImage: state.terminal ? "bubble.left" : "terminal")
+                    }
+                }
+                Divider()
+                Button {
+                    store.call("split", ["expected": session.id, "axis": "right", "kind": session.kind])
+                } label: { Label(state.t("向右分屏", "Split right"), systemImage: "rectangle.split.2x1") }
+                Button {
+                    store.call("split", ["expected": session.id, "axis": "down", "kind": session.kind])
+                } label: { Label(state.t("向下分屏", "Split down"), systemImage: "rectangle.split.1x2") }
+                Divider()
+                Button(role: .destructive) {
+                    guard let live = store.state.current, live.id == session.id else { return }
+                    if store.state.needsCloseConfirmation(live) {
+                        closeRequest = live
+                    } else {
+                        store.call("close", ["expected": session.id])
+                    }
+                } label: { Label(state.t("关闭窗格", "Close pane"), systemImage: "xmark") }
+            }
+        }
     }
 
     private func disconnected(_ session: MobileSession) -> some View {
@@ -210,7 +251,7 @@ struct WorkspaceView: View {
                 .presentationDetents([.height(438), .large])
         case .search, .recipient, .switcher:
             SessionPicker(mode: route) { page = .content }
-                .presentationDetents([.fraction(0.8), .large])
+                .presentationDetents([.fraction(0.88), .large])
         case let .quick(host, cwd):
             PaneMenu(host: host, cwd: cwd, source: nil) { page = .content }
         case let .split(session):
@@ -268,8 +309,11 @@ private struct WorkspaceBar: View {
             }
             if let session = state.current, session.online {
                 if session.kind != "terminal" {
-                    let title = state.terminal ? state.t("切换为对话", "Show chat") : state.t("切换为终端", "Show terminal")
-                    ActionIcon(state.terminal ? "message-square" : "terminal", title, "session.terminal") {
+                    ActionIcon(
+                        state.terminal ? "message-square" : "terminal",
+                        state.terminal ? state.t("切换为对话", "Show chat") : state.t("切换为终端", "Show terminal"),
+                        state.terminal ? "session.chat" : "session.terminal"
+                    ) {
                         store.call("toggle_view", ["expected": session.id])
                     }
                 }
@@ -304,7 +348,7 @@ private struct SessionActions: View {
                 Divider().padding(.vertical, Spacing.detailGap)
                 Button {
                     guard state.active == session.id, let live = state.current else { return }
-                    if state.hasCloseDraft || (state.prefs.confirm && ["running", "waiting"].contains(live.status)) {
+                    if state.needsCloseConfirmation(live) {
                         closing = live
                     } else {
                         dismiss()

@@ -113,17 +113,30 @@ pub fn show(ui: &mut Ui, app: &mut App, id: u64) {
         session.tried_resume = false;
         if let Some(deadline) = session.handoff_until {
             let pane = app.state.panes.get_mut(&id).unwrap();
-            if pane.mirror.pending && pane.recipient.is_none()
-                && !matches!(pane.status, crate::app::Status::Waiting | crate::app::Status::Running)
-                && let Some(edit) = stoat_herdr::editor(pane.kind.icon(), &session.terminal.live_screen())
+            if pane.mirror.pending
+                && pane.recipient.is_none()
+                && !matches!(
+                    pane.status,
+                    crate::app::Status::Waiting | crate::app::Status::Running
+                )
+                && let Some(edit) =
+                    stoat_herdr::editor(pane.kind.icon(), &session.terminal.live_screen())
             {
-                stoat_link::desktop::models::apply_footer(&mut session.choices, pane.kind.icon(), edit.footer);
-                if let Some(text) = edit.draft && pane.mirror.capture(&mut pane.draft, text) {
+                stoat_link::desktop::models::apply_footer(
+                    &mut session.choices,
+                    pane.kind.icon(),
+                    edit.footer,
+                );
+                if let Some(text) = edit.draft
+                    && pane.mirror.capture(&mut pane.draft, text)
+                {
                     let key = egui::Id::new(("draft", id));
                     let mut state = egui::TextEdit::load_state(ui.ctx(), key).unwrap_or_default();
-                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
-                        egui::text::CCursor::new(pane.draft.chars().count())
-                    )));
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(
+                            egui::text::CCursor::new(pane.draft.chars().count()),
+                        )));
                     state.store(ui.ctx(), key);
                 }
             }
@@ -131,7 +144,9 @@ pub fn show(ui: &mut Ui, app: &mut App, id: u64) {
                 session.handoff_until = None;
                 pane.mirror.pending = false;
             } else {
-                ui.ctx().request_repaint_after(deadline.saturating_duration_since(std::time::Instant::now()));
+                ui.ctx().request_repaint_after(
+                    deadline.saturating_duration_since(std::time::Instant::now()),
+                );
             }
         }
         let area = ui.available_rect_before_wrap();

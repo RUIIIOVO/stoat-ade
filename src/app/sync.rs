@@ -136,7 +136,7 @@ impl App {
         if was_active {
             self.focus = self.state.active;
         }
-        if self.close_pending == Some(id) {
+        if self.close_pending.is_some_and(|(pane, _)| pane == id) {
             self.close_pending = None;
         }
     }
@@ -369,7 +369,9 @@ impl App {
                 Event::Delivery(..) => unreachable!(),
                 Event::Snapshot(s) => self.reconcile(s),
                 Event::Submitted(id, created) => {
-                    if let Some(p) = self.state.panes.get_mut(&id) && p.created_ms == created {
+                    if let Some(p) = self.state.panes.get_mut(&id)
+                        && p.created_ms == created
+                    {
                         p.mirror.original = None;
                     }
                 }
@@ -398,9 +400,9 @@ impl App {
                     self.created(*t, Some(spec));
                 }
                 Event::Closed(id) => self.forget(id),
-                Event::ConfirmClose(id) => {
+                Event::ConfirmClose(id, draft) => {
                     if self.state.panes.contains_key(&id) {
-                        self.close_pending = Some(id);
+                        self.close_pending = Some((id, draft));
                     }
                 }
                 Event::Agents(host, list) => {
@@ -441,19 +443,20 @@ impl App {
                 }
                 Event::Failed(e) => self.notice(e),
                 Event::Rejected(id, to, text, error) => {
-                    let reason = if error.starts_with("draft:") {
-                        self.state.settings.t(
+                    let reason =
+                        if error.starts_with("draft:") {
+                            self.state.settings.t(
                             "终端草稿与当前消息不一致。请到终端核对，当前草稿已保留。",
                             "Check the draft in the terminal first. Your chat draft is saved.",
                         ).to_owned()
-                    } else if error.starts_with("blocked:") {
-                        self.state.settings.t(
+                        } else if error.starts_with("blocked:") {
+                            self.state.settings.t(
                             "请先在目标终端处理当前提示。当前草稿已保留。",
                             "Finish the prompt in the target terminal first. Your draft is saved.",
                         ).to_owned()
-                    } else {
-                        error
-                    };
+                        } else {
+                            error
+                        };
                     self.reject(id, to, text, reason)
                 }
                 Event::Attached(id, w, h) => {

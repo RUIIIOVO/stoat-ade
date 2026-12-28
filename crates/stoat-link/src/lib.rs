@@ -185,7 +185,6 @@ impl Choices {
     }
 }
 
-
 // A per-pane, in-memory baseline. A late PTY frame can complete a handoff,
 // but never overwrite edits typed in chat or a message addressed to a peer.
 #[derive(Default, Clone)]
@@ -196,9 +195,12 @@ pub struct DraftMirror {
 
 impl DraftMirror {
     pub fn capture(&mut self, local: &mut String, visible: String) -> bool {
-        if !self.pending {return false;}
+        if !self.pending {
+            return false;
+        }
         let previous = self.original.as_deref().unwrap_or("");
-        if !local.is_empty() && local != previous && *local != visible {
+        let edited_here = local != previous && *local != visible;
+        if edited_here && (!local.is_empty() || visible == previous) {
             if visible.is_empty() {
                 self.original = None;
             }
@@ -206,8 +208,31 @@ impl DraftMirror {
             return false;
         }
         let changed = *local != visible;
-        if changed { local.clone_from(&visible); }
+        if changed {
+            local.clone_from(&visible);
+        }
         self.original = (!visible.is_empty()).then_some(visible);
         changed
     }
+}
+
+#[cfg(test)]
+#[test]
+fn delayed_terminal_echo_respects_local_edits() {
+    let mut mirror = DraftMirror {
+        pending: true,
+        ..Default::default()
+    };
+    let mut draft = String::new();
+    assert!(mirror.capture(&mut draft, "first".into()));
+    assert!(mirror.capture(&mut draft, "first edit".into()));
+    assert!(!mirror.capture(&mut draft, "first edit".into()));
+    draft.push('!');
+    assert!(!mirror.capture(&mut draft, "first edit".into()));
+    assert_eq!(draft, "first edit!");
+    assert_eq!(mirror.original.as_deref(), Some("first edit"));
+    draft.clear();
+    mirror.pending = true;
+    assert!(!mirror.capture(&mut draft, "first edit".into()));
+    assert!(draft.is_empty());
 }

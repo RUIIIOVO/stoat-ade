@@ -41,7 +41,7 @@ pub struct App {
     sizes: HashMap<u64, (u16, u16)>,
     last_focus: Option<u64>,
     visible: Vec<u64>,
-    close_pending: Option<u64>,
+    close_pending: Option<(u64, bool)>,
     recovering: bool,
     notification: Option<(String, Instant)>,
     offline: Option<String>,
@@ -198,7 +198,7 @@ impl App {
             return;
         };
         if !p.draft.trim().is_empty() {
-            self.close_pending = Some(id);
+            self.close_pending = Some((id, false));
         } else {
             // Check the live process at close time, not a cached UI status.
             self.close_terminal(id, self.state.settings.confirm);
@@ -368,7 +368,11 @@ impl App {
         };
         let recipient = p.recipient.take();
         p.mirror.pending = false;
-        let expected_editor = if recipient.is_none() { p.mirror.original.clone() } else { None };
+        let expected_editor = if recipient.is_none() {
+            p.mirror.original.clone()
+        } else {
+            None
+        };
         let target = recipient.unwrap_or(id);
         let Some(p) = self
             .state
@@ -652,8 +656,8 @@ impl App {
                     });
             }
         }
-        if let Some(id) = self.close_pending
-            && let Some(decision) = close::dialog(ctx, self, id)
+        if let Some((id, native_draft)) = self.close_pending
+            && let Some(decision) = close::dialog(ctx, self, id, native_draft)
         {
             self.close_pending = None;
             self.focus = self.state.active;
@@ -739,7 +743,9 @@ impl App {
     }
 }
 impl eframe::App for App {
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        crate::macos::update(ctx, _frame);
         self.frame(ctx);
     }
     fn on_exit(&mut self) {

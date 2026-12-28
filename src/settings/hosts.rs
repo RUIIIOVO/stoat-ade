@@ -483,7 +483,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut App) {
                     if enabled {
                         let item = hit(ui, r, (id, index), label);
                         ui.painter()
-                            .rect_filled(r, 8, crate::visual::tint(&item, p.panel));
+                            .rect_filled(r, 8, crate::visual::tint(&item, p.surface));
                         if item.clicked() {
                             action = Some(index);
                             ui.close();

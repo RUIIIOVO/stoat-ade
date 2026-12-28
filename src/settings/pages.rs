@@ -170,27 +170,6 @@ pub(super) fn appearance(ui: &mut Ui, s: &mut Settings) {
         let rect = row(ui, s.t("对话字号", "Conversation size"), true);
         let zh = s.zh();
         stepper(ui, rect, "chat-size", &mut s.chat_size, zh);
-        let value = s.t(
-            "新窗格沿用当前主机和目录。",
-            "New panes keep the current host and directory.",
-        );
-        let galley = ui.painter().layout(
-            value.to_owned(),
-            FontId::proportional(s.chat_size),
-            p.ink,
-            ui.available_width() - 2. * sp::SETTINGS_INSET,
-        );
-        let rect = row_rect(
-            ui,
-            galley.size().y.max(s.chat_size * 1.5) + 2. * sp::SETTINGS_INSET,
-        );
-        field(ui, rect, 0.);
-        ui.painter().galley(
-            rect.left_center() + vec2(sp::SETTINGS_INSET, -galley.size().y / 2.),
-            galley,
-            p.ink,
-        );
-        ui.add_space(sp::BLOCK_GAP);
     });
 }
 
@@ -204,12 +183,13 @@ pub(super) fn agents(ui: &mut Ui, app: &mut App) {
         ];
         choose(
             ui,
-            right_box(rect, sp::SETTINGS_FIELD),
+            right_box(rect, sp::AGENT_FIELD),
             "view",
             &mut s.start_terminal,
             &options,
         );
     });
+    ui.add_space(sp::SECTION_GAP - sp::SETTINGS_GAP);
     let title = s.t("各主机的默认智能体", "Default agent by host");
     group(ui, title, |ui| {
         for index in 0..app.state.settings.hosts.len() {

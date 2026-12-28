@@ -459,6 +459,7 @@ private struct DraftEditor: UIViewRepresentable {
         }
         if field.markedTextRange == nil, field.text != text {
             field.text = text
+            field.selectedTextRange = field.textRange(from: field.endOfDocument, to: field.endOfDocument)
         }
         field.placeholder.text = hint
         field.placeholder.isHidden = !field.text.isEmpty

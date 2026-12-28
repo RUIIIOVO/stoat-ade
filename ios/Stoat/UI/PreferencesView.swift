@@ -178,16 +178,10 @@ struct PreferencesView: View {
         }
         section(state.t("对话", "Chat")) {
             fontRow(state.t("对话字号", "Conversation size"), \.chatSize, "chatSize")
-            Text(state.t("新窗格沿用当前主机和目录。", "New panes use the same host and directory."))
-                .stoatFont(CGFloat(state.prefs.chatSize)).padding(Spacing.itemGap)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Ink.surface, in: .rect(cornerRadius: 8))
-                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line) }
-                .padding(.bottom, Spacing.itemGap)
         }
     }
 
-    private func dropdown(_ title: String, id: String, kind: String? = nil, @ViewBuilder options: () -> some View) -> some View {
+    private func dropdown(_ title: String, id: String, kind: String? = nil, width: CGFloat = Spacing.settingsField, @ViewBuilder options: () -> some View) -> some View {
         Menu(content: options) {
             HStack(spacing: Spacing.controlGap) {
                 if let kind { AgentMark(kind: kind) }
@@ -195,7 +189,7 @@ struct PreferencesView: View {
                 Spacer(minLength: 0)
                 StoatIcon("chevron-down", size: 14).foregroundStyle(Ink.muted)
             }
-            .padding(.horizontal, Spacing.fieldInset).frame(width: kind == nil ? Spacing.settingsField : Spacing.agentField, height: Spacing.formHeight)
+            .padding(.horizontal, Spacing.fieldInset).frame(width: kind == nil ? width : Spacing.agentField, height: Spacing.formHeight)
             .background(Ink.surface, in: .rect(cornerRadius: 8))
             .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line) }
             .foregroundStyle(Ink.text)
@@ -209,7 +203,7 @@ struct PreferencesView: View {
                 Spacer(minLength: 0)
                 let terminal = state.t("终端", "Terminal")
                 let chat = state.t("图形对话", "Chat")
-                dropdown(state.prefs.startTerminal ? terminal : chat, id: "agents.view") {
+                dropdown(state.prefs.startTerminal ? terminal : chat, id: "agents.view", width: Spacing.agentField) {
                     Button(chat) { binding(\.startTerminal).wrappedValue = false }
                     Button(terminal) { binding(\.startTerminal).wrappedValue = true }
                 }

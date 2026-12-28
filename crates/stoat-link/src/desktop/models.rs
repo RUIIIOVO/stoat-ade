@@ -152,19 +152,39 @@ fn pi(client: &Client) -> Choices {
 // Only recognise catalogued names and effort levels in the editor footer.
 pub fn apply_footer(c: &mut Choices, agent: &str, footer: &str) {
     fn key(name: &str) -> String {
-        name.chars().filter(|ch| !matches!(ch, ' ' | '-' | '_')).map(|ch| ch.to_ascii_lowercase()).collect()
+        name.chars()
+            .filter(|ch| !matches!(ch, ' ' | '-' | '_'))
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect()
     }
     let label = footer.split(" · ").next().unwrap_or_default().trim();
     let (name, level) = if agent == "pi" {
-        let Some((left, level)) = footer.rsplit_once(" • ").or_else(|| footer.rsplit_once(" · ")) else {return};
+        let Some((left, level)) = footer
+            .rsplit_once(" • ")
+            .or_else(|| footer.rsplit_once(" · "))
+        else {
+            return;
+        };
         (left.split_whitespace().last().unwrap_or(""), level.trim())
     } else {
         label.rsplit_once(' ').unwrap_or((label, ""))
     };
+    let provider = if agent == "pi" {
+        footer
+            .rsplit_once('(')
+            .and_then(|(_, tail)| tail.split_once(") "))
+            .map(|(name, _)| name)
+    } else {
+        None
+    };
     let needle = key(name);
     let mut found = c.models.iter().filter(|m| {
-        key(&m.id) == needle || key(&m.label) == needle
-            || (agent == "pi" && m.id.split('/').next_back().is_some_and(|n| key(n) == needle))
+        key(&m.id) == needle
+            || key(&m.label) == needle
+            || (agent == "pi"
+                && m.id.split_once('/').is_some_and(|(p, n)| {
+                    provider.is_none_or(|value| value == p) && key(n) == needle
+                }))
     });
     if let Some(model) = found.next()
         && found.next().is_none()
@@ -172,8 +192,12 @@ pub fn apply_footer(c: &mut Choices, agent: &str, footer: &str) {
     {
         c.model.clone_from(&model.id);
         c.effort.clone_from(effort);
-    } else if let Some(model) = c.models.iter().find(|m| key(&m.id) == key(label) || key(&m.label) == key(label))
-        && c.model != model.id {
+    } else if let Some(model) = c
+        .models
+        .iter()
+        .find(|m| key(&m.id) == key(label) || key(&m.label) == key(label))
+        && c.model != model.id
+    {
         c.model.clone_from(&model.id);
         c.effort.clone_from(&model.default_effort);
     }
@@ -254,6 +278,23 @@ pub fn configure(client: &Client, t: &Terminal, model: &str, effort: &str) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_settings_override_previous_turn_without_guessing() {
+        let mut c = Choices {
+            models: vec![
+                item("gpt-6.2-astra", "GPT-6.2-Astra", &["high", "xhigh"], "high"),
+                item("ai/group/wb", "ai/group/wb", &["high"], "high"),
+            ],
+            ..Default::default()
+        };
+        apply_footer(&mut c, "codex", "GPT-6.2 Astra xhigh · ~/path · Say hi");
+        assert_eq!((&*c.model, &*c.effort), ("gpt-6.2-astra", "xhigh"));
+        apply_footer(&mut c, "codex", "GPT-6.2 Astra invalid · ~");
+        assert_eq!(c.effort, "xhigh");
+        apply_footer(&mut c, "pi", "0% (ai) group/wb • high");
+        assert_eq!((&*c.model, &*c.effort), ("ai/group/wb", "high"));
+    }
+
     #[test]
     fn only_offer_supported_reasoning_levels() {
         let a = item("a", "A", &["low", "medium"], "high");

@@ -3,12 +3,12 @@ use super::{App, Status};
 use crate::{spacing as sp, visual};
 use egui::{Align2, Color32, Context, FontFamily, FontId, Id, Rect, Sense, Ui, vec2};
 
-pub(super) fn dialog(ctx: &Context, app: &App, id: u64) -> Option<bool> {
+pub(super) fn dialog(ctx: &Context, app: &App, id: u64, native_draft: bool) -> Option<bool> {
     let Some(pane) = app.state.panes.get(&id) else {
         return Some(false);
     };
     let s = &app.state.settings;
-    let draft = !pane.draft.trim().is_empty();
+    let draft = native_draft || !pane.draft.trim().is_empty();
     // An empty draft gets here only after the backend found an active task.
     let task = !draft || matches!(pane.status, Status::Running | Status::Waiting);
     let description = match (task, draft) {

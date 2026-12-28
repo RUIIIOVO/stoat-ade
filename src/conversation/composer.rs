@@ -146,7 +146,11 @@ fn action(ui: &Ui, rect: Rect, id: Id, hint: &str, enabled: bool) -> egui::Respo
     } else {
         response
     };
-    if hint.is_empty() { response } else { response.on_hover_text(hint) }
+    if hint.is_empty() {
+        response
+    } else {
+        response.on_hover_text(hint)
+    }
 }
 
 fn add_menu(ui: &mut Ui, app: &mut App, id: u64, rect: Rect, c: Palette) {
@@ -309,16 +313,10 @@ fn recipient(ui: &Ui, app: &mut App, id: u64, target: u64, rect: Rect, c: Palett
     );
     let detail = if title_rect.right().max(context_rect.right()) > labels.clip_rect().right() {
         format!("{title}\n{context}")
-    } else { String::new() };
-    if action(
-        ui,
-        change,
-        Id::new(("change-peer", id)),
-        &detail,
-        true,
-    )
-    .clicked()
-    {
+    } else {
+        String::new()
+    };
+    if action(ui, change, Id::new(("change-peer", id)), &detail, true).clicked() {
         app.workspace_ui.select_recipient(id);
     }
     if action(
@@ -477,7 +475,9 @@ fn choice_controls(
             (width - 2. * sp::CONTROL_GAP - sp::MENU_TRAILING).max(1.),
         );
         let g = ui.painter().layout_job(job);
-        if enabled && g.elided { button.clone().on_hover_text(title); }
+        if enabled && g.elided {
+            button.clone().on_hover_text(title);
+        }
         ui.painter().galley(
             rect.left_center() + vec2(sp::CONTROL_GAP, -g.size().y / 2.),
             g,

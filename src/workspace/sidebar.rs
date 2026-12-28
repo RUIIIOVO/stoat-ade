@@ -231,7 +231,12 @@ fn key_hint(p: &Painter, slot: Rect, key: &str, amount: f32, c: &Palette) {
     let width = (text.size().x / sp::DETAIL_GAP).ceil() * sp::DETAIL_GAP + sp::CONTROL_GAP;
     if width <= slot.width() {
         let cap = rect(slot.right() - width, slot.center().y - 10., width, 20.);
-        p.rect_stroke(cap, 4, (1., c.line.gamma_multiply(amount)), StrokeKind::Inside);
+        p.rect_stroke(
+            cap,
+            4,
+            (1., c.line.gamma_multiply(amount)),
+            StrokeKind::Inside,
+        );
         p.galley(cap.center() - text.size() / 2., text, color);
     }
 }
@@ -261,7 +266,13 @@ fn shortcut(
     );
     let mut slot = area.shrink2(vec2(sp::ROW_INSET, 0.));
     slot.min.x += sp::TREE_ICON + sp::ITEM_GAP;
-    let width = label(p, slot, name, 14., if action == "settings" { c.muted } else { c.ink });
+    let width = label(
+        p,
+        slot,
+        name,
+        14.,
+        if action == "settings" { c.muted } else { c.ink },
+    );
     slot.min.x += width + sp::CONTROL_GAP;
     key_hint(p, slot, &app.state.settings.key(action), hot, c);
     response.clicked()
@@ -326,7 +337,11 @@ fn workspace_header(ui: &Ui, app: &mut App, area: Rect, c: &Palette) -> bool {
     let mut slot = area;
     slot.min.x += sp::RAIL_INSET + heading + sp::CONTROL_GAP;
     slot.max.x = action.left() - sp::CONTROL_GAP;
-    let amount = crate::visual::fade(ui.ctx(), response.id.with("key"), focus || response.hovered() || response.has_focus());
+    let amount = crate::visual::fade(
+        ui.ctx(),
+        response.id.with("key"),
+        focus || response.hovered() || response.has_focus(),
+    );
     key_hint(p, slot, &app.state.settings.key("space"), amount, c);
     response.clicked()
 }
@@ -336,38 +351,58 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, area: Rect, c: &Palette) {
     let x = area.left() + sp::RAIL_INSET;
     let y = area.top();
     let w = area.width() - 2. * sp::RAIL_INSET;
-    let p = ui.painter();
-    let controls = window_controls(&ui);
-    let brand_left = x + controls.max(sp::CONTROL_GAP);
-    let brand_right = x + w - ROW - sp::CONTROL_GAP;
-    drag_title(&ui, rect(x + controls, y, w - controls - ROW, BAR));
-    let logo_size = 28.;
+    let native = native_row_height(ui.ctx());
+    let height = if native > 0. { ROW } else { BAR };
+    let brand_top = y + native;
+    let mid = brand_top + height / 2.;
+    let shortcuts_top = brand_top + height + sp::CONTROL_GAP;
+    let toggle = rect(
+        x + w - (ROW + sp::HIT) / 2.,
+        mid - sp::HIT / 2.,
+        sp::HIT,
+        sp::HIT,
+    );
+    if native > 0. {
+        let start = ui.ctx().content_rect().left() + window_controls(&ui);
+        drag_title(&ui, rect(start, y, area.right() - start, native));
+    }
+    let header = within(
+        &mut ui,
+        rect(area.left(), brand_top, area.width(), height),
+        "brand",
+    );
+    drag_title(
+        &header,
+        rect(area.left(), brand_top, toggle.left() - area.left(), height),
+    );
+    // Align the mark and name to the same icon and text columns as New chat.
+    let icon_x = x + sp::ROW_INSET + sp::TREE_ICON / 2.;
+    let name_left = x + sp::ROW_INSET + sp::TREE_ICON + sp::ITEM_GAP;
     icon(
-        p,
-        pos2(brand_left + logo_size / 2., y + BAR / 2.),
+        header.painter(),
+        pos2(icon_x, mid),
         "stoat",
-        logo_size,
+        sp::ACTION_FACE,
         Color32::WHITE,
     );
-    let name_left = brand_left + logo_size + sp::CONTROL_GAP;
     label(
-        p,
-        rect(name_left, y, brand_right - name_left, BAR),
+        header.painter(),
+        rect(
+            name_left,
+            brand_top,
+            toggle.left() - sp::ITEM_GAP - name_left,
+            height,
+        ),
         "Stoat",
-        17.,
+        16.,
         c.ink,
     );
     if tool(
-        &ui,
-        rect(
-            x + w - (ROW + sp::HIT) / 2.,
-            y + (BAR - sp::HIT) / 2.,
-            sp::HIT,
-            sp::HIT,
-        ),
+        &header,
+        toggle,
         "sidebar",
         tr(app, "收起侧栏", "Hide sidebar"),
-        20.,
+        18.,
         c,
     )
     .clicked()
@@ -377,16 +412,17 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, area: Rect, c: &Palette) {
         }
         app.workspace_ui.close_tree();
         app.focus = app.state.active;
+        ui.ctx().request_repaint();
     }
     for (top, glyph, key, name) in [
         (
-            y + BAR + sp::CONTROL_GAP,
+            shortcuts_top,
             "square-pen",
             "new",
             tr(app, "新对话", "New chat"),
         ),
         (
-            y + BAR + sp::CONTROL_GAP + ROW,
+            shortcuts_top + ROW,
             "search",
             "search",
             tr(app, "搜索", "Search"),
@@ -425,12 +461,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, area: Rect, c: &Palette) {
         .chain(lines.iter().filter(|l| l.navigable).map(|l| l.row))
         .collect();
     let key = keys(&ui, app, &items);
-    let header = rect(
-        x,
-        y + BAR + sp::CONTROL_GAP + 2. * ROW + sp::BLOCK_GAP,
-        w,
-        ROW,
-    );
+    let header = rect(x, shortcuts_top + 2. * ROW + sp::BLOCK_GAP, w, ROW);
     if app.workspace_ui.tree == Some(Row::NewWorkspace) {
         app.workspace_ui.scroll_to_tree = false;
     }
@@ -517,7 +548,9 @@ fn entry(ui: &mut Ui, app: &mut App, row: Row, area: Rect, c: &Palette, key: Opt
     }
     let (name, glyph, action, context, size) = match row {
         Row::Host(id) => {
-            if app.host(id).is_none() { return; }
+            if app.host(id).is_none() {
+                return;
+            }
             let glyph = if id == 0 {
                 "laptop"
             } else if app.online(id) {
@@ -666,10 +699,13 @@ fn entry(ui: &mut Ui, app: &mut App, row: Row, area: Rect, c: &Palette, key: Opt
         choose(app, row);
         return;
     }
-    if response.secondary_clicked()
-        && let Some(target) = context
+    if let Some(target) = context
+        && (response.secondary_clicked() || (hot && ui.input(|i| i.pointer.secondary_clicked())))
     {
-        open(app, area, target);
+        let point = ui
+            .input(|i| i.pointer.interact_pos())
+            .unwrap_or(area.center());
+        open(app, popup::Anchor::Pointer(point), target);
         return;
     }
     if clipped {
