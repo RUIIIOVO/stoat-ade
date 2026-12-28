@@ -3,8 +3,10 @@
 //! Create an Engine with a device-private [Record]. Call [Engine::poll] after
 //! account, visibility or setting changes and at [Engine::next_wake]. Invoke
 //! [Engine::request] on "Sync now", and use a [Review]'s ID for decisions.
-//! Persist the record with the local settings after changes. Only [View] is
-//! for display. Never put the record into exports or a second device's state.
+//! Persist the record with the local settings after changes. Before uploading,
+//! service [Engine::pending_checkpoint] and report the storage receipt with
+//! [Engine::finish_checkpoint]. Only [View] is for display. Never put the
+//! record into exports or a second device's state.
 mod history;
 mod merge;
 use crate::{
@@ -39,6 +41,10 @@ pub struct Record {
     automatic: bool,
     shortcuts: bool,
     base: Option<Baseline>,
+    // The next revision a write from this installation may have created.
+    // Never replay the request after a restart. Compare the live head first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_revision: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -54,6 +60,9 @@ impl Record {
         self.owner == owner
             && self.platform == device.platform()
             && (!self.shortcuts || device.supports_keys())
+            && self
+                .pending_revision
+                .is_none_or(|n| (1..1_000_000_000_000_000).contains(&n))
             && self.base.as_ref().is_none_or(|b| {
                 b.revision > 0
                     && b.revision < 1_000_000_000_000_000
@@ -141,7 +150,15 @@ impl Request {
 enum Stage {
     Rest(Status),
     Queued(Read),
-    Waiting { job: Job, request: Request },
+    Checkpoint {
+        ticket: Option<u64>,
+        action: Box<Action>,
+        request: Request,
+    },
+    Waiting {
+        job: Job,
+        request: Request,
+    },
     Review(Box<Plan>),
 }
 
@@ -179,6 +196,39 @@ impl Engine {
         self.record.as_ref()
     }
 
+    /// After poll(), persist this record and the current local settings
+    /// atomically in their existing store. Start one save per ticket, even
+    /// when the previous attempt targeted the same revision. Do not use a
+    /// queued write as a receipt. No cloud write is sent while this is pending.
+    pub fn pending_checkpoint(&self) -> Option<(u64, &Record)> {
+        if let Stage::Checkpoint {
+            ticket: Some(id), ..
+        } = &self.stage
+        {
+            Some((*id, self.record.as_ref()?))
+        } else {
+            None
+        }
+    }
+
+    /// Report the durable save result, then poll() again with the latest
+    /// account, visibility and preferences. Reject duplicate or stale receipts.
+    pub fn finish_checkpoint(&mut self, id: u64, saved: bool) -> bool {
+        let Stage::Checkpoint { ticket, .. } = &mut self.stage else {
+            return false;
+        };
+        if *ticket != Some(id) {
+            return false;
+        }
+        if saved {
+            *ticket = None;
+        } else {
+            self.stage = Stage::Rest(Status::ApplyFailed);
+            self.due = None;
+        }
+        true
+    }
+
     /// Call explicitly on sign-out even when offline or restoration failed.
     pub fn clear(&mut self) {
         *self = Self::new(self.device, None);
@@ -195,6 +245,7 @@ impl Engine {
                 automatic: false,
                 shortcuts: self.device.supports_keys(),
                 base: None,
+                pending_revision: None,
             });
         }
         self.stage = Stage::Rest(Status::Idle);
@@ -219,7 +270,8 @@ impl Engine {
     pub fn status(&self) -> Status {
         match &self.stage {
             Stage::Rest(s) => *s,
-            Stage::Waiting {
+            Stage::Checkpoint { .. }
+            | Stage::Waiting {
                 request: Request::Store { .. },
                 ..
             } => Status::Uploading,
@@ -260,7 +312,10 @@ impl Engine {
             return history.next_wake();
         }
         match self.stage {
-            Stage::Queued(_) => Some(Duration::ZERO),
+            Stage::Queued(_) | Stage::Checkpoint { ticket: None, .. } => Some(Duration::ZERO),
+            Stage::Checkpoint {
+                ticket: Some(_), ..
+            } => None,
             Stage::Waiting { .. } => Some(Duration::from_millis(150)),
             Stage::Rest(_) => self
                 .due
@@ -523,6 +578,10 @@ impl Engine {
         let local = device.project(raw);
         let changed = self.local.as_ref() != Some(local.as_ref());
         let edited = changed && self.local.is_some();
+        if (suspended || edited) && matches!(self.stage, Stage::Checkpoint { .. }) {
+            // Even a successful save receipt must not release an obsolete plan.
+            self.cancel();
+        }
         if changed {
             if !local.valid() {
                 if self.status() == Status::Invalid && self.local.is_none() {
@@ -553,6 +612,7 @@ impl Engine {
                 self.due = Some(now + DEBOUNCE);
             } else if matches!(self.stage, Stage::Rest(_)) {
                 self.stage = Stage::Rest(match self.baseline() {
+                    _ if self.pending_revision().is_some() => Status::Recheck,
                     Some(b) if &b.prefs == local.as_ref() => Status::Synced,
                     Some(_) => Status::Changed,
                     None => Status::Idle,
@@ -575,12 +635,25 @@ impl Engine {
         if self.due.is_some_and(|due| now >= due) && matches!(self.stage, Stage::Rest(_)) {
             self.queue(Read::Compare);
         }
-        if matches!(self.stage, Stage::Rest(_) | Stage::Review(_)) {
+        if matches!(
+            self.stage,
+            Stage::Rest(_)
+                | Stage::Review(_)
+                | Stage::Checkpoint {
+                    ticket: Some(_),
+                    ..
+                }
+        ) {
             return changed;
         }
         let stage = std::mem::replace(&mut self.stage, Stage::Rest(Status::Idle));
         match stage {
             Stage::Queued(mode) => self.launch(Request::Fetch(mode), start(Action::Download), now),
+            Stage::Checkpoint {
+                ticket: None,
+                action,
+                request,
+            } => self.launch(request, start(*action), now),
             Stage::Waiting { job, request } => {
                 let result = match job.result.try_recv() {
                     Ok(value) => value,
@@ -602,13 +675,11 @@ impl Engine {
                             mode,
                             local.into_owned(),
                             Some(Head { prefs, revision }),
-                            start,
                             apply,
-                            now,
                         );
                     }
                     (Request::Fetch(mode), Err(Error::Missing)) => {
-                        self.compare(mode, local.into_owned(), None, start, apply, now);
+                        self.compare(mode, local.into_owned(), None, apply);
                     }
                     (Request::Store { stale: true, .. }, Ok(_)) => self.queue(Read::Recheck),
                     (
@@ -672,14 +743,16 @@ impl Engine {
         });
     }
 
+    fn pending_revision(&self) -> Option<u64> {
+        self.record.as_ref()?.pending_revision
+    }
+
     fn compare(
         &mut self,
         mode: Read,
         local: Preferences,
         head: Option<Head>,
-        start: impl FnOnce(Action) -> Result<Job, Error>,
         apply: impl FnOnce(&Preferences) -> bool,
-        now: Instant,
     ) {
         let n = head.as_ref().map_or(0, |h| h.revision);
         let base = self.baseline();
@@ -687,14 +760,15 @@ impl Engine {
             self.stage = Stage::Rest(Status::Outdated);
             return;
         }
-        let mut recheck = self.recheck || matches!(mode, Read::Recheck);
+        let mut recheck =
+            self.recheck || self.pending_revision().is_some() || matches!(mode, Read::Recheck);
         let history = match mode {
             Read::Confirm(plan) => {
                 if plan.local == local
                     && n == plan.review.revision
                     && plan.head.as_ref().map(|h| &h.prefs) == head.as_ref().map(|h| &h.prefs)
                 {
-                    self.commit(*plan, start, apply, now);
+                    self.commit(*plan, apply);
                     return;
                 }
                 if plan.review.history_revision.is_some() {
@@ -732,19 +806,13 @@ impl Engine {
         let ordinary = plan.review.reason == Reason::Conflict;
         let same = plan.review.changes.is_empty() && plan.review.reason != Reason::Restore;
         if (ordinary || same) && plan.review.ready() {
-            self.commit(plan, start, apply, now);
+            self.commit(plan, apply);
         } else {
             self.stage = Stage::Review(Box::new(plan));
         }
     }
 
-    fn commit(
-        &mut self,
-        plan: Plan,
-        start: impl FnOnce(Action) -> Result<Job, Error>,
-        apply: impl FnOnce(&Preferences) -> bool,
-        now: Instant,
-    ) {
+    fn commit(&mut self, plan: Plan, apply: impl FnOnce(&Preferences) -> bool) {
         let prefs = plan.candidate();
         let version = plan.review.revision;
         if let Some(payload) = plan.upload(&prefs) {
@@ -759,17 +827,18 @@ impl Engine {
             } else {
                 Action::Upload(payload, version)
             };
-            self.launch(
-                Request::Store {
+            self.record.as_mut().expect("bound record").pending_revision = Some(version + 1);
+            self.stage = Stage::Checkpoint {
+                ticket: Some(NEXT_REVIEW.fetch_add(1, Ordering::Relaxed)),
+                action: Box::new(action),
+                request: Request::Store {
                     revision: version + 1,
                     result: prefs,
                     unresolved_keys: plan.unresolved_keys(),
                     stale: false,
                     restoring: plan.history.is_some(),
                 },
-                start(action),
-                now,
-            );
+            };
         } else {
             self.complete(&plan.local, prefs, version, plan.unresolved_keys(), apply)
         }
@@ -805,7 +874,12 @@ impl Engine {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        self.record.as_mut().expect("bound record").base = Some(Baseline {
+        // Store the new baseline and retire its intent in one local snapshot.
+        // A GET at the old revision can race a delayed PUT: retain protection
+        // until that revision is superseded, even if both copies agree today.
+        let record = self.record.as_mut().expect("bound record");
+        record.pending_revision = record.pending_revision.filter(|n| *n > revision);
+        record.base = Some(Baseline {
             prefs: agreed,
             revision,
             synced_at,
