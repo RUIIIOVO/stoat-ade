@@ -4,9 +4,9 @@
 mod ffi;
 pub mod model;
 mod storage;
+mod sync;
 mod terminal;
 mod worker;
-mod sync;
 
 use model::{Command, Entry, Session, View};
 use std::{
@@ -26,8 +26,13 @@ const MAX_INPUT: usize = 512 * 1024;
 fn key(p: &Pane) -> String {
     pane_key(&p.id, p.agent.as_deref())
 }
-fn pane_key(id:&PaneId, agent:Option<&str>) -> String {
-    format!("{}:{}:{}",id.address,id.created_ms,agent.unwrap_or("terminal"))
+fn pane_key(id: &PaneId, agent: Option<&str>) -> String {
+    format!(
+        "{}:{}:{}",
+        id.address,
+        id.created_ms,
+        agent.unwrap_or("terminal")
+    )
 }
 fn host(p: &PaneId) -> &str {
     p.address.split_once('/').map_or("", |(name, _)| name)
@@ -122,7 +127,7 @@ impl Mobile {
         Self {
             name,
             chinese: true,
-            sync:Default::default(),
+            sync: Default::default(),
             pending_relay: None,
             relay_config: None,
             worker: None,
@@ -387,13 +392,13 @@ impl Mobile {
             connection: if revoked { "revoked" } else { "unpaired" }.into(),
             cursor: -1,
             forget_secret: true,
-            sync_signed_in:self.data.sync_signed_in,
-            sync_status:std::mem::take(&mut self.data.sync_status),
-            sync_preview:std::mem::take(&mut self.data.sync_preview),
-            sync_login:std::mem::take(&mut self.data.sync_login),
-            sync_check:std::mem::take(&mut self.data.sync_check),
-            sync_version:self.data.sync_version,
-            sync_ready:self.data.sync_ready,
+            sync_signed_in: self.data.sync_signed_in,
+            sync_status: std::mem::take(&mut self.data.sync_status),
+            sync_preview: std::mem::take(&mut self.data.sync_preview),
+            sync_login: std::mem::take(&mut self.data.sync_login),
+            sync_check: std::mem::take(&mut self.data.sync_check),
+            sync_version: self.data.sync_version,
+            sync_ready: self.data.sync_ready,
             revision: self.data.revision,
             ..Default::default()
         };
@@ -582,7 +587,10 @@ impl Mobile {
         // session/offline notifications during continuous input.
         if !self.refresh_pending && now >= self.next_list && !writing && now >= self.input_until {
             self.refresh_pending = self.queue(Task::Refresh, Request::List);
-            let active = self.sessions.iter().any(|s| s.online && s.status=="running");
+            let active = self
+                .sessions
+                .iter()
+                .any(|s| s.online && s.status == "running");
             self.next_list = now + Duration::from_millis(if active { 1500 } else { 3500 });
             if self.data.terminal {
                 return;
@@ -643,8 +651,14 @@ impl Mobile {
             };
             self.next_read = now + Duration::from_millis(delay);
         } else {
-            self.next_read =
-                now + Duration::from_millis(if p.status == "running" { 250 } else if self.data.entries.is_empty() {850} else { 1800 });
+            self.next_read = now
+                + Duration::from_millis(if p.status == "running" {
+                    250
+                } else if self.data.entries.is_empty() {
+                    850
+                } else {
+                    1800
+                });
             let request = Request::Conversation {
                 pane,
                 include_draft: self
@@ -702,9 +716,11 @@ impl Mobile {
         if self.panes.is_empty() {
             for p in &panes {
                 if let Some(previous) = &p.previous {
-                    let old = pane_key(previous,p.agent.as_deref());
-                    if self.local.panes.contains_key(&old) && !self.local.panes.contains_key(&key(p)) {
-                        self.panes.insert(old,previous.clone());
+                    let old = pane_key(previous, p.agent.as_deref());
+                    if self.local.panes.contains_key(&old)
+                        && !self.local.panes.contains_key(&key(p))
+                    {
+                        self.panes.insert(old, previous.clone());
                     }
                 }
             }
@@ -948,7 +964,7 @@ impl Mobile {
         let id = self.data.active.clone();
         match cmd {
             Poll => (),
-            SyncSettings {action,value}=>self.sync_command(&action,Zeroizing::new(value)),
+            SyncSettings { action, value } => self.sync_command(&action, Zeroizing::new(value)),
             Locale { language } => {
                 self.chinese = language.to_lowercase().starts_with("zh");
             }

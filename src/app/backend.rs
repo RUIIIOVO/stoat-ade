@@ -297,7 +297,10 @@ fn send_queue(rx: Receiver<Message>, sink: Sink) {
                 message.expected_editor.as_deref(),
             )
         });
-        let mirror = message.expected_editor.is_some().then_some(message.target.created_ms);
+        let mirror = message
+            .expected_editor
+            .is_some()
+            .then_some(message.target.created_ms);
         sink.emit(Event::Delivery(message.ticket, result.map(|()| mirror)));
     }
 }
@@ -392,7 +395,7 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
         let Some(client) = client.as_ref() else {
             let reason = "Herdr is offline".to_owned();
             match request {
-                Request::Send {ticket, ..} => sink.emit(Event::Delivery(ticket,Err(reason))),
+                Request::Send { ticket, .. } => sink.emit(Event::Delivery(ticket, Err(reason))),
                 Request::Configure(id, ..) => {
                     sink.emit(Event::Configured(id));
                     sink.emit(Event::Failed(reason));
@@ -418,17 +421,15 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
             }
             Request::Discover(host, target) => {
                 invalidate = false;
-                client
-                    .agents(target.as_deref())
-                    .map(|list| {
-                        sink.emit(Event::Agents(
-                            host,
-                            list.iter()
-                                .filter_map(|s| Kind::parse(s))
-                                .filter(|k| *k != Kind::Terminal)
-                                .collect(),
-                        ))
-                    })
+                client.agents(target.as_deref()).map(|list| {
+                    sink.emit(Event::Agents(
+                        host,
+                        list.iter()
+                            .filter_map(|s| Kind::parse(s))
+                            .filter(|k| *k != Kind::Terminal)
+                            .collect(),
+                    ))
+                })
             }
             Request::Launch(spec) => {
                 if spec.host == 0 && !std::path::Path::new(&spec.path).is_dir() {
@@ -447,14 +448,17 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
                 expected_editor,
                 text,
             } => {
-                if messages.send(Message {
-                    client: client.clone(),
-                    ticket,
-                    target,
-                    expected_editor,
-                    text,
-                }).is_err() {
-                    sink.emit(Event::Delivery(ticket,Err("Message queue offline".into())));
+                if messages
+                    .send(Message {
+                        client: client.clone(),
+                        ticket,
+                        target,
+                        expected_editor,
+                        text,
+                    })
+                    .is_err()
+                {
+                    sink.emit(Event::Delivery(ticket, Err("Message queue offline".into())));
                 }
                 Ok(())
             }

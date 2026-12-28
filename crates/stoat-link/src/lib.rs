@@ -155,8 +155,8 @@ pub use relay::{STOAT_RELAY, check_relay_config, relay_host};
 #[cfg(feature = "desktop")]
 pub mod desktop;
 
-pub mod diff;
 pub mod cloud;
+pub mod diff;
 pub mod preferences;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

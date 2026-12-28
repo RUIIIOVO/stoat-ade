@@ -611,7 +611,14 @@ fn divide(area: Rect, axis: Axis, ratio: f32, a: &Layout, b: &Layout) -> Divisio
         first.max.y = area.top() + cut;
         second.min.y = first.bottom() + GAP;
     }
-    Division { first, second, min, max, cut, span }
+    Division {
+        first,
+        second,
+        min,
+        max,
+        cut,
+        span,
+    }
 }
 
 fn split(
@@ -637,8 +644,14 @@ fn split(
             b,
         } => {
             let x = *axis == Axis::X;
-            let Division { first, second, min, max, cut, span } =
-                divide(area, *axis, *ratio, a, b);
+            let Division {
+                first,
+                second,
+                min,
+                max,
+                cut,
+                span,
+            } = divide(area, *axis, *ratio, a, b);
             split(ui, app, a, first, unfold, multi, c);
             split(ui, app, b, second, 0., multi, c);
             let handle = if x {

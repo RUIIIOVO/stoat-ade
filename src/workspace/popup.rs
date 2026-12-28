@@ -559,7 +559,11 @@ impl Menu {
                 }
             });
         if let Some((id, axis)) = preview
-            && app.workspace_ui.pane_rects.iter().any(|(pane, _)| *pane == id)
+            && app
+                .workspace_ui
+                .pane_rects
+                .iter()
+                .any(|(pane, _)| *pane == id)
             && let Some((plan, pane)) = app.state.split_preview(id, axis)
             && let Some(area) = dock::slot(ui, app, &plan, pane, bounds, rail)
         {

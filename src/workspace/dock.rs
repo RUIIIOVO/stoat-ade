@@ -32,7 +32,14 @@ fn preview(layout: &Layout, id: u64, area: Rect) -> Rect {
 
 // Show the final rebalanced pane, even when adding it collapses the rail
 // or restores a zoomed tab. Both menu and drag previews use this path.
-pub(super) fn slot(ui: &Ui, app: &App, plan: &Layout, id: u64, bounds: Rect, rail: f32) -> Option<Rect> {
+pub(super) fn slot(
+    ui: &Ui,
+    app: &App,
+    plan: &Layout,
+    id: u64,
+    bounds: Rect,
+    rail: f32,
+) -> Option<Rect> {
     if needs_stack(plan, bounds) {
         return None;
     }

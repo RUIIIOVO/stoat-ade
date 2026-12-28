@@ -328,7 +328,10 @@ impl SettingsUi {
     }
 
     pub fn open(&mut self) {
-        *self = Self { sync: std::mem::take(&mut self.sync), ..Self::default() };
+        *self = Self {
+            sync: std::mem::take(&mut self.sync),
+            ..Self::default()
+        };
     }
     pub fn cancel_terminal_key(&mut self) {
         self.terminal_key = None;

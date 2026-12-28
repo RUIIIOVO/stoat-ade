@@ -684,7 +684,11 @@ fn entry(ui: &mut Ui, app: &mut App, row: Row, area: Rect, c: &Palette, key: Opt
         && app.online(app.state.panes[&id].host)
     {
         let response = ui
-            .interact(title, ui.make_persistent_id(("nav", row)), Sense::click_and_drag())
+            .interact(
+                title,
+                ui.make_persistent_id(("nav", row)),
+                Sense::click_and_drag(),
+            )
             .on_hover_cursor(CursorIcon::Grab);
         if response.drag_started_by(egui::PointerButton::Primary) {
             response.dnd_set_drag_payload(dock::Session(id));

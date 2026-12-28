@@ -120,12 +120,15 @@ impl State {
     // Do not replay an uncertain submission. The process may have stopped
     // between Core accepting the message and the UI receiving its reply.
     pub fn recover_messages(&mut self) {
-        self.unsent.extend(std::mem::take(&mut self.pending_messages).into_values());
+        self.unsent
+            .extend(std::mem::take(&mut self.pending_messages).into_values());
     }
     pub fn remove_host_messages(&mut self, ids: &[u64]) {
-        let keep = |m:&Unsent| !ids.contains(&m.source) && !m.recipient.is_some_and(|id| ids.contains(&id));
+        let keep = |m: &Unsent| {
+            !ids.contains(&m.source) && !m.recipient.is_some_and(|id| ids.contains(&id))
+        };
         self.unsent.retain(keep);
-        self.pending_messages.retain(|_,m|keep(m));
+        self.pending_messages.retain(|_, m| keep(m));
         // Keep a stale recipient bound to any remaining draft; never silently
         // redirect that draft to its source pane.
     }
@@ -186,7 +189,9 @@ impl State {
     pub fn split_preview(&self, target: u64, axis: Axis) -> Option<(Layout, u64)> {
         let pane = self.serial.checked_add(1)?;
         let mut layout = self.layout(target)?.clone();
-        layout.split(target, pane, pane.checked_add(1)?, axis).then_some((layout, pane))
+        layout
+            .split(target, pane, pane.checked_add(1)?, axis)
+            .then_some((layout, pane))
     }
 
     pub fn drop_layout(
@@ -362,15 +367,24 @@ mod tests {
 
     #[test]
     fn restart_recovers_unacknowledged_messages_without_replaying_removed_hosts() {
-        let mut state=State::default();
+        let mut state = State::default();
         for id in 1..=3 {
-            state.pending_messages.insert(id,Unsent {source:id,recipient:Some(id+1),text:"unsure".into(),error:"unknown".into()});
+            state.pending_messages.insert(
+                id,
+                Unsent {
+                    source: id,
+                    recipient: Some(id + 1),
+                    text: "unsure".into(),
+                    error: "unknown".into(),
+                },
+            );
         }
         state.remove_host_messages(&[2]);
-        let mut restored: State=serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        let mut restored: State =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         restored.recover_messages();
-        assert_eq!(restored.unsent.len(),1);
-        assert_eq!(restored.unsent[0].source,3);
+        assert_eq!(restored.unsent.len(), 1);
+        assert_eq!(restored.unsent[0].source, 3);
         assert!(restored.pending_messages.is_empty());
     }
 }

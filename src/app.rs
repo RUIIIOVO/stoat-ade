@@ -393,10 +393,22 @@ impl App {
         };
         let target = self.target(p);
         let ticket = self.state.next_id();
-        self.state.pending_messages.insert(ticket, model::Unsent {
-            source:id, recipient, text:text.clone(),
-            error:self.state.settings.t("发送结果未知，请核对会话后再决定是否重发。","Delivery unknown. Check the conversation before resending.").into(),
-        });
+        self.state.pending_messages.insert(
+            ticket,
+            model::Unsent {
+                source: id,
+                recipient,
+                text: text.clone(),
+                error: self
+                    .state
+                    .settings
+                    .t(
+                        "发送结果未知，请核对会话后再决定是否重发。",
+                        "Delivery unknown. Check the conversation before resending.",
+                    )
+                    .into(),
+            },
+        );
         self.save_workspace();
         self.backend.request(Request::Send {
             ticket,
@@ -438,7 +450,11 @@ impl App {
         };
         let mut tabs: Vec<Vec<u64>> = match action {
             "next" | "prev" => self.state.tabs_in(s),
-            "nextPane" => self.state.layout(active).map(Layout::leaves).unwrap_or_default()
+            "nextPane" => self
+                .state
+                .layout(active)
+                .map(Layout::leaves)
+                .unwrap_or_default()
                 .into_iter()
                 .map(|id| vec![id])
                 .collect(),

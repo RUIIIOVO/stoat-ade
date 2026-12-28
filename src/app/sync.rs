@@ -356,11 +356,13 @@ impl App {
             // already discarded its pending messages, including late replies.
             let e = match e {
                 Event::Delivery(ticket, result) => {
-                    let Some(m) = self.state.pending_messages.remove(&ticket) else { continue };
+                    let Some(m) = self.state.pending_messages.remove(&ticket) else {
+                        continue;
+                    };
                     match result {
                         Ok(Some(created)) => Event::Submitted(m.source, created),
                         Ok(None) => continue,
-                        Err(reason) => Event::Rejected(m.source,m.recipient,m.text,reason),
+                        Err(reason) => Event::Rejected(m.source, m.recipient, m.text, reason),
                     }
                 }
                 other => other,
