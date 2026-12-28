@@ -686,7 +686,7 @@ fn split(
                 });
                 if let Some(key) = key {
                     if key == Key::Enter {
-                        app.set_ratio(*id, 0.5);
+                        app.state.equalize_split(*id);
                     }
                     if matches!(key, Key::Enter | Key::Escape) {
                         app.workspace_ui.resize = None;
@@ -707,7 +707,7 @@ fn split(
                     .rect_filled(line, 1, c.accent.gamma_multiply(0.6));
             }
             if drag.double_clicked() {
-                app.set_ratio(*id, 0.5);
+                app.state.equalize_split(*id);
             } else if drag.dragged()
                 && let Some(pos) = drag.interact_pointer_pos()
             {

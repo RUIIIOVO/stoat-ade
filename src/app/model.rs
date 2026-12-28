@@ -152,16 +152,16 @@ impl State {
         let (s, t) = self.locate(id)?;
         Some(&self.spaces[s].tabs[t])
     }
-    pub fn resize_split(&mut self, branch: u64, ratio: f32) {
-        for tab in self
-            .docked
+    fn layouts_mut(&mut self) -> impl Iterator<Item = &mut Layout> {
+        self.docked
             .iter_mut()
             .chain(self.spaces.iter_mut().flat_map(|s| &mut s.tabs))
-        {
-            if tab.set_ratio(branch, ratio) {
-                break;
-            }
-        }
+    }
+    pub fn resize_split(&mut self, branch: u64, ratio: f32) {
+        self.layouts_mut().any(|tab| tab.set_ratio(branch, ratio));
+    }
+    pub fn equalize_split(&mut self, branch: u64) {
+        self.layouts_mut().any(|tab| tab.equalize(branch));
     }
 
     pub fn tabs_in(&self, space: usize) -> Vec<Vec<u64>> {
