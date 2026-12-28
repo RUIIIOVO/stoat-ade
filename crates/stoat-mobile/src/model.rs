@@ -1,0 +1,192 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Session {
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    pub host: String,
+    pub kind: String,
+    pub status: String,
+    pub online: bool,
+    pub unread: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Entry {
+    pub role: String,
+    pub text: String,
+    pub detail: String,
+    pub added: Option<usize>,
+    pub removed: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Preferences {
+    pub language: String,
+    pub theme: String,
+    pub chat_size: u8,
+    pub terminal_size: u8,
+    pub send_on_enter: bool,
+    pub line_height: f32,
+    pub cursor: String,
+    pub ligatures: bool,
+    pub restore: bool,
+    pub confirm: bool,
+    pub start_terminal: bool,
+    pub default_agents: std::collections::BTreeMap<String, String>,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            language: "auto".into(),
+            theme: "auto".into(),
+            chat_size: 16,
+            terminal_size: 14,
+            send_on_enter: false,
+            line_height: 1.5,
+            cursor: "block".into(),
+            ligatures: false,
+            restore: true,
+            confirm: true,
+            start_terminal: false,
+            default_agents: Default::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Run {
+    pub start: usize,
+    pub end: usize,
+    pub fg: i32,
+    pub bg: i32,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub inverse: bool,
+}
+impl Run {
+    pub fn same_style(&self, other: &Self) -> bool {
+        self.fg == other.fg
+            && self.bg == other.bg
+            && self.bold == other.bold
+            && self.italic == other.italic
+            && self.underline == other.underline
+            && self.inverse == other.inverse
+    }
+}
+
+#[derive(Serialize, Default)]
+pub struct View {
+    pub connection: String,
+    pub computer: String,
+    pub verification: String,
+    pub relay_url: String,
+    pub relay_target: String,
+    pub busy: bool,
+    pub error: String,
+    pub secret: String,
+    pub forget_secret: bool,
+    pub sessions: Vec<Session>,
+    pub hosts: Vec<stoat_link::Host>,
+    pub active: String,
+    pub choices: stoat_link::Choices,
+    pub entries: Vec<Entry>,
+    pub screen: String,
+    pub cursor: i32,
+    pub runs: Vec<Run>,
+    pub draft: String,
+    pub recipient: String,
+    pub terminal: bool,
+    pub terminal_ready: bool,
+    pub confirm_close: String,
+    pub agents: Vec<String>,
+    pub prefs: Preferences,
+    pub revision: u64,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Envelope {
+    pub if_revision: Option<u64>,
+    pub expected: Option<String>,
+    pub expected_recipient: Option<String>,
+    #[serde(flatten)]
+    pub command: Command,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Command {
+    Poll,
+    Locale {
+        language: String,
+    },
+    ConfirmRelay,
+    ImportRelay {
+        config: String,
+    },
+    ClearRelay,
+    Pair {
+        code: String,
+    },
+    Restore {
+        secret: String,
+    },
+    Reconnect,
+    Disconnect,
+    Forget,
+    ClearError,
+    Select {
+        id: String,
+    },
+    Search {
+        text: String,
+    },
+    Draft {
+        text: String,
+    },
+    Send {
+        text: String,
+    },
+    Recipient {
+        id: String,
+    },
+    Write {
+        text: String,
+    },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
+    Interrupt,
+    Approve {
+        allow: bool,
+    },
+    Configure {
+        model: String,
+        effort: String,
+    },
+    ToggleView,
+    Open {
+        kind: String,
+        cwd: String,
+        host: Option<String>,
+        terminal: Option<bool>,
+    },
+    Rename {
+        title: String,
+    },
+    Split {
+        axis: String,
+        kind: String,
+    },
+    Close {
+        #[serde(default)]
+        confirmed: bool,
+    },
+    Prefs {
+        prefs: Preferences,
+    },
+}

@@ -1,0 +1,473 @@
+//! Platform-independent Herdr Core client. A transport owns no terminal lifetime.
+//! All RPCs are synchronous for use on a background worker. Clones multiplex the
+//! same relay. On disconnect, discard the client, reconnect and list live terminals.
+mod configure;
+mod discovery;
+mod editor;
+pub use editor::{Editor, editor};
+mod model;
+mod sessions;
+mod wire;
+
+pub use model::{Foreground, Machine, Snapshot, Status, Terminal};
+pub use wire::Attachment;
+
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::sync::{Arc, mpsc::Receiver};
+
+#[derive(Clone)]
+pub struct Client {
+    transport: Arc<wire::Transport>,
+    session: String,
+}
+
+fn decode<T: DeserializeOwned>(value: Value) -> Result<T, String> {
+    serde_json::from_value(value).map_err(|e| format!("Herdr response: {e}"))
+}
+
+fn labels() -> Value {
+    json!({"stoat":"1"})
+}
+
+impl Client {
+    pub fn connect() -> Result<Self, String> {
+        Self::connect_session(
+            &std::env::var("STOAT_HERDR_SESSION").unwrap_or_else(|_| "stoat".into()),
+        )
+    }
+
+    pub fn connect_session(session: &str) -> Result<Self, String> {
+        Ok(Self {
+            transport: wire::Transport::connect(discovery::bridge(session)?)?,
+            session: session.to_owned(),
+        })
+    }
+
+    fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.transport.rpc(method, params)
+    }
+
+    /// Cancel all operations on this dedicated stdio bridge. The Core server
+    /// and its live terminals are unaffected. Discard this client after calling.
+    pub fn disconnect(&self) {
+        self.transport.disconnect();
+    }
+
+    pub fn agents(&self, on: Option<&str>) -> Result<Vec<String>, String> {
+        let found = self.installed(on)?;
+        Ok(["codex", "claude", "pi"]
+            .into_iter()
+            .filter(|a| found.contains_key(*a))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    pub fn list(&self) -> Result<Snapshot, String> {
+        let _lock = configure::SWITCH.lock().unwrap();
+        let mut snapshot: Snapshot =
+            decode(self.rpc("terminal.list", json!({"labels":labels()}))?)?;
+        snapshot
+            .terminals
+            .retain(|t| t.state == "live" && t.labels.get("stoat").is_some_and(|v| v == "1"));
+        for t in &mut snapshot.terminals {
+            self.normalize_and_pin(t);
+        }
+        Ok(snapshot)
+    }
+
+    fn normalize_and_pin(&self, t: &mut Terminal) {
+        t.normalize();
+        if let Some(id) = &t.thread
+            && t.labels.get("stoat-thread") != Some(id)
+        {
+            // Preserve the complete native ID before Codex replaces it with
+            // a generated chat title. A missing label leaves the native view.
+            if self
+                .rpc(
+                    "terminal.label",
+                    json!({"terminal":t.address,"labels":{"stoat-thread":id}}),
+                )
+                .is_ok()
+            {
+                t.labels.insert("stoat-thread".into(), id.clone());
+            }
+        }
+    }
+
+    /// Coalesced invalidation notices. Refresh the authoritative list after each notice.
+    pub fn subscribe(&self) -> Result<Receiver<()>, String> {
+        self.transport.subscribe(labels())
+    }
+
+    pub fn run(
+        &self,
+        on: Option<&str>,
+        cwd: Option<&str>,
+        agent: Option<&str>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Terminal, String> {
+        self.run_pane(on, cwd, agent, (cols, rows), None)
+    }
+
+    /// Keep the relationship in the same terminal.run request as creation.
+    /// A simultaneous desktop refresh can never see an unlabelled split.
+    pub fn split(
+        &self,
+        source: &Terminal,
+        axis: &str,
+        agent: Option<&str>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Terminal, String> {
+        if !matches!(axis, "right" | "down") {
+            return Err("invalid: unknown split axis".into());
+        }
+        let host = source.address.split_once('/').map(|(host, _)| host);
+        let cwd = source
+            .foreground
+            .as_ref()
+            .map(|fg| fg.cwd.as_str())
+            .filter(|cwd| !cwd.is_empty())
+            .unwrap_or(&source.cwd);
+        self.run_pane(host, Some(cwd), agent, (cols, rows), Some((source, axis)))
+    }
+
+    fn run_pane(
+        &self,
+        on: Option<&str>,
+        cwd: Option<&str>,
+        agent: Option<&str>,
+        size: (u16, u16),
+        split: Option<(&Terminal, &str)>,
+    ) -> Result<Terminal, String> {
+        let (cols, rows) = size;
+        let mut argv = match agent {
+            None => Vec::new(),
+            Some(name @ ("codex" | "claude" | "pi")) => vec![
+                self.installed(on)?
+                    .remove(name)
+                    .ok_or_else(|| format!("{name} not found in Herdr Core PATH"))?,
+            ],
+            Some(_) => return Err("Unsupported agent".into()),
+        };
+        let home = if on.is_none() {
+            std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok()
+        } else {
+            None
+        };
+        let cwd = cwd
+            .filter(|s| !s.is_empty() && *s != "~")
+            .or(home.as_deref());
+        let mut launch_labels = labels();
+        if let Some(name) = agent {
+            launch_labels["stoat-agent"] = json!(name);
+            if on.is_none() {
+                sessions::identify_launch(name, &mut argv, cwd, &mut launch_labels);
+            }
+        }
+        if let Some((source, axis)) = split {
+            let live = self.list()?.terminals.into_iter().any(|t| {
+                t.address == source.address
+                    && t.created_ms == source.created_ms
+                    && t.reason.is_none()
+            });
+            if !live {
+                return Err("missing: split source closed or unavailable".into());
+            }
+            launch_labels["stoat-split-address"] = json!(source.address);
+            launch_labels["stoat-split-created"] = json!(source.created_ms.to_string());
+            launch_labels["stoat-split-axis"] = json!(axis);
+        }
+        let mut t: Terminal = decode(self.rpc(
+            "terminal.run",
+            json!({
+                "argv":argv, "on":on, "cwd":cwd,
+                "size":{"cols":cols,"rows":rows}, "keep":true,
+                "no_parent":true, "no_notify":true, "labels":launch_labels,
+            }),
+        )?)?;
+        self.normalize_and_pin(&mut t);
+        Ok(t)
+    }
+
+    pub fn attach(&self, id: &str, cols: u16, rows: u16) -> Result<Attachment, String> {
+        self.attach_with_history(id, cols, rows, 1000)
+    }
+
+    pub fn attach_with_history(
+        &self,
+        id: &str,
+        cols: u16,
+        rows: u16,
+        history: u16,
+    ) -> Result<Attachment, String> {
+        self.transport.attach(id, cols, rows, history, None)
+    }
+
+    /// Wake an external event loop on output or closure. The wake function runs on
+    /// the connection thread: enqueue a nonblocking signal only, never call RPCs.
+    pub fn attach_with_waker(
+        &self,
+        id: &str,
+        cols: u16,
+        rows: u16,
+        on_ready: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Attachment, String> {
+        self.transport.attach(id, cols, rows, 1000, Some(on_ready))
+    }
+
+    pub fn read(&self, id: &str, lines: usize) -> Result<String, String> {
+        let mut result = self.rpc("terminal.read", json!({"terminal":id,"lines":lines}))?;
+        decode(result["text"].take())
+    }
+
+    /// One submission path for desktop and mobile chat. Do not combine the
+    /// message with an in-progress native edit or answer an interactive menu.
+    pub fn send_message(
+        &self,
+        terminal: &Terminal,
+        text: &str,
+        require_idle: bool,
+        expected_editor: Option<&str>,
+    ) -> Result<(), String> {
+        // A prompt submitted during startup can trigger auto-naming before
+        // the first full UUID reaches the desktop's normal refresh loop.
+        let refreshed = if terminal.awaiting_codex_title() {
+            let mut current = terminal.clone();
+            for _ in 0..12 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                current = decode(self.rpc("terminal.get", json!({"terminal":terminal.address}))?)?;
+                self.normalize_and_pin(&mut current);
+                if current.created_ms != terminal.created_ms
+                    || current.agent != terminal.agent
+                    || current.state != "live"
+                {
+                    return Err("missing: agent changed during startup".into());
+                }
+                if !current.awaiting_codex_title()
+                    || current
+                        .status
+                        .as_ref()
+                        .is_some_and(|s| s.state == "blocked")
+                {
+                    break;
+                }
+            }
+            Some(current)
+        } else {
+            None
+        };
+        let terminal = refreshed.as_ref().unwrap_or(terminal);
+        if terminal.agent.is_none()
+            || terminal.status.as_ref().is_some_and(|s| {
+                matches!(
+                    s.state.as_str(),
+                    "working" | "running" | "waiting" | "blocked"
+                )
+            })
+        {
+            return Err("blocked: agent is busy or waiting for input".into());
+        }
+        let _lock = configure::SWITCH.lock().unwrap();
+        let screen = self.read(&terminal.address, 0)?;
+        if screen.trim().is_empty() || interactive_prompt(&screen) {
+            return Err("blocked: finish the current prompt in the native terminal".into());
+        }
+        let visible = terminal.editor(&screen);
+        let native = visible.as_ref().and_then(|edit| edit.draft.as_deref());
+        if let Some(expected) = expected_editor.filter(|text| !text.is_empty()) {
+            if !require_idle && native == Some(expected) {
+                return self.submit_edit(terminal, expected, text);
+            }
+            return Err("draft: terminal draft has changed".into());
+        }
+        if (visible.is_some() && native != Some(""))
+            || (terminal.agent.as_deref() == Some("claude") && claude_draft(&screen))
+        {
+            return Err("draft: the terminal has unsent text".into());
+        }
+        if require_idle {
+            self.send_idle(&terminal.address, text)
+        } else {
+            self.send(&terminal.address, text)
+        }
+    }
+
+    /// Core pastes exactly this text and presses Enter. Omit caller (no agent tags)
+    /// and force (never answer a blocked program through a conversational send).
+    pub fn send(&self, id: &str, text: &str) -> Result<(), String> {
+        self.rpc("terminal.send", json!({"terminal":id,"text":text}))
+            .map(drop)
+    }
+
+    /// Ask Core to recheck the target's state immediately before delivery.
+    pub fn send_idle(&self, id: &str, text: &str) -> Result<(), String> {
+        self.rpc(
+            "terminal.send",
+            json!({"terminal":id,"text":text,"if":"idle"}),
+        )
+        .map(drop)
+    }
+
+    pub fn keys(&self, id: &str, keys: &[&str]) -> Result<(), String> {
+        self.rpc("terminal.keys", json!({"terminal":id,"keys":keys}))
+            .map(drop)
+    }
+
+    pub fn interrupt(&self, id: &str) -> Result<(), String> {
+        let reply = self.rpc("terminal.interrupt", json!({"terminal":id,"timeout":3}))?;
+        if reply["outcome"] == "still_working" {
+            return Err("The program is still working after interrupt".into());
+        }
+        Ok(())
+    }
+
+    pub fn label(&self, id: &str, key: &str, value: &str) -> Result<(), String> {
+        if key == "stoat" || key.starts_with("stoat-") {
+            return Err("Reserved terminal label".into());
+        }
+        self.rpc(
+            "terminal.label",
+            json!({"terminal":id,"labels":{(key):value}}),
+        )
+        .map(drop)
+    }
+
+    pub fn kill(&self, id: &str) -> Result<(), String> {
+        // Auto-removing a terminal races Core's final kill response. Remove it
+        // explicitly once Core has confirmed the program finished.
+        let result = self.rpc("terminal.kill", json!({"terminal":id}))?;
+        if result["state"] != "finished" {
+            return Err("Herdr has not confirmed that the terminal stopped".into());
+        }
+        self.rpc("terminal.rm", json!({"terminal":id})).map(drop)
+    }
+
+    pub fn add_machine(&self, target: &str, name: Option<&str>) -> Result<Machine, String> {
+        if target.trim().is_empty()
+            || target.starts_with('-')
+            || target.contains(char::is_whitespace)
+        {
+            return Err("Expected an SSH alias or user@host:port".into());
+        }
+        let machine: Machine = decode(self.rpc(
+            "machine.add",
+            json!({"target":target,"name":name,"session":self.session}),
+        )?)?;
+        self.list()?
+            .machines
+            .into_iter()
+            .find(|live| live.id == machine.id)
+            .ok_or_else(|| "Herdr did not report the new SSH connection".into())
+    }
+
+    pub fn reconnect(&self, name: &str) -> Result<(), String> {
+        let machine: Machine = decode(self.rpc("machine.connect", json!({"machine":name}))?)?;
+        if machine.state == "connected" {
+            Ok(())
+        } else {
+            Err(machine.why.unwrap_or(machine.state))
+        }
+    }
+
+    pub fn remove_machine(&self, name: &str) -> Result<(), String> {
+        self.rpc("machine.rm", json!({"machine":name})).map(drop)
+    }
+}
+
+/// Look at the live footer only: an earlier warning may still be visible in
+/// scrollback, or quoted in a conversation after a successful resume.
+pub fn codex_resume_locked(content: &str) -> bool {
+    if !content.contains("retry") {
+        return false;
+    }
+    let lines: Vec<_> = content
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(10)
+        .collect();
+    let tail = lines.into_iter().rev().collect::<String>();
+    let compact: String = tail.chars().filter(|c| !c.is_whitespace()).collect();
+    let Some((_, banner)) = compact.rsplit_once("Thisconversationisopeninanotherapp") else {
+        return false;
+    };
+    !banner.contains('›')
+        && banner.contains("retry")
+        && (banner.contains("CloseitthereandpressRtocontinuehere.")
+            || banner.contains("rtoretry")
+            || banner.contains("rretryffork"))
+}
+
+/// Some native menus await user input even before OSC status is available.
+/// Never infer a choice or send Enter from the chat composer while one is open.
+pub fn interactive_prompt(content: &str) -> bool {
+    codex_resume_locked(content)
+        || (content.contains("Choose how you want to use Codex")
+            && content.contains("Sign in with ChatGPT"))
+        || (content.contains("Do you trust the contents of this directory")
+            && content.contains("Yes, proceed"))
+        || (content.contains("Would you like to run the following command")
+            && content.contains("Yes, proceed"))
+        || (content.contains("Select Model and Effort") && content.contains("Esc"))
+        || content.contains("Trust this folder?")
+        || (content.contains("Choose a login method") && content.contains("OAuth"))
+        || (content.contains("Select a model") && content.contains("Esc"))
+        || (content.contains("No models available") && content.contains("/login"))
+        || (content.contains("Do you want to proceed?") && content.contains("Esc"))
+}
+
+/// Claude can restore a submitted prompt as an editable draft after Escape.
+/// Only the final pair of horizontal rules encloses the live input, not history.
+fn claude_draft(screen: &str) -> bool {
+    fn rule(s: &str) -> bool {
+        let s = s.trim();
+        s.starts_with("────────") && s.chars().all(|ch| ch == '─')
+    }
+    let mut lines = screen.lines().rev();
+    if !lines.any(rule) {
+        return false;
+    }
+    let mut draft = false;
+    let mut found = false;
+    for line in lines {
+        if rule(line) {
+            return found && draft;
+        }
+        if let Some(prompt) = line.trim_start().strip_prefix('❯') {
+            found = true;
+            draft |= !prompt.trim().is_empty();
+        } else {
+            draft |= !line.trim().is_empty();
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+
+    #[test]
+    fn claude_restored_text_must_not_be_appended_to() {
+        let bar = "─".repeat(96);
+        let before = format!("❯ prior message\nresponse\n{bar}\n");
+        let after = format!("\n{bar}\n  ⏸ manual mode on · ? for shortcuts");
+        assert!(!claude_draft(&format!("{before}❯{after}")));
+        assert!(!claude_draft(&format!("{before}❯   {after}")));
+        assert!(claude_draft(&format!("{before}❯ qa-hold{after}")));
+        assert!(claude_draft(&format!("{before}❯\n  第二行{after}")));
+        assert!(!claude_draft("❯ old message\n────────"));
+    }
+    #[test]
+    fn native_menus_never_receive_chat_input() {
+        assert!(interactive_prompt(
+            "Choose how you want to use Codex\nSign in with ChatGPT"
+        ));
+        assert!(interactive_prompt("Trust this folder?"));
+        assert!(interactive_prompt("Select Model and Effort · Esc"));
+        assert!(!interactive_prompt("› ordinary user message"));
+    }
+}

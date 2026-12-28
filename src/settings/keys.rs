@@ -1,0 +1,824 @@
+use super::{Dialog, Settings, SettingsUi, controls::*};
+use crate::spacing as sp;
+use crate::{app::App, visual::palette};
+use egui::{Align2, Context, Event, Key, Modifiers, Rect, Ui, vec2};
+use serde::{Deserialize, Serialize};
+
+const CTRL: u8 = 1;
+const ALT: u8 = 2;
+const SHIFT: u8 = 4;
+const CMD: u8 = if cfg!(target_os = "macos") { 8 } else { CTRL };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Chord {
+    modifiers: u8,
+    #[serde(with = "key_name")]
+    key: Key,
+}
+
+// Persist stable names ("Comma", "Left") rather than a platform UI label.
+mod key_name {
+    use egui::Key;
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(k: &Key, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(k.name())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Key, D::Error> {
+        let s = String::deserialize(d)?;
+        Key::from_name(&s).ok_or_else(|| serde::de::Error::custom("unsupported key"))
+    }
+}
+
+impl Chord {
+    fn from_event(key: Key, m: Modifiers) -> Self {
+        let mut modifiers = 0;
+        if m.ctrl {
+            modifiers |= CTRL;
+        }
+        if m.alt {
+            modifiers |= ALT;
+        }
+        if m.shift {
+            modifiers |= SHIFT;
+        }
+        if m.mac_cmd || m.command {
+            modifiers |= CMD;
+        }
+        Self { modifiers, key }
+    }
+    fn label(self) -> String {
+        let mut label = String::new();
+        for (flag, mac, other) in [
+            (CTRL, "⌃", "Ctrl+"),
+            (ALT, "⌥", "Alt+"),
+            (SHIFT, "⇧", "Shift+"),
+            (8, "⌘", "Ctrl+"),
+        ] {
+            if self.modifiers & flag != 0 {
+                label.push_str(if cfg!(target_os = "macos") {
+                    mac
+                } else {
+                    other
+                });
+            }
+        }
+        label.push_str(match self.key {
+            Key::ArrowLeft => "←",
+            Key::ArrowRight => "→",
+            Key::ArrowUp => "↑",
+            Key::ArrowDown => "↓",
+            key => key.symbol_or_name(),
+        });
+        label
+    }
+    fn valid(self) -> bool {
+        self.modifiers & !SHIFT != 0 || (Key::F1..=Key::F35).contains(&self.key)
+    }
+}
+
+struct Action {
+    id: &'static str,
+    zh: &'static str,
+    en: &'static str,
+    default: Option<Chord>,
+}
+const fn binding(
+    id: &'static str,
+    zh: &'static str,
+    en: &'static str,
+    modifiers: u8,
+    key: Key,
+) -> Action {
+    Action {
+        id,
+        zh,
+        en,
+        default: Some(Chord { modifiers, key }),
+    }
+}
+const fn unbound(id: &'static str, zh: &'static str, en: &'static str) -> Action {
+    Action {
+        id,
+        zh,
+        en,
+        default: None,
+    }
+}
+const ACTIONS: &[Action] = &[
+    binding(
+        "focusSwitch",
+        "侧栏与输入框切换焦点",
+        "Switch sidebar and input focus",
+        CMD,
+        Key::E,
+    ),
+    binding(
+        "paneLeft",
+        "聚焦左侧窗格",
+        "Focus pane to the left",
+        CMD | ALT,
+        Key::ArrowLeft,
+    ),
+    binding(
+        "paneRight",
+        "聚焦右侧窗格",
+        "Focus pane to the right",
+        CMD | ALT,
+        Key::ArrowRight,
+    ),
+    binding(
+        "paneUp",
+        "聚焦上方窗格",
+        "Focus pane above",
+        CMD | ALT,
+        Key::ArrowUp,
+    ),
+    binding(
+        "paneDown",
+        "聚焦下方窗格",
+        "Focus pane below",
+        CMD | ALT,
+        Key::ArrowDown,
+    ),
+    binding(
+        "prevAgent",
+        "上一个智能体",
+        "Previous agent",
+        CMD,
+        Key::OpenBracket,
+    ),
+    binding(
+        "nextAgent",
+        "下一个智能体",
+        "Next agent",
+        CMD,
+        Key::CloseBracket,
+    ),
+    binding(
+        "prev",
+        "上一个标签页",
+        "Previous tab",
+        CTRL | SHIFT,
+        Key::Tab,
+    ),
+    binding("next", "下一个标签页", "Next tab", CTRL, Key::Tab),
+    binding("search", "搜索", "Search", CMD, Key::K),
+    binding(
+        "commands",
+        "定位新建项",
+        "Find new session actions",
+        CMD,
+        Key::J,
+    ),
+    unbound("codex", "新建 Codex 对话", "New Codex chat"),
+    unbound("claude", "新建 Claude Code 对话", "New Claude Code chat"),
+    unbound("pi", "新建 Pi 对话", "New Pi chat"),
+    unbound("terminal", "新建终端", "New terminal"),
+    unbound("focusTree", "聚焦目录树", "Focus folders"),
+    unbound("focusEditor", "回到输入框", "Focus input"),
+    unbound("nextPane", "下一个窗格", "Next pane"),
+    binding("space", "新建工作空间", "New workspace", CMD, Key::N),
+    binding("new", "新建标签页", "New tab", CMD, Key::T),
+    binding("right", "向右分屏", "Split right", CMD, Key::D),
+    binding("down", "向下分屏", "Split down", CMD | SHIFT, Key::D),
+    binding(
+        "zoom",
+        "放大或还原窗格",
+        "Zoom or restore",
+        CMD | SHIFT,
+        Key::Enter,
+    ),
+    binding("close", "关闭窗格", "Close pane", CMD, Key::W),
+    binding("toggle", "切换侧边栏", "Toggle sidebar", CMD, Key::B),
+    binding("settings", "打开设置", "Open settings", CMD, Key::Comma),
+    binding(
+        "terminalKey",
+        "将下一次按键发送到终端",
+        "Send next key to terminal",
+        CTRL | SHIFT,
+        Key::Space,
+    ),
+    binding(
+        "view",
+        "切换对话与终端",
+        "Toggle conversation view",
+        CMD | SHIFT,
+        Key::J,
+    ),
+];
+const NEW_ACTIONS: [&str; 4] = ["codex", "claude", "pi", "terminal"];
+
+impl Settings {
+    pub fn commands(&self) -> Vec<(&'static str, &'static str)> {
+        ACTIONS
+            .iter()
+            .filter(|a| a.id != "terminalKey")
+            .map(|a| (a.id, self.t(a.zh, a.en)))
+            .collect()
+    }
+
+    fn binding(&self, action: &Action) -> Option<Chord> {
+        self.bindings
+            .get(action.id)
+            .copied()
+            .unwrap_or(action.default)
+    }
+    fn set_binding(&mut self, action: &Action, key: Option<Chord>) {
+        if action.default == key {
+            self.bindings.remove(action.id);
+        } else {
+            self.bindings.insert(action.id.to_owned(), key);
+        }
+    }
+    pub fn key(&self, id: &str) -> String {
+        if let Some(key) = ACTIONS
+            .iter()
+            .find(|a| a.id == id)
+            .and_then(|a| self.binding(a))
+        {
+            return key.label();
+        }
+        if let Some(index) = NEW_ACTIONS.iter().position(|&a| a == id) {
+            let prefix = self.key("commands");
+            if !prefix.is_empty() {
+                return format!("{prefix} → {}", index + 1);
+            }
+        }
+        String::new()
+    }
+    fn lookup(&self, chord: Chord) -> Option<&'static Action> {
+        ACTIONS.iter().find(|a| self.binding(a) == Some(chord))
+    }
+    /// Consume only the exact modifier combination. egui's consume_key allows
+    /// extra shift or alt, which would conflate split down with split right.
+    pub fn action(&self, ctx: &Context) -> Option<&'static str> {
+        ctx.input_mut(|i| {
+            let mut triggered = None;
+            i.events.retain(|event| {
+                if let Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    repeat,
+                    ..
+                } = event
+                    && let Some(a) = self.lookup(Chord::from_event(*key, *modifiers))
+                {
+                    if !*repeat && triggered.is_none() {
+                        triggered = Some(a.id);
+                    }
+                    return false;
+                }
+                true
+            });
+            triggered
+        })
+    }
+}
+
+fn terminal_focus(ctx: &Context, app: &App) -> Option<u64> {
+    let id = app.state.active?;
+    let pane = app.state.panes.get(&id)?;
+    let focused = !app.blocked()
+        && app.focus.is_none()
+        && app.online(pane.host)
+        && pane.cli
+        && ctx.memory(|m| m.has_focus(egui::Id::new(("terminal", id))))
+        && ctx.input(|i| {
+            i.focused
+                && !i.pointer.any_pressed()
+                && !i
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, Event::WindowFocused(false)))
+        });
+    focused.then_some(id)
+}
+
+// Leave the event in the input queue for the active terminal's own encoder.
+// Escape disarms without sending Escape to the child process.
+fn forward_one(ctx: &Context) -> bool {
+    ctx.input_mut(|i| {
+        let Some(index) = i.events.iter().position(|e| {
+            matches!(
+                e,
+                Event::Key {
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } | Event::Text(_)
+                    | Event::Copy
+                    | Event::Paste(_)
+                    | Event::Cut
+                    | Event::Ime(egui::ImeEvent::Commit(_))
+            )
+        }) else {
+            return false;
+        };
+        let event = &mut i.events[index];
+        if matches!(
+            event,
+            Event::Key {
+                key: Key::Escape,
+                ..
+            }
+        ) {
+            i.events.remove(index);
+        } else if !cfg!(target_os = "macos") {
+            // egui-winit emits clipboard actions instead of Ctrl+C/X/V.
+            let key = match event {
+                Event::Copy => Key::C,
+                Event::Cut => Key::X,
+                Event::Paste(_) => Key::V,
+                _ => return true,
+            };
+            *event = Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::CTRL,
+            };
+        }
+        true
+    })
+}
+
+pub fn dispatch(ctx: &Context, app: &mut App) {
+    let now = ctx.input(|i| i.time);
+    if let Some((id, until)) = app.settings_ui.terminal_key {
+        if now >= until || terminal_focus(ctx, app) != Some(id) {
+            app.settings_ui.cancel_terminal_key();
+        } else if forward_one(ctx) {
+            app.settings_ui.cancel_terminal_key();
+            return;
+        }
+    }
+    if let Some(action) = app.state.settings.action(ctx) {
+        if action != "terminalKey" {
+            app.action(action);
+            return;
+        }
+        if let Some(id) = terminal_focus(ctx, app) {
+            app.settings_ui.terminal_key = Some((id, now + 5.));
+        }
+    }
+    if let Some((_, until)) = app.settings_ui.terminal_key {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(until - now));
+        let p = palette(ctx);
+        let hint = app.state.settings.t(
+            "下一次按键将发送到当前终端，按 Esc 取消",
+            "Next key goes to this terminal. Esc cancels.",
+        );
+        egui::Area::new(egui::Id::new("terminal-key-hint"))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .anchor(Align2::CENTER_TOP, [0., 64.])
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.ink)
+                    .corner_radius(12)
+                    .inner_margin(sp::ROW_INSET as i8)
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(hint).size(14.).color(p.canvas));
+                    });
+            });
+    }
+}
+
+pub(super) struct Change {
+    action: &'static Action,
+    previous: &'static Action,
+    key: Chord,
+}
+
+fn change(s: &mut Settings, editor: &mut SettingsUi, action: &'static Action, key: Option<Chord>) {
+    editor.recording = None;
+    if let Some(key) = key
+        && let Some(previous) = s.lookup(key)
+        && previous.id != action.id
+    {
+        editor.dialog = Some(Dialog::Replace(Change {
+            action,
+            previous,
+            key,
+        }));
+        return;
+    }
+    s.set_binding(action, key);
+}
+
+pub(super) fn capture(app: &mut App, ctx: &Context) {
+    let Some(action) = ACTIONS
+        .iter()
+        .find(|a| Some(a.id) == app.settings_ui.recording)
+    else {
+        return;
+    };
+    let mut clipboard = false;
+    let input = ctx.input_mut(|i| {
+        let mut chord = None;
+        i.events.retain(|event| match event {
+            Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                repeat: false,
+                ..
+            } => {
+                chord.get_or_insert(Chord::from_event(*key, *modifiers));
+                false
+            }
+            Event::Paste(_) | Event::Copy | Event::Cut => {
+                clipboard = true;
+                false
+            }
+            Event::Text(_) => false,
+            _ => true,
+        });
+        chord
+    });
+    if clipboard {
+        app.notice(app.state.settings.t(
+            "请避开复制、剪切和粘贴快捷键。",
+            "Choose a shortcut other than copy, cut or paste.",
+        ));
+    }
+    let Some(chord) = input else {
+        return;
+    };
+    match chord.key {
+        Key::Escape => app.settings_ui.recording = None,
+        Key::Delete | Key::Backspace => {
+            change(&mut app.state.settings, &mut app.settings_ui, action, None)
+        }
+        _ if chord.valid() => change(
+            &mut app.state.settings,
+            &mut app.settings_ui,
+            action,
+            Some(chord),
+        ),
+        _ => app.notice(
+            app.state
+                .settings
+                .t("请同时按下修饰键", "Include a modifier key"),
+        ),
+    }
+}
+
+fn normalise(value: &str) -> String {
+    value
+        .to_lowercase()
+        .replace("command", "cmd")
+        .replace("control", "ctrl")
+        .replace('⌘', "cmd")
+        .replace('⇧', "shift")
+        .replace('⌃', "ctrl")
+        .replace('⌥', "alt")
+        .replace("option", "alt")
+        .replace('←', "left")
+        .replace('→', "right")
+        .replace('↑', "up")
+        .replace('↓', "down")
+        .replace([' ', '+'], "")
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Group {
+    Create,
+    Navigation,
+    Panes,
+    View,
+}
+impl Action {
+    fn group(&self) -> Group {
+        match self.id {
+            "new" | "space" | "commands" | "codex" | "claude" | "pi" | "terminal" => Group::Create,
+            "focusSwitch" | "focusEditor" | "focusTree" | "prevAgent" | "nextAgent" | "prev"
+            | "next" | "search" => Group::Navigation,
+            "paneLeft" | "paneRight" | "paneUp" | "paneDown" | "nextPane" | "right" | "down"
+            | "zoom" | "close" => Group::Panes,
+            _ => Group::View,
+        }
+    }
+}
+
+pub(super) fn show(ui: &mut Ui, s: &mut Settings, editor: &mut SettingsUi) {
+    let p = palette(ui.ctx());
+
+    let toolbar = row_rect(ui, sp::FORM_HEIGHT);
+    let clear = Rect::from_min_size(
+        toolbar.right_top() - vec2(108., 0.),
+        vec2(108., sp::FORM_HEIGHT),
+    );
+    let bar = Rect::from_min_max(
+        toolbar.min,
+        egui::pos2(clear.left() - sp::ITEM_GAP, toolbar.bottom()),
+    );
+    let query = search_field(
+        ui,
+        bar,
+        &mut editor.query,
+        s.t("搜索操作或按键", "Find action or key"),
+    );
+    if query.has_focus() {
+        editor.recording = None;
+    }
+    let reset = s.t("全部重置", "Reset all");
+    let enabled = !s.bindings.is_empty();
+    let response = ui
+        .add_enabled_ui(enabled, |ui| button(ui, clear, "reset-all", reset, false))
+        .inner;
+    if response.clicked() {
+        editor.dialog = Some(Dialog::Reset);
+        editor.recording = None;
+    }
+    let filter = normalise(editor.query.trim());
+    ui.add_space(if filter.is_empty() {
+        sp::SETTINGS_GAP
+    } else {
+        sp::ITEM_GAP
+    });
+    let mut found = false;
+    for (category, title) in [
+        (Group::Create, s.t("新建与打开", "Create and open")),
+        (
+            Group::Navigation,
+            s.t("搜索与导航", "Search and navigation"),
+        ),
+        (Group::Panes, s.t("窗格与分屏", "Panes and splits")),
+        (Group::View, s.t("视图与设置", "View and settings")),
+    ] {
+        let matches: Vec<_> = ACTIONS
+            .iter()
+            .filter(|action| action.group() == category)
+            .filter_map(|action| {
+                let binding = s.key(action.id);
+                (filter.is_empty()
+                    || normalise(&format!(
+                        "{} {} {} {}",
+                        title, action.zh, action.en, binding
+                    ))
+                    .contains(&filter))
+                .then_some((action, binding))
+            })
+            .collect();
+        if matches.is_empty() {
+            continue;
+        }
+        found = true;
+        if filter.is_empty() {
+            let header = row_rect(ui, 20.);
+            heading(ui, header, title, 13.);
+            ui.add_space(sp::CONTROL_GAP);
+        }
+        card(ui, |ui| {
+            for (index, (action, binding)) in matches.into_iter().enumerate() {
+                let label = s.t(action.zh, action.en);
+                let rect = row_rect(ui, sp::SETTINGS_ROW);
+                if index != 0 {
+                    rule(ui, rect, 0.);
+                }
+                let recording = editor.recording == Some(action.id);
+                let display = if recording {
+                    s.t("请按快捷键", "Press keys")
+                } else if binding.is_empty() {
+                    s.t("设置按键", "Assign key")
+                } else {
+                    &binding
+                };
+                let w = ui
+                    .painter()
+                    .layout_no_wrap(display.to_string(), egui::FontId::proportional(14.), p.ink)
+                    .size()
+                    .x
+                    + 24.;
+                let key_box = right_box(
+                    rect,
+                    ((w / sp::DETAIL_GAP).ceil() * sp::DETAIL_GAP).max(48.),
+                )
+                .translate(vec2(-40., 0.));
+                title_detail(
+                    ui,
+                    Rect::from_min_max(rect.min, egui::pos2(key_box.left() - 12., rect.bottom())),
+                    label,
+                    "",
+                );
+                let key = hit(ui, key_box, ("key", action.id), label);
+                if key.clicked() {
+                    query.surrender_focus();
+                    editor.recording = if recording { None } else { Some(action.id) };
+                }
+                field(ui, key_box, crate::visual::hover(&key));
+                text(
+                    ui,
+                    key_box.center(),
+                    Align2::CENTER_CENTER,
+                    display,
+                    14.,
+                    if recording { p.accent } else { p.ink },
+                );
+                let reset = s.t("重置", "Reset");
+                if icon_button(
+                    ui,
+                    right_box(rect, 32.),
+                    ("reset", action.id),
+                    "rotate-ccw",
+                    reset,
+                    s.binding(action) != action.default,
+                )
+                .clicked()
+                {
+                    change(s, editor, action, action.default);
+                }
+            }
+        });
+    }
+    if !found {
+        let r = row_rect(ui, sp::SETTINGS_ROW);
+        text(
+            ui,
+            r.left_center(),
+            Align2::LEFT_CENTER,
+            s.t("没有匹配的快捷键", "No shortcuts found"),
+            14.,
+            p.muted,
+        );
+    }
+}
+
+pub(super) fn confirm(ctx: &Context, app: &mut App, dialog: &Dialog) -> bool {
+    let s = &mut app.state.settings;
+    let (title, ok) = if matches!(dialog, Dialog::Reset) {
+        (
+            s.t("重置全部快捷键？", "Reset all shortcuts?"),
+            s.t("重置", "Reset"),
+        )
+    } else {
+        (
+            s.t("替换快捷键？", "Replace shortcut?"),
+            s.t("替换", "Replace"),
+        )
+    };
+    modal(ctx, "confirm-binding", title, s.t("关闭", "Close"), |ui| {
+        if let Dialog::Replace(Change { previous, key, .. }) = dialog {
+            let msg = if s.zh() {
+                format!("“{}”已分配给“{}”。", key.label(), previous.zh)
+            } else {
+                format!("{} is assigned to {}.", key.label(), previous.en)
+            };
+            ui.label(egui::RichText::new(msg).size(14.).color(palette(ctx).muted));
+        }
+        let Some(confirmed) = actions(ui, s.t("取消", "Cancel"), ok) else {
+            return false;
+        };
+        if confirmed {
+            if let Dialog::Replace(Change {
+                action,
+                previous,
+                key,
+            }) = dialog
+            {
+                s.set_binding(previous, None);
+                s.set_binding(action, Some(*key));
+            } else {
+                s.bindings.clear();
+            }
+        }
+        true
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_english_filter_keeps_focus_until_recording() {
+        let ctx = Context::default();
+        let mut s = Settings {
+            language: super::super::Language::English,
+            ..Default::default()
+        };
+        let mut ui_state = SettingsUi::default();
+        // A 760–960 point window still leaves at least 488 points for the form.
+        let mut render = |events| {
+            let input = egui::RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(488., 600.))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        show(ui, &mut s, &mut ui_state);
+                        assert!(ui.min_rect().width() <= 488.);
+                    });
+            });
+        };
+        let click = |x, y| {
+            let pos = egui::pos2(x, y);
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            vec![Event::PointerMoved(pos), button(true), button(false)]
+        };
+        render(vec![]);
+        render(click(120., 20.));
+        render(vec![Event::Text("split down".into())]);
+        render(vec![]);
+        render(click(405., 80.));
+        assert_eq!(ui_state.query, "split down");
+        assert_eq!(ui_state.recording, Some("down"));
+    }
+
+    #[test]
+    fn terminal_key_can_be_cancelled_without_forwarding_escape() {
+        let ctx = Context::default();
+        ctx.begin_pass(egui::RawInput {
+            events: vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        });
+        assert!(forward_one(&ctx));
+        assert!(!ctx.input(|i| i.key_pressed(Key::Escape)));
+        assert!(!forward_one(&ctx));
+        let _ = ctx.end_pass();
+    }
+
+    #[test]
+    fn split_bindings_do_not_shadow_each_other_or_send_keys_to_terminal() {
+        let ctx = Context::default();
+        let s = Settings::default();
+        let events = [
+            (Modifiers::COMMAND, "right"),
+            (Modifiers::COMMAND | Modifiers::SHIFT, "down"),
+        ];
+        for (modifiers, action) in events {
+            let input = egui::RawInput {
+                events: vec![Event::Key {
+                    key: Key::D,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            ctx.begin_pass(input);
+            assert_eq!(s.action(&ctx), Some(action));
+            assert_eq!(s.action(&ctx), None);
+            let _ = ctx.end_pass();
+            ctx.begin_pass(egui::RawInput {
+                events: vec![Event::Key {
+                    key: Key::D,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            });
+            let _ = ctx.end_pass();
+        }
+    }
+
+    #[test]
+    fn replacement_and_reset_persist_without_duplicate_dispatch() {
+        let mut s = Settings::default();
+        let key = Chord {
+            modifiers: CMD,
+            key: Key::K,
+        };
+        let original = s.lookup(key).unwrap();
+        assert_eq!(original.id, "search");
+        let target = ACTIONS.iter().find(|a| a.id == "codex").unwrap();
+        let old_hint = s.key(target.id);
+        let mut editor = SettingsUi::default();
+        change(&mut s, &mut editor, target, Some(key));
+        let Some(Dialog::Replace(conflict)) = editor.dialog else {
+            panic!("conflict was not detected")
+        };
+        assert_eq!(s.lookup(key).unwrap().id, original.id);
+        s.set_binding(conflict.previous, None);
+        s.set_binding(conflict.action, Some(conflict.key));
+        let mut saved: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(saved.lookup(key).unwrap().id, target.id);
+        assert!(saved.key(original.id).is_empty());
+        assert_eq!(saved.key(target.id), key.label());
+        saved.set_binding(target, target.default);
+        saved.set_binding(original, original.default);
+        assert_eq!(saved.key(target.id), old_hint);
+        assert!(saved.bindings.is_empty());
+    }
+}

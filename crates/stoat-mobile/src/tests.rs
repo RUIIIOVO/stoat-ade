@@ -1,0 +1,257 @@
+use super::*;
+use serde_json::{Value, json};
+use stoat_link::Host;
+
+fn invoke(app: &mut Mobile, v: Value) -> Value {
+    serde_json::from_str(&app.call(&v.to_string())).unwrap()
+}
+fn session(name: &str) -> Pane {
+    Pane {
+        previous: None,
+        id: PaneId {
+            address: "stoat-42/t1".into(),
+            created_ms: 123,
+        },
+        agent: Some(name.into()),
+        cwd: "/work".into(),
+        title: "remote task".into(),
+        status: "idle".into(),
+    }
+}
+fn endpoint(online: bool) -> Vec<Host> {
+    vec![Host {
+        name: "stoat-42".into(),
+        label: "Mac mini".into(),
+        default_agent: Some("codex".into()),
+        online,
+        agents: vec!["codex".into(), "pi".into()],
+    }]
+}
+
+#[test]
+fn shell_switch_drops_old_screen_and_refuses_stale_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    app.reconcile(vec![session("codex")], endpoint(true));
+    let old = app.data.active.clone();
+    app.data.screen = "private".into();
+    app.data.entries = vec![Entry {
+        role: "user".into(),
+        text: "private".into(),
+        ..Default::default()
+    }];
+    app.local.panes.get_mut(&old).unwrap().draft = "old draft".into();
+    app.reconcile(vec![session("pi")], endpoint(true));
+    assert_ne!(app.data.active, old);
+    let state = invoke(
+        &mut app,
+        json!({"op":"send","text":"not for Pi","expected":old}),
+    );
+    assert_eq!(state["screen"], "");
+    assert_eq!(state["entries"], json!([]));
+    assert_eq!(state["draft"], "");
+    assert!(!state["error"].as_str().unwrap().is_empty());
+    assert_eq!(app.local.panes[&old].draft, "old draft");
+}
+
+#[test]
+fn offline_remote_is_not_writable_even_with_a_previous_attachment() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    app.reconcile(vec![session("codex")], endpoint(true));
+    app.data.connection = "connected".into();
+    app.attached = app.data.active.clone();
+    app.local.panes.get_mut(&app.attached).unwrap().terminal = true;
+    app.data.terminal = true;
+    assert!(app.can_write());
+    app.reconcile(Vec::new(), endpoint(false));
+    assert!(!app.can_write());
+    assert_eq!(app.sessions.len(), 1);
+    assert!(!app.sessions[0].online);
+    assert_eq!(app.data.hosts[0].label, "Mac mini");
+}
+
+#[test]
+fn relay_configuration_and_expiry_never_echo_private_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let token = "z".repeat(43);
+    let config = json!({"url":"https://relay.example.test:443/","token":token});
+    let state = invoke(
+        &mut app,
+        json!({"op":"import_relay","config":config.to_string()}),
+    );
+    assert!(
+        state["relay_url"]
+            .as_str()
+            .unwrap()
+            .contains("relay.example.test")
+    );
+    assert!(!state.to_string().contains(&token));
+    app.data.connection = "connected".into();
+    app.failed("expired: private relay expired");
+    let cleared = invoke(&mut app, json!({"op":"poll"}));
+    assert_eq!(cleared["forget_secret"], true);
+    assert_eq!(cleared["connection"], "revoked");
+    assert_eq!(cleared["relay_url"], "");
+    drop(app);
+    let stored = std::fs::read_to_string(dir.path().join("mobile-v1.json")).unwrap();
+    assert!(!stored.contains(&token) && !stored.contains("relay.example.test"));
+}
+
+#[test]
+fn conditional_poll_preserves_changes_and_preferences() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let initial = invoke(&mut app, json!({"op":"poll"}));
+    let id = initial["revision"].clone();
+    assert_eq!(
+        invoke(&mut app, json!({"op":"poll","if_revision":id})),
+        json!({"unchanged":true})
+    );
+    invoke(
+        &mut app,
+        json!({"op":"prefs","prefs":{"cursor":"bar","line_height":1.75,"ligatures":true}}),
+    );
+    let changed = invoke(&mut app, json!({"op":"poll","if_revision":id}));
+    assert_eq!(changed["prefs"]["line_height"], 1.75);
+    drop(app);
+    let mut restored = Mobile::new(dir.path().into(), "Phone");
+    let state = invoke(&mut restored, json!({"op":"poll"}));
+    assert_eq!(state["prefs"]["cursor"], "bar");
+    assert_eq!(state["prefs"]["ligatures"], true);
+}
+
+#[test]
+fn preferences_and_task_confirmation_stay_bound_to_the_chosen_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let mut pane = session("pi");
+    pane.status = "working".into();
+    app.reconcile(vec![pane.clone()], endpoint(true));
+    let id = app.data.active.clone();
+    let result = invoke(
+        &mut app,
+        json!({"op":"prefs","prefs":{"restore":false,
+        "start_terminal":true,"confirm":true,"default_agents":{"stoat-42":"pi","nonexistent":"codex"}}}),
+    );
+    assert_eq!(result["prefs"]["default_agents"], json!({"stoat-42":"pi"}));
+    let closed = invoke(&mut app, json!({"op":"close","expected":id}));
+    assert_eq!(closed["confirm_close"], id);
+    assert_eq!(invoke(&mut app, json!({"op":"poll"}))["confirm_close"], "");
+    drop(app);
+    let mut restored = Mobile::new(dir.path().into(), "Phone");
+    restored.reconcile(vec![pane], endpoint(true));
+    let list = invoke(&mut restored, json!({"op":"search","text":"mini task"}));
+    assert_eq!(list["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(list["active"], "");
+    assert_eq!(list["prefs"]["start_terminal"], true);
+    assert_eq!(list["prefs"]["default_agents"]["stoat-42"], "pi");
+    let resumed = invoke(&mut restored, json!({"op":"select","id":id}));
+    assert_eq!(resumed["active"], id);
+}
+
+#[test]
+fn incremental_reads_keep_the_transcript_and_diff_counts_require_complete_hunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    app.reconcile(vec![session("codex")], endpoint(true));
+    let id = app.data.active.clone();
+    let entries = vec![
+        stoat_link::Entry::File {
+            path: "code.rs".into(),
+            diff: "@@ -1 +1,2 @@\n-old\n+new\n+second".into(),
+        },
+        stoat_link::Entry::File {
+            path: "unknown.md".into(),
+            diff: "- list item\n+ list item".into(),
+        },
+    ];
+    app.accept(
+        Task::Read(id.clone()),
+        Response::Conversation {
+            native_draft: None,
+            entries: Some(entries),
+            choices: Default::default(),
+            waiting: false,
+        },
+    );
+    app.accept(
+        Task::Read(id),
+        Response::Conversation {
+            native_draft: None,
+            entries: None,
+            choices: Default::default(),
+            waiting: false,
+        },
+    );
+    assert_eq!(app.data.screen, "");
+    assert_eq!(app.data.entries.len(), 2);
+    assert_eq!(app.data.entries[0].added, Some(2));
+    assert_eq!(app.data.entries[0].removed, Some(1));
+    assert_eq!(app.data.entries[1].added, None);
+}
+
+#[test]
+fn chat_is_structured_after_toggling_and_stale_outputs_are_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    app.reconcile(vec![session("codex")], endpoint(true));
+    let id = app.data.active.clone();
+    app.command(Command::ToggleView);
+    app.data.screen = "native terminal".into();
+    app.command(Command::ToggleView);
+    app.accept(
+        Task::Poll(id.clone()),
+        Response::Output {
+            bytes: b"terminal prompt".to_vec(),
+        },
+    );
+    app.accept(
+        Task::Read(id.clone()),
+        Response::Conversation {
+            native_draft: None,
+            entries: Some(vec![
+                stoat_link::Entry::Thinking("summary".into()),
+                stoat_link::Entry::Tool {
+                    command: "pwd".into(),
+                    output: "/work".into(),
+                },
+                stoat_link::Entry::Reply("**done**".into()),
+            ]),
+            choices: stoat_link::Choices {
+                model: "sample".into(),
+                effort: "low".into(),
+                ..Default::default()
+            },
+            waiting: false,
+        },
+    );
+    let view = invoke(&mut app, json!({"op":"poll"}));
+    assert_eq!(view["screen"], "");
+    assert_eq!(view["entries"][0]["role"], "thinking");
+    assert_eq!(view["entries"][1]["detail"], "/work");
+    assert_eq!(view["entries"][2]["text"], "**done**");
+    assert_eq!(view["choices"]["effort"], "low");
+    assert!(app.data.runs.is_empty());
+}
+
+#[test]
+fn model_change_keeps_draft_and_rejects_inputs_for_previous_pane() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    let mut p = session("codex");
+    app.reconcile(vec![p.clone()], endpoint(true));
+    let old = app.data.active.clone();
+    app.command(Command::Draft {
+        text: "keep me".into(),
+    });
+    p.previous = Some(p.id.clone());
+    p.id.created_ms += 1;
+    p.id.address = "t2".into();
+    app.reconcile(vec![p], endpoint(true));
+    assert_ne!(app.data.active, old);
+    assert_eq!(app.local.panes[&app.data.active].draft, "keep me");
+    let view = invoke(&mut app, json!({"op":"send","text":"stale","expected":old}));
+    assert!(!view["error"].as_str().unwrap().is_empty());
+}

@@ -1,0 +1,1352 @@
+//! Native mobile shells exchange UTF-8 JSON with this shared Rust controller.
+//! Polling drives refresh only while a shell is in the foreground. All remote
+//! work, including initial authorization, runs outside the caller's thread.
+mod ffi;
+pub mod model;
+mod storage;
+mod terminal;
+mod worker;
+
+use model::{Command, Entry, Session, View};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::mpsc::TryRecvError,
+    time::{Duration, Instant},
+};
+use stoat_link::{Pane, PaneId, Request, Response};
+use storage::{Local, Store};
+use terminal::Terminal;
+use worker::{Reply, Start, Task, Worker};
+use zeroize::{Zeroize, Zeroizing};
+
+const MAX_MESSAGE: usize = 96 * 1024;
+const MAX_INPUT: usize = 512 * 1024;
+fn key(p: &Pane) -> String {
+    format!(
+        "{}:{}:{}",
+        p.id.address,
+        p.id.created_ms,
+        p.agent.as_deref().unwrap_or("terminal")
+    )
+}
+fn host(p: &PaneId) -> &str {
+    p.address.split_once('/').map_or("", |(name, _)| name)
+}
+fn status(value: &str) -> &'static str {
+    match value {
+        "working" | "running" => "running",
+        "blocked" | "waiting" => "waiting",
+        "done" | "completed" => "done",
+        "error" | "failed" => "error",
+        _ => "idle",
+    }
+}
+fn as_entry(item: stoat_link::Entry) -> Entry {
+    use stoat_link::Entry::*;
+    let (role, text, detail) = match item {
+        User(text) => ("user", text, String::new()),
+        Thinking(text) => ("thinking", text, String::new()),
+        Reply(text) => ("reply", text, String::new()),
+        Tool { command, output } => ("tool", command, output),
+        File { path, diff } => ("file", path, diff),
+    };
+    let counts = if role == "file" {
+        stoat_link::diff::counts(&detail)
+    } else {
+        None
+    };
+    Entry {
+        role: role.into(),
+        text,
+        detail,
+        added: counts.map(|v| v.0),
+        removed: counts.map(|v| v.1),
+    }
+}
+
+pub struct Mobile {
+    name: String,
+    chinese: bool,
+    pending_relay: Option<Zeroizing<String>>,
+    relay_config: Option<Zeroizing<String>>,
+    worker: Option<Worker>,
+    secret: Zeroizing<String>,
+    store: Store,
+    local: Local,
+    data: View,
+    sessions: Vec<Session>,
+    panes: HashMap<String, PaneId>,
+    query: String,
+    terminal: Terminal,
+    desired: (u16, u16),
+    attached: String,
+    next_list: Instant,
+    next_read: Instant,
+    screen_at: Option<Instant>,
+    idle_polls: u8,
+    input_until: Instant,
+    #[cfg(test)]
+    one_way: Duration,
+    refresh_pending: bool,
+    read_pending: bool,
+    mutation_pending: bool,
+    reconnect_at: Option<Instant>,
+    failures: u32,
+}
+
+impl Mobile {
+    pub fn new(dir: PathBuf, name: &str) -> Self {
+        let (store, mut local) = Store::load(dir);
+        if !local.prefs.restore {
+            local.active.clear();
+        }
+        let mut name: String = name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(48)
+            .collect();
+        while name.len() > 64 {
+            name.pop();
+        }
+        if name.is_empty() {
+            name = "Stoat".into();
+        }
+        let data = View {
+            connection: "unpaired".into(),
+            cursor: -1,
+            prefs: local.prefs.clone(),
+            ..Default::default()
+        };
+        Self {
+            name,
+            chinese: true,
+            pending_relay: None,
+            relay_config: None,
+            worker: None,
+            secret: Zeroizing::default(),
+            store,
+            local,
+            data,
+            sessions: vec![],
+            panes: HashMap::new(),
+            query: String::new(),
+            terminal: Terminal::new(48, 28),
+            desired: (48, 28),
+            attached: String::new(),
+            next_list: Instant::now(),
+            next_read: Instant::now(),
+            screen_at: None,
+            idle_polls: 0,
+            input_until: Instant::now(),
+            #[cfg(test)]
+            one_way: Duration::ZERO,
+            refresh_pending: false,
+            read_pending: false,
+            mutation_pending: false,
+            reconnect_at: None,
+            failures: 0,
+        }
+    }
+
+    /// Each command returns a snapshot. The optional credential in this
+    /// snapshot is consumed once by the system keychain adapter.
+    pub fn call(&mut self, input: &str) -> String {
+        let cmd = if input.len() <= MAX_INPUT {
+            serde_json::from_str::<model::Envelope>(input).ok()
+        } else {
+            None
+        };
+        let revision = cmd.as_ref().and_then(|e| {
+            if matches!(e.command, Command::Poll) {
+                e.if_revision
+            } else {
+                None
+            }
+        });
+        // Target the pane that was actually on screen when the command was
+        // issued. A pending refresh must never redirect text to its successor.
+        if let Some(input) = cmd {
+            let stale = input
+                .expected
+                .as_ref()
+                .is_some_and(|id| *id != self.data.active);
+            let changed_recipient = input.expected_recipient.as_ref().is_some_and(|target| {
+                self.local
+                    .panes
+                    .get(&self.data.active)
+                    .is_none_or(|p| p.recipient != *target)
+            });
+            if stale || changed_recipient {
+                if let (Some(id), Command::Draft { text }) = (input.expected, input.command) {
+                    if text.len() <= MAX_MESSAGE
+                        && self.panes.contains_key(&id)
+                        && let Some(p) = self.local.panes.get_mut(&id)
+                    {
+                        p.mirror.pending = false;
+                    p.draft = text;
+                        self.save();
+                    }
+                } else {
+                    self.error(
+                        "当前会话已变化，请重新确认。",
+                        "The conversation changed. Check the active pane and try again.",
+                    );
+                }
+            } else {
+                self.command(input.command);
+            }
+        } else {
+            self.error("无效的操作。", "Invalid command.");
+        }
+        self.receive();
+        self.tick();
+        if self.store.failed() {
+            self.error("未能保存本机偏好。", "Could not save local preferences.");
+        }
+        let busy = self.mutation_pending
+            || matches!(self.data.connection.as_str(), "connecting" | "pairing");
+        let ready = self.can_write();
+        if busy != self.data.busy || ready != self.data.terminal_ready {
+            self.data.busy = busy;
+            self.data.terminal_ready = ready;
+            self.changed();
+        }
+        if revision == Some(self.data.revision)
+            && self.data.secret.is_empty()
+            && !self.data.forget_secret
+            && self.data.confirm_close.is_empty()
+        {
+            return r#"{"unchanged":true}"#.into();
+        }
+        self.data.prefs = self.local.prefs.clone();
+        self.data.sessions = self.filtered();
+        self.data.draft.clear();
+        self.data.recipient.clear();
+        if let Some(p) = self.local.panes.get(&self.data.active) {
+            self.data.draft.clone_from(&p.draft);
+            self.data.recipient.clone_from(&p.recipient);
+        }
+        if self.data.terminal {
+            self.data.entries = Vec::new();
+        } else {
+            self.data.screen.clear();
+            self.data.cursor = -1;
+            self.data.runs.clear();
+        }
+        let output = serde_json::to_string(&self.data).expect("view contains JSON primitives");
+        self.data.secret.zeroize();
+        self.data.forget_secret = false;
+        self.data.confirm_close.clear();
+        output
+    }
+
+    fn can_write(&self) -> bool {
+        self.data.terminal
+            && !self.attached.is_empty()
+            && self.attached == self.data.active
+            && self.data.connection == "connected"
+            && self
+                .sessions
+                .iter()
+                .any(|s| s.id == self.attached && s.online)
+    }
+    fn filtered(&self) -> Vec<Session> {
+        if self.query.trim().is_empty() {
+            return self.sessions.clone();
+        }
+        let q = self.query.to_lowercase();
+        self.sessions
+            .iter()
+            .filter(|p| {
+                let host_label = self
+                    .data
+                    .hosts
+                    .iter()
+                    .find(|h| h.name == p.host)
+                    .map_or("", |h| h.label.as_str());
+                let label = format!(
+                    "{} {} {} {} {} {}",
+                    p.host, host_label, p.title, p.cwd, p.kind, self.data.computer
+                )
+                .to_lowercase();
+                q.split_whitespace().all(|term| label.contains(term))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn changed(&mut self) {
+        self.data.revision = self.data.revision.wrapping_add(1);
+    }
+    fn save(&mut self) {
+        self.store.changed(&self.local);
+        self.changed();
+    }
+    fn error(&mut self, zh: &str, en: &str) {
+        self.data.error = if self.local.prefs.language == "en"
+            || (self.local.prefs.language == "auto" && !self.chinese)
+        {
+            en
+        } else {
+            zh
+        }
+        .to_owned();
+        self.changed();
+    }
+    fn queue(&mut self, tag: Task, req: Request) -> bool {
+        if !tag.background()
+            && (self.data.connection != "connected"
+                || (!matches!(tag, Task::Launch(_))
+                    && !self
+                        .sessions
+                        .iter()
+                        .any(|s| s.id == self.data.active && s.online)))
+        {
+            self.error(
+                "会话已离线，请先重新连接。",
+                "Session offline. Reconnect before continuing.",
+            );
+            return false;
+        }
+        let writing = matches!(tag, Task::Write(_));
+        let mutation = !tag.background() && !writing;
+        if mutation && self.mutation_pending {
+            return false;
+        }
+        if !self.worker.as_ref().is_some_and(|w| w.queue(tag, req)) {
+            if writing {
+                self.error(
+                    "终端未接收这次输入，请核对后再输入。",
+                    "Terminal input could not be queued. Check the screen before typing again.",
+                );
+                return false;
+            }
+            self.error(
+                "连接尚未就绪，请稍后重试。",
+                "Connection not ready. Try again shortly.",
+            );
+            return false;
+        }
+        if mutation {
+            self.mutation_pending = true;
+            self.data.error.clear();
+        }
+        true
+    }
+    fn start(&mut self, start: Start) {
+        self.stop_worker();
+        self.data.connection = if matches!(start, Start::Pair { .. }) {
+            "pairing"
+        } else {
+            "connecting"
+        }
+        .into();
+        self.data.error.clear();
+        self.data.verification.clear();
+        self.worker = Some(Worker::new(
+            start,
+            #[cfg(test)]
+            self.one_way,
+        ));
+        self.changed();
+    }
+    fn stop_worker(&mut self) {
+        self.worker = None;
+        self.reconnect_at = None;
+        self.attached.clear();
+        self.refresh_pending = false;
+        self.read_pending = false;
+        self.mutation_pending = false;
+        self.data.verification.clear();
+        for p in &mut self.sessions {
+            p.online = false;
+        }
+        for h in &mut self.data.hosts {
+            h.online = false;
+        }
+    }
+    fn unpair(&mut self, revoked: bool) {
+        if !revoked && let Some(worker) = &self.worker {
+            worker.revoke();
+        }
+        self.stop_worker();
+        self.pending_relay = None;
+        self.relay_config = None;
+        self.secret.zeroize();
+        self.data.secret.zeroize();
+        self.local.clear();
+        self.query.clear();
+        self.sessions.clear();
+        self.panes.clear();
+        self.terminal = Terminal::new(self.desired.0, self.desired.1);
+        self.data = View {
+            connection: if revoked { "revoked" } else { "unpaired" }.into(),
+            cursor: -1,
+            forget_secret: true,
+            revision: self.data.revision,
+            ..Default::default()
+        };
+        self.failures = 0;
+        self.save();
+    }
+    fn failed(&mut self, reason: &str) {
+        let code = reason.split(':').next().unwrap_or("");
+        match code {
+            "revoked" => {
+                self.unpair(true);
+                self.error(
+                    "电脑已撤销此设备的访问权限。",
+                    "This device was revoked by the computer.",
+                );
+            }
+            _ if self.data.connection == "pairing" => {
+                self.stop_worker();
+                self.data.connection = "unpaired".into();
+                match code {
+                    "denied" => {
+                        self.error("电脑拒绝了本次配对。", "Pairing declined by the computer.")
+                    }
+                    "expired" => self.error(
+                        "配对码已失效，请在电脑上重新生成。",
+                        "This code has expired. Generate a new code on the computer.",
+                    ),
+                    "invalid" => self.error("无法识别配对码。", "Invalid pairing code."),
+                    _ => self.error(
+                        "未能连接电脑，请检查网络和配对码。",
+                        "Could not reach the computer. Check the network and pairing code.",
+                    ),
+                }
+            }
+            "expired" => {
+                self.unpair(true);
+                self.error(
+                    "中继授权已过期，请重新导入配置并配对。",
+                    "Relay credentials expired. Import a new configuration and pair again.",
+                );
+            }
+            "invalid" | "denied" if self.data.connection == "connecting" => {
+                self.unpair(true);
+                self.error(
+                    "设备授权无效，请重新配对。",
+                    "Authorization invalid. Pair again.",
+                );
+            }
+            "configure" => self.error(
+                "未能更改模型或推理强度。请确保当前会话空闲且终端没有草稿。",
+                "Could not apply settings. Check that the session is idle and has no terminal draft.",
+            ),
+            "draft" => self.error(
+                "原生终端保留了未发送的文字。请切换到终端确认后再发送。",
+                "The terminal has unsent text. Review it in terminal view before sending.",
+            ),
+            "blocked" => self.error(
+                "智能体正在等待操作，请切换到终端处理。",
+                "The agent needs input. Open the terminal to continue.",
+            ),
+            "offline" | "timeout" => {
+                self.stop_worker();
+                self.data.connection = "offline".into();
+                self.failures = self.failures.saturating_add(1);
+                self.reconnect_at =
+                    Some(Instant::now() + Duration::from_secs(1 << self.failures.min(5)));
+                self.error(
+                    "电脑连接已断开，正在等待重连。",
+                    "Computer offline. Waiting to reconnect.",
+                );
+            }
+            _ => {
+                self.next_read = Instant::now() + Duration::from_secs(2);
+                self.error(
+                    "电脑未能完成操作，请在终端确认当前状态。",
+                    "The computer could not complete the action. Check the terminal.",
+                );
+            }
+        }
+    }
+    fn receive(&mut self) {
+        for _ in 0..32 {
+            let Some(worker) = &self.worker else { return };
+            let reply = match worker.replies.try_recv() {
+                Ok(reply) => reply,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.failed("offline");
+                    return;
+                }
+            };
+            match reply {
+                Reply::Verification(proof) => {
+                    self.data.verification = proof;
+                    self.changed();
+                }
+                Reply::Error(reason) => {
+                    self.failed(&reason);
+                    return;
+                }
+                Reply::Open {
+                    computer,
+                    secret,
+                    relay_url,
+                } => {
+                    self.data.relay_url = relay_url;
+                    self.data.relay_target.clear();
+                    self.relay_config = None;
+                    self.local.bind(&secret);
+                    if *self.secret != *secret {
+                        self.data.secret.clone_from(&secret);
+                    }
+                    self.secret = secret;
+                    self.data.computer = computer;
+                    self.data.verification.clear();
+                    self.data.connection = "connected".into();
+                    self.failures = 0;
+                    self.next_list = Instant::now();
+                    self.next_read = Instant::now();
+                    self.save();
+                }
+                Reply::Deferred(task) => {
+                    if matches!(task, Task::Refresh) {
+                        self.refresh_pending = false;
+                        self.next_list = Instant::now();
+                    } else {
+                        self.read_pending = false;
+                        self.next_read = Instant::now();
+                    }
+                }
+                Reply::Data(task, result) => {
+                    if matches!(task, Task::Refresh) {
+                        self.refresh_pending = false;
+                    } else if task.background() {
+                        self.read_pending = false;
+                    } else if !matches!(task, Task::Write(_)) {
+                        self.mutation_pending = false;
+                    }
+                    match result {
+                        Ok(reply) => self.accept(task, reply),
+                        Err(e) => {
+                            if let Task::Close(id) = &task
+                                && e.starts_with("confirm:")
+                            {
+                                if *id == self.data.active {
+                                    self.data.confirm_close = id.clone();
+                                    self.next_list = Instant::now();
+                                    self.changed();
+                                }
+                                continue;
+                            }
+                            if matches!(task, Task::Read(_) | Task::Poll(_) | Task::Detach)
+                                && e.starts_with("missing")
+                            {
+                                self.attached.clear();
+                                self.next_list = Instant::now();
+                                continue;
+                            }
+                            if matches!(
+                                task,
+                                Task::Attach(..)
+                                    | Task::Poll(_)
+                                    | Task::Write(_)
+                                    | Task::Resize(..)
+                            ) {
+                                self.attached.clear();
+                            }
+                            self.failed(&e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn tick(&mut self) {
+        let now = Instant::now();
+        if self.reconnect_at.is_some_and(|t| now >= t) && !self.secret.is_empty() {
+            self.start(Start::Restore(self.secret.clone()));
+            return;
+        }
+        if self.data.connection != "connected" {
+            return;
+        }
+        let writing = self.worker.as_ref().is_some_and(Worker::writing);
+        // Give keystrokes priority over background snapshots without starving
+        // session/offline notifications during continuous input.
+        if !self.refresh_pending && now >= self.next_list && !writing && now >= self.input_until {
+            self.refresh_pending = self.queue(Task::Refresh, Request::List);
+            self.next_list = now + Duration::from_millis(1500);
+            if self.data.terminal {
+                return;
+            }
+        }
+        if self.read_pending || writing {
+            return;
+        }
+        let id = self.data.active.clone();
+        if !self.attached.is_empty() && !self.can_write() {
+            self.read_pending = self.queue(Task::Detach, Request::Detach);
+            return;
+        }
+        if now < self.next_read {
+            return;
+        }
+        let Some(pane) = self.panes.get(&id).cloned() else {
+            return;
+        };
+        let Some(p) = self.sessions.iter().find(|s| s.id == id && s.online) else {
+            return;
+        };
+        if self.data.terminal {
+            // Core expands detached shells. Very narrow PTYs can lose wrapped
+            // output during reflow. Use an ordinary shell width and let the
+            // native text view wrap it. Full-screen programs need exact cells.
+            let (mut cols, rows) = self.desired;
+            if p.kind == "terminal" && !self.terminal.alternate() {
+                cols = cols.max(96);
+            }
+            self.read_pending = if self.attached != id {
+                self.queue(
+                    Task::Attach(id, cols, rows),
+                    Request::Attach { pane, cols, rows },
+                )
+            } else if self.terminal.size != (cols, rows) {
+                self.queue(
+                    Task::Resize(id, cols, rows),
+                    Request::Resize { pane, cols, rows },
+                )
+            } else if now >= self.input_until
+                && self.screen_at.is_some_and(|deadline| now >= deadline)
+            {
+                // A different attached client can resize the PTY. Reconcile
+                // the ANSI grid against Core once the resize/output settles.
+                self.screen_at = None;
+                let lines = if p.kind == "terminal" { 256 } else { 0 };
+                self.queue(Task::Screen(id), Request::Read { pane, lines })
+            } else {
+                self.queue(Task::Poll(id), Request::Poll { pane })
+            };
+            let delay = if self.idle_polls >= 8 {
+                550
+            } else if self.idle_polls >= 3 {
+                220
+            } else {
+                65
+            };
+            self.next_read = now + Duration::from_millis(delay);
+        } else {
+            self.next_read =
+                now + Duration::from_millis(if p.status == "running" { 250 } else { 850 });
+            let request = Request::Conversation {
+                pane,
+                include_draft: self.local.panes.get(&id).is_some_and(|p| p.mirror.pending && p.recipient.is_empty()),
+                incremental: !self.data.entries.is_empty(),
+            };
+            self.read_pending = self.queue(Task::Read(id), request);
+        }
+    }
+
+    fn select(&mut self, id: String) {
+        if self.data.active != id {
+            self.data.active = id.clone();
+            self.local.active = id.clone();
+            self.data.screen.clear();
+            self.data.entries.clear();
+            self.data.choices = Default::default();
+            self.data.cursor = -1;
+            self.data.runs.clear();
+            self.idle_polls = 0;
+            self.next_read = Instant::now();
+        }
+        let row = self.sessions.iter_mut().find(|p| p.id == id);
+        let standalone = row.as_ref().is_some_and(|p| p.kind == "terminal");
+        let host = row.as_ref().map_or("", |p| p.host.as_str());
+        self.data.agents = self
+            .data
+            .hosts
+            .iter()
+            .find(|h| h.name == host)
+            .map(|h| h.agents.clone())
+            .unwrap_or_default();
+        if let Some(p) = row {
+            p.unread = false;
+        }
+        self.data.terminal = standalone;
+        if let Some(meta) = self.local.panes.get_mut(&id) {
+            meta.unread = false;
+            self.data.terminal |= meta.terminal;
+        }
+    }
+    fn reconcile(&mut self, mut panes: Vec<Pane>, hosts: Vec<stoat_link::Host>) {
+        // Match the desktop's duplicate numbering, regardless of split order.
+        panes.sort_unstable_by(|a, b| {
+            (a.id.created_ms, &a.id.address).cmp(&(b.id.created_ms, &b.id.address))
+        });
+        let mut rows = Vec::new();
+        let mut live = HashMap::new();
+        let mut dirty = false;
+        for p in panes {
+            let id = key(&p);
+            if let Some(prior) = &p.previous
+                && let Some((old, _)) = self.panes.iter().find(|(_, v)| *v == prior)
+                && let Some(meta) = self.local.panes.remove(old)
+            {
+                self.local.panes.insert(id.clone(), meta);
+                if self.local.active == *old {
+                    self.local.active = id.clone();
+                }
+                for other in self.local.panes.values_mut() {
+                    if other.recipient == *old {
+                        other.recipient = id.clone();
+                    }
+                }
+                dirty = true;
+            }
+            let name = host(&p.id).to_owned();
+            let kind = p.agent.unwrap_or_else(|| "terminal".into());
+            let state = status(&p.status);
+            let meta = self.local.panes.entry(id.clone()).or_default();
+            if state != meta.status {
+                meta.unread = matches!(state, "done" | "error") && id != self.data.active;
+                meta.status = state.to_owned();
+                dirty = true;
+            }
+            let online = name.is_empty() || hosts.iter().any(|h| h.name == name && h.online);
+            let title = if !p.title.trim().is_empty() {
+                p.title
+            } else {
+                kind.clone()
+            };
+            rows.push(Session {
+                id: id.clone(),
+                title,
+                cwd: p.cwd,
+                host: name,
+                kind,
+                status: state.into(),
+                online,
+                unread: meta.unread,
+            });
+            live.insert(id, p.id);
+        }
+        // Keep disconnected hosts visible, but never make stale sessions actionable.
+        for old in &self.sessions {
+            if !live.contains_key(&old.id)
+                && hosts.iter().any(|h| h.name == old.host && !h.online)
+                && let Some(identity) = self.panes.get(&old.id)
+            {
+                let mut offline = old.clone();
+                offline.online = false;
+                rows.push(offline);
+                live.insert(old.id.clone(), identity.clone());
+            }
+        }
+        let old_count = self.local.panes.len();
+        let present = live
+            .keys()
+            .filter_map(|id| id.rsplit_once(':').map(|(base, _)| base))
+            .collect::<std::collections::HashSet<_>>();
+        self.local.panes.retain(|id, _| {
+            id.rsplit_once(':')
+                .is_some_and(|(base, _)| present.contains(base))
+                || hosts.iter().any(|h| {
+                    !h.online && !h.name.is_empty() && id.starts_with(&format!("{}/", h.name))
+                })
+        });
+        dirty |= self.local.panes.len() != old_count;
+        let changed = rows != self.sessions || hosts != self.data.hosts;
+        let previous = self.panes.get(&self.local.active).cloned();
+        self.sessions = rows;
+        self.panes = live;
+        self.data.hosts = hosts;
+        let chosen = if self.panes.contains_key(&self.local.active) {
+            self.local.active.clone()
+        } else if let Some(id) = previous
+            && let Some((new_key, _)) = self.panes.iter().find(|(_, v)| **v == id)
+        {
+            new_key.clone()
+        } else if self.local.active.is_empty() && !self.local.prefs.restore {
+            String::new()
+        } else {
+            self.sessions
+                .first()
+                .map_or_else(String::new, |p| p.id.clone())
+        };
+        dirty |= chosen != self.local.active;
+        self.select(chosen);
+        if dirty {
+            self.save()
+        } else if changed {
+            self.changed();
+        }
+    }
+
+    fn accept(&mut self, task: Task, response: Response) {
+        match (task, response) {
+            (Task::Refresh, Response::Sessions { panes, hosts }) => self.reconcile(panes, hosts),
+            (
+                Task::Read(id),
+                Response::Conversation {
+                    entries,
+                    choices,
+                    native_draft,
+                    waiting,
+                },
+            ) if id == self.data.active && !self.data.terminal => {
+                if let Some(p) = self.local.panes.get_mut(&id)
+                    && p.mirror.pending && p.recipient.is_empty()
+                    && let Some(text) = native_draft {
+                    let changed = p.mirror.capture(&mut p.draft, text);
+                    p.mirror.pending = false;
+                    if changed {self.save();}
+                }
+                if self.data.choices != choices {
+                    self.data.choices = choices;
+                    self.changed();
+                }
+                if waiting
+                    && let Some(row) = self.sessions.iter_mut().find(|s| s.id == id)
+                    && row.status != "waiting"
+                {
+                    row.status = "waiting".into();
+                    self.changed();
+                }
+                if let Some(items) = entries {
+                    let history: Vec<_> = items.into_iter().map(as_entry).collect();
+                    if self.data.entries != history {
+                        self.data.entries = history;
+                        self.changed();
+                    }
+                }
+            }
+            (Task::Attach(id, cols, rows), Response::Ok) => {
+                self.attached = id;
+                self.idle_polls = 0;
+                self.terminal = Terminal::new(cols, rows);
+                self.screen_at = Some(Instant::now() + Duration::from_millis(180));
+                self.next_read = Instant::now();
+            }
+            (Task::Resize(id, cols, rows), Response::Ok) if id == self.attached => {
+                self.terminal.resize(cols, rows);
+                self.screen_at = Some(Instant::now() + Duration::from_millis(180));
+                self.next_read = Instant::now();
+            }
+            (Task::Screen(id), Response::Content { text, .. })
+                if id == self.data.active && self.data.terminal && self.attached == id =>
+            {
+                if terminal::Frame::correct(&mut self.data, text) {
+                    self.changed();
+                }
+            }
+            (Task::Detach, Response::Ok) => {
+                self.attached.clear();
+                self.next_read = Instant::now();
+            }
+            (Task::Write(id), Response::Output { bytes })
+                if id == self.attached && id == self.data.active && self.data.terminal =>
+            {
+                self.idle_polls = 0;
+                self.input_until = Instant::now() + Duration::from_millis(480);
+                // Avoid queuing a redundant Poll behind a successful first-frame
+                // echo. A silent input still needs an immediate read.
+                self.next_read =
+                    Instant::now() + Duration::from_millis(if bytes.is_empty() { 0 } else { 85 });
+                if !bytes.is_empty() && self.terminal.update(&bytes).apply(&mut self.data) {
+                    self.screen_at = Some(Instant::now() + Duration::from_millis(220));
+                    self.changed();
+                }
+            }
+            (Task::Poll(id), Response::Output { bytes })
+                if id == self.data.active && self.data.terminal =>
+            {
+                if bytes.is_empty() {
+                    self.idle_polls = self.idle_polls.saturating_add(1);
+                } else {
+                    self.idle_polls = 0;
+                    self.next_read = Instant::now() + Duration::from_millis(65);
+                    if self.terminal.update(&bytes).apply(&mut self.data) {
+                        self.screen_at = Some(Instant::now() + Duration::from_millis(220));
+                        self.changed();
+                    }
+                }
+            }
+            (
+                Task::Send {
+                    source,
+                    destination,
+                    text,
+                },
+                Response::Ok,
+            ) => {
+                if let Some(p) = self.local.panes.get_mut(&source)
+                    && p.draft == text
+                    && p.recipient == destination
+                {
+                    p.draft.clear();
+                    if destination.is_empty() { p.mirror = Default::default(); }
+                    p.recipient.clear();
+                    self.save();
+                }
+                self.next_list = Instant::now();
+                self.next_read = Instant::now();
+            }
+            (Task::Launch(terminal), Response::Created { pane }) => {
+                let id = key(&pane);
+                self.local.active = id.clone();
+                self.local.panes.entry(id).or_default().terminal = terminal;
+                self.query.clear();
+                self.next_list = Instant::now();
+                self.save();
+            }
+            (Task::Write(id), Response::Ok) if id == self.data.active => {
+                self.idle_polls = 0;
+                self.next_read = Instant::now()
+            }
+            (Task::Configure | Task::Close(_) | Task::Rename | Task::Interrupt, Response::Ok) => {
+                self.next_list = Instant::now();
+                self.next_read = Instant::now();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Mobile {
+    fn command(&mut self, cmd: Command) {
+        use Command::*;
+        let id = self.data.active.clone();
+        match cmd {
+            Poll => (),
+            Locale { language } => {
+                self.chinese = language.to_lowercase().starts_with("zh");
+            }
+            ImportRelay { config } => {
+                let config = Zeroizing::new(config);
+                if self.worker.is_some() || !self.secret.is_empty() {
+                    self.error("请先解除现有配对。", "Remove the current pairing first.");
+                    return;
+                }
+                match stoat_link::check_relay_config(&config) {
+                    Ok(url) => {
+                        self.data.relay_url = url;
+                        self.relay_config = Some(config);
+                        self.data.error.clear();
+                        self.changed();
+                    }
+                    Err(e) if e.contains("expired") => {
+                        self.error("中继配置已过期。", "The relay configuration has expired.")
+                    }
+                    Err(_) => self.error(
+                        "请检查中继 HTTPS 地址、令牌和 CA 证书。",
+                        "Invalid relay configuration.",
+                    ),
+                }
+            }
+            ClearRelay => {
+                if self.worker.is_some() || !self.secret.is_empty() {
+                    self.error("请先解除现有配对。", "Remove the current pairing first.");
+                } else {
+                    self.data.relay_url.clear();
+                    self.relay_config = None;
+                    self.data.error.clear();
+                    self.changed();
+                }
+            }
+            ConfirmRelay => {
+                if self.data.connection != "relay_confirmation" {
+                    return;
+                }
+                let config = if self.data.relay_target.is_empty() {
+                    None
+                } else if self.data.relay_target != self.data.relay_url
+                    || self.relay_config.is_none()
+                {
+                    self.error(
+                        "中继地址与配对码不一致，请核对设置。",
+                        "Check that the relay address matches the pairing code.",
+                    );
+                    return;
+                } else {
+                    self.relay_config.clone()
+                };
+                if let Some(code) = self.pending_relay.take() {
+                    self.start(Start::Pair {
+                        code,
+                        name: self.name.clone(),
+                        config,
+                    });
+                }
+            }
+            Pair { code } => {
+                if self.worker.is_some() || !self.secret.is_empty() {
+                    self.error("请先解除现有配对。", "Remove the current pairing first.");
+                } else {
+                    let code = Zeroizing::new(code);
+                    self.pending_relay = None;
+                    self.data.relay_target.clear();
+                    self.data.connection = "unpaired".into();
+                    if code.len() > 4096 {
+                        self.error("无法识别配对码。", "Invalid pairing code.");
+                        return;
+                    }
+                    match stoat_link::Client::uses_relay(&code) {
+                        Ok(true) => {
+                            let Ok(target) = stoat_link::relay_host(&code) else {
+                                self.error("配对码中的中继地址无效。", "Invalid relay address.");
+                                return;
+                            };
+                            self.data.relay_target = target.unwrap_or_default();
+                            self.pending_relay = Some(code);
+                            self.data.connection = "relay_confirmation".into();
+                            self.data.error.clear();
+                            self.changed();
+                        }
+                        Ok(false) => {
+                            self.start(Start::Pair {
+                                code,
+                                name: self.name.clone(),
+                                config: None,
+                            });
+                        }
+                        Err(_) => self.error("无法识别配对码。", "Invalid pairing code."),
+                    }
+                }
+            }
+            Restore { secret } => {
+                if self.worker.is_some() || secret.is_empty() {
+                    return;
+                }
+                if !self.secret.is_empty() && *self.secret != secret {
+                    self.error("请先解除现有配对。", "Remove the current pairing first.");
+                    return;
+                }
+                if secret.len() > 16384 {
+                    self.unpair(true);
+                    return;
+                }
+                self.secret = Zeroizing::new(secret);
+                self.start(Start::Restore(self.secret.clone()));
+            }
+            Reconnect => {
+                if !self.secret.is_empty() && self.worker.is_none() {
+                    self.start(Start::Restore(self.secret.clone()));
+                }
+            }
+            Disconnect => {
+                if matches!(
+                    self.data.connection.as_str(),
+                    "pairing" | "relay_confirmation"
+                ) {
+                    self.unpair(false);
+                    return;
+                }
+                self.stop_worker();
+                self.data.connection = if self.secret.is_empty() {
+                    "unpaired"
+                } else {
+                    "offline"
+                }
+                .into();
+                self.changed();
+            }
+            Forget => self.unpair(false),
+            ClearError => {
+                self.data.error.clear();
+                self.changed();
+            }
+            Search { text } => {
+                self.query = text.chars().take(256).collect();
+                self.changed();
+            }
+            Select { id } => {
+                if self.panes.contains_key(&id) {
+                    self.query.clear();
+                    self.select(id);
+                    self.save();
+                }
+            }
+            Draft { text } => {
+                if text.len() > MAX_MESSAGE {
+                    self.error("草稿过长。", "Draft too long.");
+                    return;
+                }
+                if let Some(p) = self.local.panes.get_mut(&id)
+                    && p.draft != text
+                {
+                    p.mirror.pending = false;
+                    p.draft = text;
+                    self.save();
+                }
+            }
+            Recipient { id: recipient } => {
+                if !recipient.is_empty()
+                    && (recipient == id
+                        || !self
+                            .sessions
+                            .iter()
+                            .any(|s| s.id == recipient && s.online && s.kind != "terminal"))
+                {
+                    self.error("请指定一个在线智能体。", "Choose an online agent.");
+                    return;
+                }
+                if let Some(p) = self.local.panes.get_mut(&id) {
+                    p.recipient = recipient;
+                    self.save();
+                }
+            }
+            Resize { cols, rows } => {
+                self.idle_polls = 0;
+                self.desired = (cols.clamp(12, 240), rows.clamp(4, 120));
+                self.next_read = Instant::now();
+            }
+            Prefs { mut prefs } => {
+                if !matches!(prefs.theme.as_str(), "auto" | "dark" | "light")
+                    || !matches!(prefs.language.as_str(), "auto" | "zh" | "en")
+                {
+                    self.error("外观或语言选项无效。", "Invalid theme or language.");
+                    return;
+                }
+                if !matches!(prefs.cursor.as_str(), "block" | "bar" | "underline") {
+                    prefs.cursor = "block".into();
+                }
+                if ![1.25, 1.5, 1.75].contains(&prefs.line_height) {
+                    prefs.line_height = 1.5;
+                }
+                prefs.chat_size = prefs.chat_size.clamp(12, 24);
+                prefs.terminal_size = prefs.terminal_size.clamp(10, 22);
+                prefs.default_agents.retain(|host, agent| {
+                    self.data
+                        .hosts
+                        .iter()
+                        .any(|h| h.name == *host && h.online && h.agents.contains(agent))
+                        || self.local.prefs.default_agents.get(host) == Some(agent)
+                });
+                self.local.prefs = prefs;
+                self.save();
+            }
+            Configure { model, effort } => {
+                if !self.data.terminal
+                    && self.data.choices.allows(&model, &effort)
+                    && let Some(pane) = self.panes.get(&id).cloned()
+                {
+                    self.queue(
+                        Task::Configure,
+                        Request::Configure {
+                            pane,
+                            model,
+                            effort,
+                        },
+                    );
+                }
+            }
+            ToggleView | Approve { .. } => {
+                if let Some(p) = self.local.panes.get_mut(&id) {
+                    let shell = self
+                        .sessions
+                        .iter()
+                        .any(|s| s.id == id && s.kind == "terminal");
+                    p.terminal = shell || matches!(cmd, Approve { .. }) || !p.terminal;
+                    p.mirror.pending = !p.terminal && p.recipient.is_empty();
+                    self.data.terminal = p.terminal;
+                    self.data.screen.clear();
+                    self.data.runs.clear();
+                    self.data.cursor = -1;
+                    self.next_read = Instant::now();
+                    self.save();
+                }
+            }
+            Open {
+                kind,
+                cwd,
+                host: chosen,
+                terminal,
+            } => {
+                let host =
+                    chosen.unwrap_or_else(|| self.panes.get(&id).map_or("", host).to_owned());
+                if self.data.connection != "connected"
+                    || !matches!(kind.as_str(), "codex" | "claude" | "pi" | "terminal")
+                    || (!host.is_empty()
+                        && !self.data.hosts.iter().any(|h| h.name == host && h.online))
+                {
+                    self.error(
+                        "请先连接电脑并选择可用主机。",
+                        "Connect and select an available host.",
+                    );
+                    return;
+                }
+                let cwd = if cwd.trim().is_empty() {
+                    self.sessions
+                        .iter()
+                        .find(|p| p.id == id && p.host == host)
+                        .map(|p| p.cwd.clone())
+                } else {
+                    Some(cwd)
+                };
+                self.queue(
+                    Task::Launch(terminal.unwrap_or(self.local.prefs.start_terminal)),
+                    Request::Launch {
+                        host: (!host.is_empty()).then_some(host),
+                        agent: (kind != "terminal").then_some(kind),
+                        cwd,
+                    },
+                );
+            }
+            Split { kind, axis } => {
+                if !matches!(axis.as_str(), "right" | "down")
+                    || !matches!(kind.as_str(), "codex" | "claude" | "pi" | "terminal")
+                {
+                    self.error(
+                        "请选择有效的分屏方向和打开方式。",
+                        "Choose a valid split direction and session type.",
+                    );
+                    return;
+                }
+                let Some(pane) = self.panes.get(&id).cloned() else {
+                    self.error("请选择原窗格。", "Select a pane to split.");
+                    return;
+                };
+                let Some(source) = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == id && s.online && self.data.connection == "connected")
+                else {
+                    self.error("原窗格已离线。", "The source pane is offline.");
+                    return;
+                };
+                let cli = if source.kind == kind {
+                    self.data.terminal
+                } else {
+                    self.local.prefs.start_terminal
+                };
+                self.queue(
+                    Task::Launch(cli),
+                    Request::Split {
+                        pane,
+                        axis,
+                        agent: (kind != "terminal").then_some(kind),
+                    },
+                );
+            }
+            Send { text } => {
+                if self.mutation_pending || text.trim().is_empty() {
+                    return;
+                }
+                if text.len() > MAX_MESSAGE {
+                    self.error("消息过长。", "Message too long.");
+                    return;
+                }
+                let Some(current) = self.local.panes.get_mut(&id) else {
+                    return;
+                };
+                let destination = current.recipient.clone();
+                current.mirror.pending = false;
+                let expected_editor = if destination.is_empty() { current.mirror.original.clone() } else { None };
+                current.draft = text.clone();
+                self.save();
+                let target = if destination.is_empty() {
+                    &id
+                } else {
+                    &destination
+                };
+                let Some(agent) = self.sessions.iter().find(|s| {
+                    s.id == *target
+                        && s.online
+                        && s.kind != "terminal"
+                        && !matches!(s.status.as_str(), "running" | "waiting")
+                }) else {
+                    self.error(
+                        "目标会话暂时无法接收消息，请查看当前状态。",
+                        "This session cannot receive a message right now.",
+                    );
+                    return;
+                };
+                let expected_agent = agent.kind.clone();
+                if let Some(pane) = self.panes.get(target).cloned() {
+                    self.queue(
+                        Task::Send {
+                            source: id,
+                            destination,
+                            text: text.clone(),
+                        },
+                        Request::Send {
+                            pane,
+                            text,
+                            expected_agent,
+                            expected_editor,
+                        },
+                    );
+                }
+            }
+            Write { text } => {
+                if !self.can_write() {
+                    self.error("终端尚未连接。", "Terminal is not connected yet.");
+                    return;
+                }
+                if text.len() > MAX_MESSAGE {
+                    self.error(
+                        "输入过长，请分段发送。",
+                        "Input too long. Send smaller sections.",
+                    );
+                    return;
+                }
+                if text.is_empty() {
+                    return;
+                }
+                if let Some(pane) = self.panes.get(&id).cloned() {
+                    self.input_until = Instant::now() + Duration::from_millis(480);
+                    self.queue(
+                        Task::Write(id),
+                        Request::WriteEcho {
+                            pane,
+                            bytes: text.into_bytes(),
+                        },
+                    );
+                }
+            }
+            Rename { title } => {
+                let title = title.trim().to_owned();
+                if title.is_empty()
+                    || title.chars().count() > 80
+                    || title.chars().any(char::is_control)
+                {
+                    self.error("请输入有效的名称。", "Enter a valid name.");
+                    return;
+                }
+                if let Some(pane) = self.panes.get(&id).cloned() {
+                    self.queue(Task::Rename, Request::Rename { pane, title });
+                }
+            }
+            Interrupt => {
+                if let Some(pane) = self.panes.get(&id).cloned() {
+                    self.queue(Task::Interrupt, Request::Interrupt { pane });
+                }
+            }
+            Close { confirmed } => {
+                if !confirmed
+                    && self.local.prefs.confirm
+                    && self
+                        .sessions
+                        .iter()
+                        .any(|p| p.id == id && matches!(p.status.as_str(), "running" | "waiting"))
+                {
+                    self.data.confirm_close = id.clone();
+                    self.changed();
+                    return;
+                }
+                if let Some(pane) = self.panes.get(&id).cloned() {
+                    self.queue(
+                        Task::Close(id),
+                        Request::Close {
+                            pane,
+                            confirmed: confirmed || !self.local.prefs.confirm,
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests;
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod latency;

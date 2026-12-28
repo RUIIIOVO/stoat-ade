@@ -1,0 +1,495 @@
+//! Native equivalents of the shared design tokens and the Kubai symbol sheet.
+
+use crate::spacing as sp;
+use egui::{
+    Color32, ColorImage, Context, FontData, FontDefinitions, FontFamily, FontId, Id, Painter, Pos2,
+    Rect, Stroke, TextStyle, TextureHandle, TextureOptions, Vec2,
+};
+use resvg::{tiny_skia, usvg};
+use std::sync::{Arc, OnceLock};
+
+include!(concat!(env!("OUT_DIR"), "/icons.rs"));
+
+#[derive(Clone, Copy, Debug)]
+pub struct Palette {
+    pub canvas: Color32,
+    pub surface: Color32,
+    pub panel: Color32,
+    pub soft: Color32,
+    pub ink: Color32,
+    pub muted: Color32,
+    pub subtle: Color32,
+    pub accent: Color32,
+    pub selected: Color32,
+    pub positive: Color32,
+    pub negative: Color32,
+    pub done: Color32,
+    pub error: Color32,
+    pub waiting: Color32,
+    pub claude: Color32,
+    pub line: Color32,
+    pub outline: Color32,
+    pub hover: Color32,
+}
+
+pub fn palette(ctx: &Context) -> Palette {
+    let dark = ctx.style().visuals.dark_mode;
+    let color = |light: u32, night: u32| {
+        let [_, r, g, b] = (if dark { night } else { light }).to_be_bytes();
+        Color32::from_rgb(r, g, b)
+    };
+    let muted = color(0x61656e, 0xa6b2c4);
+    Palette {
+        canvas: color(0xffffff, 0x202226),
+        surface: color(0xffffff, 0x2b2e34),
+        panel: color(0xf3f4f6, 0x16181b),
+        soft: color(0xf7f8fa, 0x26292e),
+        ink: color(0x202227, 0xe4eaf2),
+        muted,
+        subtle: color(0x797e88, 0x93a1b7),
+        accent: color(0x246bd2, 0x89bcff),
+        selected: color(0xe7f0ff, 0x203958),
+        positive: color(0x168065, 0x67ceac),
+        negative: color(0xc44746, 0xff9490),
+        done: color(0x2879ed, 0x68aaff),
+        error: color(0xe54644, 0xff7371),
+        waiting: color(0xeeb516, 0xffd052),
+        claude: Color32::from_rgb(0xd9, 0x77, 0x57),
+        line: muted.gamma_multiply(0.14),
+        outline: muted.gamma_multiply(0.24),
+        hover: muted.gamma_multiply(0.08),
+    }
+}
+
+/// Positions are relative to the scroll content, so scrolling never starts
+/// another animation. One background is shared by all rows in the rail.
+#[derive(Clone, Copy)]
+struct SelectionSlide {
+    selected: Id,
+    from: f32,
+    to: f32,
+    started: f64,
+    frame: u64,
+}
+impl SelectionSlide {
+    fn position(&self, now: f64) -> f32 {
+        let t = ((now - self.started) / 0.19).clamp(0., 1.) as f32;
+        self.to + (self.from - self.to) * (1. - t).powi(3)
+    }
+}
+
+pub fn selection_background(
+    ui: &egui::Ui,
+    layer: egui::layers::ShapeIdx,
+    selected: Id,
+    rect: Rect,
+    color: Color32,
+) {
+    let key = ui.make_persistent_id("selection-slide");
+    let now = ui.input(|i| i.time);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let top = rect.top() - ui.max_rect().top();
+    let mut slide = ui
+        .data(|d| d.get_temp::<SelectionSlide>(key))
+        .unwrap_or(SelectionSlide {
+            selected,
+            from: top,
+            to: top,
+            started: now,
+            frame,
+        });
+    if slide.frame + 1 < frame || ui.style().animation_time == 0. {
+        slide.from = top;
+        slide.selected = selected;
+    } else if slide.selected != selected {
+        // Retarget from the interpolated position, even on rapid clicks.
+        let y = slide.position(now);
+        let travel = ui.clip_rect().height().max(0.);
+        slide.from = y.clamp(top - travel, top + travel);
+        slide.started = now;
+        slide.selected = selected;
+    } else {
+        // Follow the selected row when an ancestor or a sibling folds.
+        slide.from += top - slide.to;
+    }
+    slide.to = top;
+    slide.frame = frame;
+    let offset = slide.position(now) - top;
+    ui.data_mut(|d| d.insert_temp(key, slide));
+    if offset.abs() > 0.05 {
+        ui.ctx().request_repaint();
+    }
+    ui.painter().set(
+        layer,
+        egui::Shape::rect_filled(rect.translate(egui::vec2(0., offset)), 8, color),
+    );
+}
+
+/// Animate only paint, never the hit box or the action itself.
+pub fn fade(ctx: &Context, id: Id, active: bool) -> f32 {
+    ctx.animate_bool_with_time_and_easing(id.with("hover-fade"), active, 0.145, |t| {
+        t * t * (3. - 2. * t)
+    })
+}
+pub fn hover(r: &egui::Response) -> f32 {
+    fade(&r.ctx, r.id, r.enabled() && (r.hovered() || r.has_focus()))
+}
+pub fn tint(r: &egui::Response, color: Color32) -> Color32 {
+    color.gamma_multiply(hover(r))
+}
+
+/// egui adds the stroke to its margin. Count it inside the specified inset
+/// so the outer edges and the columns remain on the same grid.
+pub fn popup_frame(style: &egui::Style, inset: f32) -> egui::Frame {
+    let frame = egui::Frame::popup(style);
+    let pad = (inset - frame.stroke.width).max(0.) as i8;
+    frame.inner_margin(pad)
+}
+
+/// A compact icon sits inside the original hit area. All trailing row
+/// actions share the same hover face, tint and glyph scale.
+pub fn row_action(
+    p: &Painter,
+    center: Pos2,
+    glyph: &str,
+    hover: f32,
+    visibility: f32,
+    c: &Palette,
+) {
+    p.circle_filled(
+        center,
+        sp::ACTION_FACE / 2.,
+        c.ink.gamma_multiply(0.09 * hover),
+    );
+    if visibility <= 0. {
+        return;
+    }
+    let color = c
+        .muted
+        .lerp_to_gamma(c.ink, hover)
+        .gamma_multiply(visibility);
+    if glyph == "more-horizontal" {
+        for x in [-4.5, 0., 4.5] {
+            p.circle_filled(center + egui::vec2(x, 0.), 1.2, color);
+        }
+    } else {
+        icon(p, center, glyph, 16., color);
+    }
+}
+
+pub fn apply(ctx: &Context) {
+    let p = palette(ctx);
+    if ctx.style().visuals.panel_fill == p.panel {
+        return;
+    }
+    ctx.style_mut(|s| {
+        s.animation_time = 0.12;
+        s.spacing.item_spacing = egui::vec2(sp::CONTROL_GAP, sp::DETAIL_GAP);
+        s.spacing.button_padding = egui::vec2(sp::ROW_INSET, sp::DETAIL_GAP);
+        s.spacing.interact_size = egui::Vec2::splat(sp::HIT);
+        s.spacing.menu_margin = egui::Margin::same((sp::MENU_INSET - 1.) as i8);
+        s.text_styles.extend([
+            (TextStyle::Small, FontId::proportional(12.)),
+            (TextStyle::Body, FontId::proportional(14.)),
+            (TextStyle::Button, FontId::proportional(14.)),
+            (TextStyle::Monospace, FontId::monospace(14.)),
+            (TextStyle::Heading, FontId::proportional(18.)),
+        ]);
+
+        let v = &mut s.visuals;
+        v.panel_fill = p.panel;
+        v.window_fill = p.surface;
+        v.window_corner_radius = 16.into();
+        v.menu_corner_radius = 16.into();
+        v.window_stroke = Stroke::new(1.0_f32, p.line);
+        v.window_shadow = egui::epaint::Shadow {
+            offset: [0, 4],
+            blur: 16,
+            spread: 0,
+            color: Color32::from_black_alpha(if v.dark_mode { 34 } else { 14 }),
+        };
+        v.popup_shadow = v.window_shadow;
+        v.weak_text_color = Some(p.muted);
+        v.faint_bg_color = p.soft;
+        v.extreme_bg_color = p.canvas;
+        v.text_edit_bg_color = Some(p.surface);
+        v.code_bg_color = p.soft;
+        v.hyperlink_color = p.accent;
+        v.text_cursor.stroke = Stroke::new(1.5_f32, p.accent);
+        v.selection.bg_fill = p.selected;
+        v.selection.stroke = Stroke::new(1.0_f32, p.accent);
+        v.warn_fg_color = p.waiting;
+        v.error_fg_color = p.negative;
+
+        let widgets = &mut v.widgets;
+        for (w, fill, border) in [
+            (&mut widgets.noninteractive, p.surface, p.line),
+            (&mut widgets.inactive, p.soft, p.outline),
+            (&mut widgets.hovered, p.surface.blend(p.hover), p.outline),
+            (&mut widgets.active, p.selected, p.accent),
+            (&mut widgets.open, p.selected, p.accent),
+        ] {
+            w.bg_fill = fill;
+            w.weak_bg_fill = fill;
+            w.bg_stroke = Stroke::new(1.0_f32, border);
+            w.fg_stroke = Stroke::new(1.0_f32, p.ink);
+            w.corner_radius = 8.into();
+            w.expansion = 0.;
+        }
+    });
+}
+
+// Keep a single copy of each system font across egui contexts and DPI changes.
+// FontData::from_owned would copy the entire CJK collection when rebuilding the atlas.
+struct Face {
+    bytes: Arc<Vec<u8>>,
+    index: u32,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_face(
+    source: &font_kit::source::SystemSource,
+    families: &[&str],
+    bold: bool,
+) -> Option<Face> {
+    use font_kit::{family_name::FamilyName, handle::Handle, properties::Properties};
+    let names: Vec<_> = families
+        .iter()
+        .map(|s| FamilyName::Title((*s).into()))
+        .collect();
+    let mut properties = Properties::new();
+    if bold {
+        properties.weight(font_kit::properties::Weight::BOLD);
+    }
+    let font = source.select_best_match(&names, &properties).ok()?;
+    let (bytes, index) = match font {
+        Handle::Path { path, font_index } => (Arc::new(std::fs::read(path).ok()?), font_index),
+        Handle::Memory { bytes, font_index } => (bytes, font_index),
+    };
+    Some(Face { bytes, index })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_fonts() -> [Option<Face>; 5] {
+    let source = font_kit::source::SystemSource::new();
+    let latin = &["Segoe UI", "Inter", "Noto Sans", "DejaVu Sans"];
+
+    let cjk = &[
+        "PingFang SC",
+        "Microsoft YaHei",
+        "Microsoft JhengHei",
+        "Noto Sans CJK SC",
+        "Noto Sans SC",
+        "Heiti SC",
+        "SimHei",
+        "WenQuanYi Micro Hei",
+    ];
+    let symbols = system_face(
+        &source,
+        &["Segoe UI Symbol", "Noto Sans Symbols 2", "DejaVu Sans"],
+        false,
+    );
+    [
+        system_face(&source, latin, false),
+        system_face(&source, cjk, false),
+        symbols,
+        system_face(&source, latin, true),
+        system_face(&source, cjk, true),
+    ]
+}
+
+#[cfg(target_os = "macos")]
+fn system_fonts() -> [Option<Face>; 5] {
+    // Core Text resolves the OS-specific asset directory. The position of the
+    // Simplified Chinese face inside the collection varies between OS versions.
+    let mut collections = std::collections::HashMap::new();
+    let mut find = |name: &str| -> Option<Face> {
+        let font = core_text::font::new_from_name(name, 14.0).ok()?;
+        let path = font.url()?.to_path()?;
+        // The regular and semibold PingFang faces share one large collection.
+        let bytes = collections
+            .entry(path.clone())
+            .or_insert_with(|| std::fs::read(path).ok().map(Arc::new))
+            .clone()?;
+        let count = ttf_parser::fonts_in_collection(&bytes).unwrap_or(1);
+        let index = (0..count).find(|&i| {
+            ttf_parser::Face::parse(&bytes, i).is_ok_and(|face| {
+                face.names().into_iter().any(|n| {
+                    n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME
+                        && n.to_string().as_deref() == Some(name)
+                })
+            })
+        })?;
+        Some(Face { bytes, index })
+    };
+    let latin = std::fs::read("/System/Library/Fonts/SFNS.ttf")
+        .ok()
+        .map(|bytes| Face {
+            bytes: Arc::new(bytes),
+            index: 0,
+        });
+    [
+        latin,
+        find("PingFangSC-Regular").or_else(|| find("STHeitiSC-Light")),
+        find("AppleSymbols"),
+        find("HelveticaNeue-Bold"),
+        find("PingFangSC-Semibold"),
+    ]
+}
+
+pub fn install(ctx: &Context) {
+    let mut fonts = FontDefinitions::default();
+    let mut insert = |name: &str, data: FontData, families: &[FontFamily]| {
+        fonts
+            .font_data
+            .insert(name.into(), std::sync::Arc::new(data));
+        for family in families {
+            fonts
+                .families
+                .entry(family.clone())
+                .or_default()
+                .insert(0, name.into());
+        }
+    };
+    static FACES: OnceLock<[Option<Face>; 5]> = OnceLock::new();
+    let [latin, cjk, symbols, bold, bold_cjk] = FACES.get_or_init(system_fonts);
+    let font = |face: &'static Face| FontData {
+        index: face.index,
+        ..FontData::from_static(&face.bytes)
+    };
+    for (name, face) in [("Symbols", symbols), ("CJK", cjk)] {
+        if let Some(face) = face {
+            insert(
+                name,
+                font(face),
+                &[FontFamily::Proportional, FontFamily::Monospace],
+            );
+        }
+    }
+    if let Some(face) = latin {
+        insert("UI", font(face), &[FontFamily::Proportional]);
+    }
+    insert(
+        "JetBrains Mono",
+        FontData::from_static(include_bytes!("../design/assets/JetBrainsMono-Regular.ttf")),
+        &[FontFamily::Monospace],
+    );
+    let strong = FontFamily::Name("Strong".into());
+    for (name, face) in [("CJK Bold", bold_cjk), ("UI Bold", bold)] {
+        if let Some(face) = face {
+            insert(name, font(face), std::slice::from_ref(&strong));
+        }
+    }
+    // Terminal prompts such as ❯ also appear in conversation snippets.
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .push("JetBrains Mono".into());
+    let fallback = fonts.families[&FontFamily::Proportional].clone();
+    fonts.families.entry(strong).or_default().extend(fallback);
+    ctx.set_fonts(fonts);
+    apply(ctx);
+}
+
+pub fn app_icon() -> egui::IconData {
+    // eframe replaces the bundle icon in the Dock at runtime. Keep the
+    // transparent margins from the macOS app icon in that representation.
+    #[cfg(target_os = "macos")]
+    let png = include_bytes!("../assets/logo/macos/AppIcon.appiconset/icon_256x256@2x.png");
+    #[cfg(not(target_os = "macos"))]
+    let png = include_bytes!("../assets/logo/linux/hicolor/256x256/apps/stoat.png");
+    eframe::icon_data::from_png_bytes(png).expect("embedded Stoat icon")
+}
+
+fn rasterize(name: &str, pixels: u32) -> Option<ColorImage> {
+    if name == "stoat" {
+        let logo =
+            eframe::icon_data::from_png_bytes(include_bytes!("../design/assets/stoat.png")).ok()?;
+        return Some(ColorImage::from_rgba_unmultiplied(
+            [logo.width as usize, logo.height as usize],
+            &logo.rgba,
+        ));
+    }
+    let tree = usvg::Tree::from_str(svg(name)?, &usvg::Options::default()).ok()?;
+    let scale = pixels as f32 / tree.size().width();
+    let mut bitmap = tiny_skia::Pixmap::new(pixels, pixels)?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut bitmap.as_mut(),
+    );
+    Some(ColorImage::from_rgba_premultiplied(
+        [pixels as usize; 2],
+        bitmap.data(),
+    ))
+}
+
+/// Size is the design's SVG box in logical points. Rasterize once per backing scale.
+/// A monochrome alpha mask can be reused for every hover, selection and theme.
+pub fn icon(painter: &Painter, center: Pos2, name: &str, size: f32, color: Color32) {
+    let ctx = painter.ctx();
+    let scale = ctx.pixels_per_point();
+    let pixels = (size * scale).round().clamp(1., 512.) as u32;
+    let mut rect = Rect::from_center_size(center, Vec2::splat(pixels as f32 / scale));
+    rect = rect.translate((rect.min.to_vec2() * scale).round() / scale - rect.min.to_vec2());
+    if !painter.clip_rect().intersects(rect) {
+        return;
+    }
+    let key = Id::new(("stoat.icon", name, pixels));
+    let texture = ctx
+        .data(|data| data.get_temp::<TextureHandle>(key))
+        .unwrap_or_else(|| {
+            let image = rasterize(name, pixels).unwrap_or_else(|| {
+                debug_assert!(false, "invalid symbol {name}");
+                rasterize("circle-alert", pixels).expect("embedded alert icon")
+            });
+            let texture = ctx.load_texture(name, image, TextureOptions::LINEAR);
+            ctx.data_mut(|data| data.insert_temp(key, texture.clone()));
+            texture
+        });
+    let tint = if name == "stoat" {
+        Color32::WHITE
+    } else {
+        color
+    };
+    painter.image(
+        texture.id(),
+        rect,
+        Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
+        tint,
+    );
+}
+
+pub fn agent(painter: &Painter, center: Pos2, name: &str, size: f32, active: bool) {
+    let p = palette(painter.ctx());
+    let (name, tint) = match (name, active) {
+        (_, false) => (name, p.muted),
+        ("pi", true) => ("pi-active", Color32::WHITE),
+        ("claude", true) => (name, p.claude),
+        (_, true) => (name, p.accent),
+    };
+    icon(painter, center, name, size, tint);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_symbols_have_visible_ink_at_both_scales() {
+        let sprite = include_str!("../design/assets/icons.js");
+        let symbols = sprite
+            .split("<symbol id=\"i-")
+            .skip(1)
+            .map(|s| s.split_once('"').unwrap().0)
+            .filter(|&name| name != "pair")
+            .chain(["pi-active", "stoat"]);
+        for name in symbols {
+            for size in [16, 32] {
+                let image = rasterize(name, size).unwrap_or_else(|| panic!("{name}"));
+                assert!(image.pixels.iter().any(|p| p.a() > 127), "{name}");
+            }
+        }
+    }
+}

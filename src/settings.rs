@@ -1,0 +1,529 @@
+//! Desktop preferences. Only `Settings` belongs to the saved workspace.
+//! Dialogs, the search query and partially recorded shortcuts stay local to this view.
+mod controls;
+mod hosts;
+mod keys;
+mod mobile;
+pub(crate) use mobile::RelayForm;
+mod pages;
+pub(crate) use controls::{agent_selector, choose, edit_field};
+pub use keys::dispatch;
+
+use crate::spacing as sp;
+use crate::{
+    app::{App, Kind},
+    visual::{icon, palette},
+};
+use controls::*;
+use egui::{Align2, Context, Key, Popup, Rect, ScrollArea, Ui, UiBuilder, pos2, vec2};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, sync::LazyLock};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Host {
+    pub id: u64,
+    pub name: String,
+    pub address: String,
+    pub port: u16,
+    pub agent: Option<Kind>,
+}
+
+impl Host {
+    pub fn label<'a>(&'a self, settings: &Settings) -> &'a str {
+        if self.id == 0 {
+            settings.t("本机", "Local")
+        } else {
+            &self.name
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+enum Language {
+    #[default]
+    System,
+    Chinese,
+    English,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Cursor {
+    #[default]
+    Block,
+    Bar,
+    Underline,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    language: Language,
+    theme: Appearance,
+    pub hosts: Vec<Host>,
+    pub restore: bool,
+    pub confirm: bool,
+    pub send_with_command: bool,
+    pub start_terminal: bool,
+    pub chat_size: f32,
+    pub terminal_size: f32,
+    pub line_height: f32,
+    pub ligatures: bool,
+    pub cursor: Cursor,
+    // Save overrides so new versions can extend the default key map.
+    bindings: BTreeMap<String, Option<keys::Chord>>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            language: Language::System,
+            theme: Appearance::System,
+            hosts: vec![Host {
+                id: 0,
+                name: "Local".into(),
+                address: String::new(),
+                port: 22,
+                agent: None,
+            }],
+            restore: true,
+            confirm: true,
+            send_with_command: false,
+            start_terminal: false,
+            chat_size: 16.,
+            terminal_size: 14.,
+            line_height: 1.5,
+            ligatures: false,
+            cursor: Cursor::Block,
+            bindings: BTreeMap::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn zh(&self) -> bool {
+        static SYSTEM_ZH: LazyLock<bool> = LazyLock::new(|| {
+            sys_locale::get_locale().is_some_and(|locale| {
+                locale
+                    .split(['-', '_'])
+                    .next()
+                    .is_some_and(|lang| lang.eq_ignore_ascii_case("zh"))
+            })
+        });
+        match self.language {
+            Language::System => *SYSTEM_ZH,
+            Language::Chinese => true,
+            Language::English => false,
+        }
+    }
+
+    pub fn t<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
+        if self.zh() { zh } else { en }
+    }
+
+    pub fn apply_theme(&self, ctx: &Context) {
+        let key = egui::Id::new("native-window-theme");
+        if ctx.cumulative_frame_nr() == 0
+            || ctx.data(|d| d.get_temp::<Appearance>(key)) != Some(self.theme)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(match self.theme {
+                Appearance::System => egui::SystemTheme::SystemDefault,
+                Appearance::Light => egui::SystemTheme::Light,
+                Appearance::Dark => egui::SystemTheme::Dark,
+            }));
+            ctx.data_mut(|d| d.insert_temp(key, self.theme));
+        }
+        ctx.set_theme(match self.theme {
+            Appearance::System => egui::ThemePreference::System,
+            Appearance::Light => egui::ThemePreference::Light,
+            Appearance::Dark => egui::ThemePreference::Dark,
+        });
+    }
+}
+
+// Render common terminal operators in a single glyph without altering the
+// underlying stream or its cell count. The caller advances by the second value.
+pub fn ligature(s: &str) -> Option<(char, usize)> {
+    Some(match s.as_bytes() {
+        [b'<', b'=', b'>', ..] => ('⇔', 3),
+        [b'<', b'-', b'>', ..] => ('↔', 3),
+        [b'=', b'>', ..] => ('⇒', 2),
+        [b'-', b'>', ..] => ('→', 2),
+        [b'<', b'-', ..] => ('←', 2),
+        [b'<', b'=', ..] => ('≤', 2),
+        [b'>', b'=', ..] => ('≥', 2),
+        [b'!', b'=', ..] => ('≠', 2),
+        [b'.', b'.', b'.', ..] => ('…', 3),
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+enum Section {
+    #[default]
+    General,
+    Appearance,
+    Agents,
+    Terminal,
+    Shortcuts,
+    Hosts,
+    Mobile,
+}
+
+impl Section {
+    fn info(self, s: &Settings) -> (&'static str, &'static str) {
+        match self {
+            Self::General => ("sliders", s.t("通用", "General")),
+            Self::Appearance => ("palette", s.t("外观", "Appearance")),
+            Self::Agents => ("command", s.t("智能体", "Agents")),
+            Self::Terminal => ("terminal", s.t("终端", "Terminal")),
+            Self::Shortcuts => ("keyboard", s.t("快捷键", "Shortcuts")),
+            Self::Hosts => ("server", s.t("远程主机", "Remote hosts")),
+            Self::Mobile => ("smartphone", s.t("手机连接", "Mobile access")),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct SettingsUi {
+    section: Section,
+    query: String,
+    recording: Option<&'static str>,
+    shortcut_scroll: f32,
+    dialog: Option<Dialog>,
+    open_when_connected: Option<u64>,
+    terminal_key: Option<(u64, f64)>,
+    relay: mobile::Mode,
+    mobile_initialized: bool,
+    manage_devices: bool,
+    mobile_setup: bool,
+}
+
+enum Dialog {
+    Host(hosts::Form),
+    ImportHosts(hosts::ImportHosts),
+    Remove(u64),
+    Reset,
+    Replace(keys::Change),
+    Mobile(mobile::Dialog),
+}
+
+impl SettingsUi {
+    pub fn open_shortcuts(&mut self) {
+        *self = Self {
+            section: Section::Shortcuts,
+            ..Self::default()
+        };
+    }
+
+    pub fn cancel_terminal_key(&mut self) {
+        self.terminal_key = None;
+    }
+
+    pub fn open_hosts(&mut self) {
+        *self = Self {
+            section: Section::Hosts,
+            ..Self::default()
+        };
+    }
+
+    pub fn open_mobile(&mut self) {
+        *self = Self {
+            section: Section::Mobile,
+            ..Self::default()
+        };
+    }
+}
+
+const HEADER_TOP: f32 = sp::SECTION_GAP;
+const HEADER_HEIGHT: f32 = sp::ROW;
+const SETTINGS_START: f32 = HEADER_TOP + HEADER_HEIGHT + sp::SETTINGS_GAP;
+
+fn back_button(ui: &Ui, s: &Settings, origin: egui::Pos2) -> bool {
+    let p = palette(ui.ctx());
+    let title = s.t("返回工作区", "Back to workspace");
+    let back = Rect::from_min_size(
+        origin,
+        vec2(if s.zh() { 128. } else { 184. }, HEADER_HEIGHT),
+    );
+    let response = hit(ui, back, "settings-back", title);
+    let hover = crate::visual::hover(&response);
+    ui.painter()
+        .rect_filled(back, 9, p.hover.gamma_multiply(hover));
+    let color = p.muted.lerp_to_gamma(p.ink, hover);
+    icon(
+        ui.painter(),
+        back.left_center() + vec2(sp::ROW_INSET + sp::TREE_ICON / 2., 0.),
+        "chevron-left",
+        sp::TREE_ICON,
+        color,
+    );
+    text(
+        ui,
+        back.left_center() + vec2(sp::ROW_INSET + sp::TREE_ICON + sp::ITEM_GAP, 0.),
+        Align2::LEFT_CENTER,
+        title,
+        14.,
+        color,
+    );
+    response.clicked()
+}
+
+fn sidebar(ui: &mut Ui, app: &mut App, rect: Rect) -> bool {
+    let s = &app.state.settings;
+    let p = palette(ui.ctx());
+    let back = back_button(ui, s, rect.min + vec2(0., HEADER_TOP));
+    let mut nav = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(
+        rect.min + vec2(0., SETTINGS_START),
+        rect.max,
+    )));
+    ScrollArea::vertical()
+        .id_salt("settings-rail")
+        .show(&mut nav, |ui| {
+            let highlight = ui.painter().add(egui::Shape::Noop);
+            let selected = app.settings_ui.section;
+            ui.spacing_mut().item_spacing.y = 0.;
+            for (title, sections) in [
+                (
+                    s.t("偏好设置", "Preferences"),
+                    &[
+                        Section::General,
+                        Section::Appearance,
+                        Section::Agents,
+                        Section::Terminal,
+                        Section::Shortcuts,
+                    ][..],
+                ),
+                (
+                    s.t("连接", "Connections"),
+                    &[Section::Hosts, Section::Mobile][..],
+                ),
+            ] {
+                let h = row_rect(ui, 20.);
+                text(
+                    ui,
+                    h.left_center() + vec2(sp::ROW_INSET, 0.),
+                    Align2::LEFT_CENTER,
+                    title,
+                    12.,
+                    p.muted,
+                );
+                ui.add_space(sp::CONTROL_GAP);
+                for &section in sections {
+                    let (glyph, title) = section.info(s);
+                    let row = row_rect(ui, sp::ROW);
+                    let resp = hit(ui, row, ("section", section), title);
+                    if resp.clicked() {
+                        app.settings_ui.section = section;
+                        app.settings_ui.recording = None;
+                        ui.ctx().request_repaint();
+                    }
+                    let active = selected == section;
+                    let amount = crate::visual::hover(&resp);
+                    let weight = crate::visual::fade(ui.ctx(), resp.id.with("selected"), active);
+                    if active {
+                        crate::visual::selection_background(ui, highlight, resp.id, row, p.surface);
+                    } else {
+                        ui.painter()
+                            .rect_filled(row, 8, p.hover.gamma_multiply(amount));
+                    }
+                    icon(
+                        ui.painter(),
+                        row.left_center() + vec2(sp::ROW_INSET + sp::TREE_ICON * 0.5, 0.),
+                        glyph,
+                        20.,
+                        p.muted.lerp_to_gamma(p.accent, weight),
+                    );
+                    text(
+                        ui,
+                        row.left_center() + vec2(sp::ROW_INSET + sp::TREE_ICON + sp::ITEM_GAP, 0.),
+                        Align2::LEFT_CENTER,
+                        title,
+                        14.,
+                        p.muted.lerp_to_gamma(p.ink, amount.max(weight)),
+                    );
+                    ui.add_space(sp::DETAIL_GAP);
+                }
+                ui.add_space(sp::SETTINGS_GAP - sp::DETAIL_GAP);
+            }
+        });
+    back
+}
+
+pub fn show(ui: &mut Ui, app: &mut App) {
+    let ctx = ui.ctx().clone();
+    let p = palette(&ctx);
+    if app.settings_ui.recording.is_some() {
+        keys::capture(app, &ctx);
+    } else if app.settings_ui.dialog.is_none()
+        && !Popup::is_any_open(&ctx)
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+    {
+        app.close_settings();
+        return;
+    }
+    let rect = ui.available_rect_before_wrap();
+    ui.painter().rect_filled(rect, 0, p.panel);
+    let width = match rect.width() {
+        w if w > 1160. => 268.,
+        w if w > 960. => 244.,
+        w if w > 760. => 200.,
+        _ => 0.,
+    };
+    let controls = crate::workspace::window_controls(ui);
+    crate::workspace::drag_title(
+        ui,
+        Rect::from_min_max(
+            rect.min + vec2(controls, 0.),
+            pos2(rect.right(), rect.top() + HEADER_TOP),
+        ),
+    );
+    let mut close = false;
+    if width > 0. {
+        let nav = Rect::from_min_max(
+            rect.min + vec2(sp::RAIL_INSET, 0.),
+            pos2(rect.left() + width - sp::RAIL_INSET, rect.bottom() - 8.),
+        );
+        close = sidebar(ui, app, nav);
+    }
+    let body = Rect::from_min_max(rect.min + vec2(width, 0.), rect.max);
+    ui.painter().rect_filled(body, 0, p.canvas);
+    let inner_width = (body.width()
+        - if width == 0. {
+            2. * sp::BLOCK_GAP
+        } else {
+            2. * sp::SECTION_GAP
+        })
+    .min(sp::SETTINGS_WIDTH);
+    let inner = Rect::from_center_size(body.center(), vec2(inner_width, body.height()));
+    let mut content = ui.new_child(UiBuilder::new().max_rect(inner));
+    content.set_clip_rect(body.intersect(ui.clip_rect()));
+    content.spacing_mut().item_spacing.y = 0.;
+    content.add_space(HEADER_TOP);
+    let header = row_rect(&mut content, HEADER_HEIGHT);
+    let (_, title) = app.settings_ui.section.info(&app.state.settings);
+    if width == 0. {
+        close = back_button(&content, &app.state.settings, header.min);
+        let options = [
+            Section::General,
+            Section::Appearance,
+            Section::Agents,
+            Section::Terminal,
+            Section::Shortcuts,
+            Section::Hosts,
+            Section::Mobile,
+        ]
+        .map(|k| (k, k.info(&app.state.settings).1));
+        let previous = app.settings_ui.section;
+        choose(
+            &mut content,
+            right_box(header, 180.),
+            "section-menu",
+            &mut app.settings_ui.section,
+            &options,
+        );
+        if previous != app.settings_ui.section {
+            app.settings_ui.recording = None;
+        }
+    } else {
+        content.painter().text(
+            header.left_center(),
+            Align2::LEFT_CENTER,
+            title,
+            egui::FontId::new(22., egui::FontFamily::Name("Strong".into())),
+            p.ink,
+        );
+    }
+    if close {
+        app.settings_ui.recording = None;
+        app.close_settings();
+        return;
+    }
+    let section = app.settings_ui.section;
+    if section != Section::Hosts {
+        app.settings_ui.open_when_connected = None;
+    } else if let Some(id) = app.settings_ui.open_when_connected
+        && app.online(id)
+        && app.settings_ui.dialog.is_none()
+    {
+        app.settings_ui.open_when_connected = None;
+        app.open_space(id);
+        return;
+    }
+    let mut scroll = ScrollArea::vertical()
+        .id_salt(("settings", section))
+        .scroll_source(egui::scroll_area::ScrollSource {
+            drag: false,
+            ..Default::default()
+        })
+        .auto_shrink([false, false]);
+    // A captured shortcut may also be a platform scrolling command. Preserve
+    // the edited row under the conflict dialog, including when it is cancelled.
+    let lock = section == Section::Shortcuts
+        && (app.settings_ui.recording.is_some() || app.settings_ui.dialog.is_some());
+    if lock {
+        scroll = scroll
+            .vertical_scroll_offset(app.settings_ui.shortcut_scroll)
+            .scroll_source(egui::scroll_area::ScrollSource::NONE);
+    }
+    // Keep the reading column centered, but let the entire pane own the wheel
+    // and the scrollbar. The sidebar takes priority only when it can scroll.
+    let viewport = Rect::from_min_max(pos2(body.left(), header.bottom()), body.max);
+    let mut pane = ui.new_child(UiBuilder::new().max_rect(viewport));
+    pane.set_clip_rect(ui.clip_rect().intersect(viewport));
+    let forward = !lock
+        && app.settings_ui.dialog.is_none()
+        && !Popup::is_any_open(&ctx)
+        && ui.rect_contains_pointer(rect)
+        && !ui.rect_contains_pointer(viewport);
+    let output = scroll.show(&mut pane, |outer| {
+        if forward {
+            let delta = outer.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
+            if delta != 0. {
+                outer.scroll_with_delta_animation(
+                    vec2(0., delta),
+                    egui::style::ScrollAnimation::none(),
+                );
+            }
+        }
+        let edge = ((outer.available_width() - inner_width) * 0.5).max(0.);
+        let area = Rect::from_min_size(outer.cursor().min + vec2(edge, 0.), vec2(inner_width, 0.));
+        outer.scope_builder(UiBuilder::new().max_rect(area), |ui| {
+            ui.set_width(inner_width);
+            ui.spacing_mut().item_spacing.y = 0.;
+            ui.add_space(SETTINGS_START - HEADER_TOP - HEADER_HEIGHT);
+            match section {
+                Section::General => pages::general(ui, &mut app.state.settings),
+                Section::Appearance => pages::appearance(ui, &mut app.state.settings),
+                Section::Agents => pages::agents(ui, app),
+                Section::Terminal => pages::terminal(ui, &mut app.state.settings),
+                Section::Shortcuts => keys::show(ui, &mut app.state.settings, &mut app.settings_ui),
+                Section::Hosts => hosts::show(ui, app),
+                Section::Mobile => mobile::show(ui, app),
+            }
+            ui.add_space(2. * sp::SETTINGS_GAP);
+        });
+    });
+    if section == Section::Shortcuts && !lock && app.settings_ui.recording.is_none() {
+        app.settings_ui.shortcut_scroll = output.state.offset.y;
+    }
+    if let Some(mut dialog) = app.settings_ui.dialog.take() {
+        let done = match &mut dialog {
+            Dialog::Host(form) => hosts::edit(&ctx, app, form),
+            Dialog::ImportHosts(selection) => hosts::import_dialog(&ctx, app, selection),
+            Dialog::Remove(id) => hosts::remove(&ctx, app, *id),
+            Dialog::Reset | Dialog::Replace(_) => keys::confirm(&ctx, app, &dialog),
+            Dialog::Mobile(d) => mobile::dialog(&ctx, app, d),
+        };
+        if !done && app.settings_ui.dialog.is_none() {
+            app.settings_ui.dialog = Some(dialog);
+        }
+    }
+}

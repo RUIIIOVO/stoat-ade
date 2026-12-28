@@ -1,0 +1,193 @@
+use super::*;
+use egui::{Context, Event, FullOutput, OutputCommand, PointerButton, Pos2, RawInput, Shape};
+
+fn frame(ctx: &Context, events: Vec<Event>, mut draw: impl FnMut(&mut Ui)) -> FullOutput {
+    ctx.run(
+        RawInput {
+            events,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 1000.))),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
+                draw(ui);
+            });
+        },
+    )
+}
+
+fn labels(output: &FullOutput) -> impl Iterator<Item = &egui::epaint::TextShape> {
+    output.shapes.iter().filter_map(|shape| match &shape.shape {
+        Shape::Text(t) => Some(t),
+        _ => None,
+    })
+}
+
+fn click(ctx: &Context, pos: Pos2, draw: impl Fn(&mut Ui)) -> FullOutput {
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    frame(ctx, vec![Event::PointerMoved(pos)], &draw);
+    frame(ctx, vec![button(true)], &draw);
+    frame(ctx, vec![button(false)], draw)
+}
+
+#[test]
+fn bubbles_fit_short_prompts_and_keep_multiline_leading() {
+    let ctx = Context::default();
+    frame(&ctx, vec![], |ui| {
+        let c = palette(&ctx);
+        let right = ui.available_rect_before_wrap().right();
+        let short = user(ui, "say hi", 16., c);
+        let long = user(ui, &"some long words ".repeat(16), 16., c);
+        assert!((short.right() - right).abs() <= 1.);
+        assert!((long.right() - right).abs() <= 1.);
+        assert!(short.width() < 100.);
+        assert!(long.width() <= 0.82 * ui.available_width() + 1.);
+        assert!(long.top() > short.bottom());
+        assert!(long.height() > short.height() + 20.);
+    });
+}
+
+#[test]
+fn rich_reply_lays_out_heading_table_nested_list_and_fenced_code() {
+    let ctx = Context::default();
+    crate::visual::install(&ctx);
+    let prefs = Settings::default();
+    let text = "## 进度\n\n**已完成** `build`\n\n- 外层\n  - 内层\n\n|任务|状态|\n|---|---|\n|打包|完成|\n\n```rust\nlet x = 42;\n```";
+    let output = frame(&ctx, vec![], |ui| reply(ui, text, &prefs, palette(&ctx)));
+    let label = |s: &str| {
+        labels(&output)
+            .find(|t| t.galley.text() == s)
+            .unwrap_or_else(|| panic!("Missing {s}"))
+    };
+    assert!(label("进度").galley.job.sections[0].format.font_id.size > prefs.chat_size);
+    let prose = &label("已完成 build").galley.job.sections;
+    assert_eq!(
+        prose[0].format.font_id.family,
+        egui::FontFamily::Name("Strong".into())
+    );
+    assert_eq!(
+        prose.last().unwrap().format.font_id.family,
+        egui::FontFamily::Monospace
+    );
+    assert!(label("•  内层").pos.y > label("•  外层").pos.y);
+    assert!(label("状态").pos.x > label("任务").pos.x);
+    assert_eq!(label("完成").pos.y, label("打包").pos.y);
+    assert!(label("打包").pos.y > label("任务").pos.y);
+    assert!(label("let x = 42;").pos.y > label("完成").pos.y);
+}
+
+#[test]
+fn wrapped_link_clicks_only_open_web_urls_and_file_paths_copy() {
+    let ctx = Context::default();
+    let prefs = Settings::default();
+    let draw = |ui: &mut Ui| {
+        let ui = &mut ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
+            ui.next_widget_position(),
+            vec2(120., 800.),
+        )));
+        reply(
+            ui,
+            "[多行链接 test test test test test](https://example.org/a)\n\n[文件](src/a.rs)\n\n[禁用](javascript:void)\n\nhttps://example.org/",
+            &prefs,
+            palette(&ctx),
+        );
+    };
+    let output = frame(&ctx, vec![], draw);
+    let last_row = |prefix: &str| {
+        let link = labels(&output)
+            .find(|t| t.galley.text().starts_with(prefix))
+            .unwrap();
+        let row = link.galley.rows.last().unwrap();
+        link.pos + row.rect().center().to_vec2()
+    };
+    let url = last_row("多行");
+    assert!(url.y > 30.);
+    for (pos, expected) in [
+        (url, "https://example.org/a"),
+        (last_row("https:"), "https://example.org/"),
+    ] {
+        let out = click(&ctx, pos, draw);
+        assert!(
+            matches!(out.platform_output.commands.as_slice(), [OutputCommand::OpenUrl(link)] if link.url == expected)
+        );
+    }
+    let out = click(&ctx, last_row("文件"), draw);
+    assert_eq!(
+        out.platform_output.commands,
+        [OutputCommand::CopyText("src/a.rs".into())]
+    );
+    let out = click(&ctx, last_row("禁用"), draw);
+    assert!(out.platform_output.commands.is_empty());
+}
+
+#[test]
+fn reasoning_tool_and_file_toggle_independently() {
+    let ctx = Context::default();
+    let prefs = Settings::default();
+    let entries = [
+        Entry::Thinking("检查目录".into()),
+        Entry::Tool {
+            command: "ls".into(),
+            output: "a.rs".into(),
+        },
+        Entry::File {
+            path: "a.rs".into(),
+            diff: "@@ -1 +1 @@\n-old\n+new".into(),
+        },
+    ];
+    let draw = |ui: &mut Ui| {
+        for (n, entry) in entries.iter().enumerate() {
+            detail(ui, Id::new(n), entry, &prefs, palette(&ctx));
+        }
+    };
+    let mut output = frame(&ctx, vec![], draw);
+    let details = ["检查目录", "ls\n\na.rs", "@@ -1 +1 @@\n-old\n+new"];
+    let visible = |out: &FullOutput, s: &str| labels(out).any(|t| t.galley.text() == s);
+    for (i, title) in [prefs.t("思考摘要", "Reasoning summary"), "ls", "a.rs"]
+        .iter()
+        .enumerate()
+    {
+        let label = labels(&output).find(|t| t.galley.text() == *title).unwrap();
+        assert!(!visible(&output, details[i]));
+        click(&ctx, label.pos + label.galley.size() * 0.5, draw);
+        output = frame(&ctx, vec![], draw);
+        for detail in &details[..=i] {
+            assert!(visible(&output, detail));
+        }
+    }
+    assert!(visible(&output, "+1−1"));
+}
+
+#[test]
+fn code_copy_keeps_indentation_and_reply_copy_keeps_markdown() {
+    let ctx = Context::default();
+    let prefs = Settings::default();
+    let text = "Here is the code.\n\n```python\nif True:\n    print('ok')\n```";
+    let draw = |ui: &mut Ui| reply(ui, text, &prefs, palette(&ctx));
+    let out = frame(&ctx, vec![], draw);
+    let controls: Vec<_> = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Mesh(m) => Some(m.calc_bounds().center()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(controls.len(), 2);
+    for (pos, wanted) in controls
+        .into_iter()
+        .zip(["if True:\n    print('ok')\n", text])
+    {
+        let out = click(&ctx, pos, draw);
+        assert_eq!(
+            out.platform_output.commands,
+            [OutputCommand::CopyText(wanted.to_owned())]
+        );
+    }
+}

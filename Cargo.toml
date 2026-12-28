@@ -1,0 +1,51 @@
+[workspace]
+members = ["crates/stoat-herdr", "crates/stoat-mobile", "crates/stoat-link"]
+resolver = "2"
+
+[package]
+name = "stoat"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.33.3", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
+egui = "0.33.3"
+resvg = { version = "0.45", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sys-locale = "0.3"
+directories = "6"
+vt100 = "0.18.1"
+rfd = "0.15"
+stoat-herdr = { path = "crates/stoat-herdr" }
+stoat-link = { path = "crates/stoat-link", features = ["desktop"] }
+qrcode = { version = "0.15", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false }
+linkify = "0.10"
+url = "2"
+glob = "0.3"
+shlex = "2"
+zeroize = "1"
+
+[dev-dependencies]
+rqrr = { version = "0.11", default-features = false }
+stoat-mobile = { path = "crates/stoat-mobile" }
+
+# eframe's default features are disabled, so choose the native GPU backend explicitly.
+[target.'cfg(target_os = "macos")'.dependencies]
+core-text = "20.1"
+ttf-parser = "0.25"
+wgpu = { version = "27", default-features = false, features = ["metal"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+font-kit = "0.14.3"
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "27", default-features = false, features = ["dx12", "vulkan"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "27", default-features = false, features = ["vulkan", "gles"] }
+
+[build-dependencies]
+winresource = "0.1.23"
