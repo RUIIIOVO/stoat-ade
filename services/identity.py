@@ -345,9 +345,12 @@ def send_otp(email):
     with transaction() as db:
         address = digest(email)
         quota = min(int(os.environ.get("MAIL_LIMIT", "900")), 900)
+        # Reserve in the same write transaction as the limits. A timeout
+        # does not prove that SES rejected the message. Never refund or retry.
         if (db.execute("SELECT COUNT(*) FROM sent").fetchone()[0] >= quota or
-                db.execute("SELECT COUNT(*) FROM sent WHERE email=? AND at>?",(address,now-3600)).fetchone()[0] >= 5 or
-                db.execute("SELECT 1 FROM sent WHERE email=? AND at>?",(address,now-60)).fetchone()):
+                db.execute("SELECT COUNT(*) FROM sent WHERE at>?", (now - 86400,)).fetchone()[0] >= 500 or
+                db.execute("SELECT COUNT(*) FROM sent WHERE email=? AND at>?", (address, now - 3600)).fetchone()[0] >= 5 or
+                db.execute("SELECT 1 FROM sent WHERE email=? AND at>?", (address, now - 60)).fetchone()):
             raise Denied("发送次数已达限制，请稍后再试")
         db.execute("INSERT INTO sent VALUES (?,?)", (address,now))
     code = f"{secrets.randbelow(1000000):06}"

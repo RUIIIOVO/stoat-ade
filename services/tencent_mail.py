@@ -5,9 +5,10 @@ import re
 
 
 def configured():
-    return (all(os.environ.get(k) for k in ("SES_SECRET_ID", "SES_SECRET_KEY", "SES_FROM"))
-            and bool(re.fullmatch(r"[1-9][0-9]{0,9}", os.environ.get("SES_TEMPLATE_ID", "")))
-            and 0 < int(os.environ.get("MAIL_LIMIT", "0")) <= 900)
+    limit = os.environ.get("MAIL_LIMIT", "")
+    return (bool(re.fullmatch(r"[0-9]{1,3}", limit)) and 0 < int(limit) <= 900
+            and all(os.environ.get(k) for k in ("SES_SECRET_ID", "SES_SECRET_KEY", "SES_FROM"))
+            and bool(re.fullmatch(r"[1-9][0-9]{0,9}", os.environ.get("SES_TEMPLATE_ID", ""))))
 
 
 def deliver(recipient, code):

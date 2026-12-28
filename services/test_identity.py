@@ -23,6 +23,39 @@ class IdentityTests(unittest.TestCase):
     def approve(self, claim, verified=False):
         return auth.approve(secrets.token_hex(32), claim, verified)
 
+    @patch.dict(os.environ, {"MAIL_PROVIDER":"tencent", "MAIL_LIMIT":"1", "SES_SECRET_ID":"fixture",
+                             "SES_SECRET_KEY":"fixture", "SES_FROM":"no-reply@example.org", "SES_TEMPLATE_ID":"1"})
+    @patch.object(auth.tencent_mail, "deliver", side_effect=TimeoutError)
+    def test_mail_budget_reserves_before_delivery_even_on_timeout(self, deliver):
+        with self.assertRaises(TimeoutError):
+            auth.send_otp("first@example.org")
+        with self.assertRaises(auth.Denied):
+            auth.send_otp("other@example.org")
+        deliver.assert_called_once()
+
+    @patch.dict(os.environ, {"MAIL_PROVIDER":"tencent", "MAIL_LIMIT":"900", "SES_SECRET_ID":"fixture",
+                             "SES_SECRET_KEY":"fixture", "SES_FROM":"no-reply@example.org", "SES_TEMPLATE_ID":"1"})
+    @patch.object(auth.tencent_mail, "deliver")
+    def test_rolling_daily_mail_budget_and_per_address_limit(self, deliver):
+        now = int(time.time())
+        with auth.transaction() as db:
+            db.executemany("INSERT INTO sent VALUES (?, ?)", [("day", now)]*500)
+        with patch.object(auth.time, "time", return_value=now):
+            with self.assertRaises(auth.Denied):
+                auth.send_otp("first@example.org")
+        deliver.assert_not_called()
+        with patch.object(auth.time, "time", return_value=now+86401):
+            auth.send_otp("first@example.org")
+            with self.assertRaises(auth.Denied):
+                auth.send_otp("first@example.org")
+        deliver.assert_called_once()
+        with auth.transaction() as db:
+            db.executemany("INSERT INTO sent VALUES (?, ?)", [("old", now)]*399)
+        with patch.object(auth.time, "time", return_value=now + 2*86400):
+            with self.assertRaises(auth.Denied):
+                auth.send_otp("other@example.org")
+        deliver.assert_called_once()
+
     def test_same_email_cannot_silently_link_existing_account(self):
         user = self.approve(auth.Claim("Person@Example.com"), True)
         google = auth.propose("google", "g", "person@example.com", True)

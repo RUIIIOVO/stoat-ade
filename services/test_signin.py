@@ -86,6 +86,16 @@ class SigninTests(unittest.TestCase):
         self.assertEqual(self.headers["Content-Type"],"application/json")
         return json.loads(response)
 
+    def test_bilingual_login_status_and_no_third_party_page_requests(self):
+        for locale, notice in (("zh-CN", "Google 登录处于测试阶段"), ("en", "Google sign-in is in testing")):
+            status, page = self.request("GET", "/login?request=" + self.challenge, headers={"Accept-Language":locale})
+            self.assertEqual(status, 200)
+            self.assertIn(notice, page.decode())
+            self.assertEqual(self.headers["Content-Language"], locale)
+            self.assertIn("default-src 'none'", self.headers["Content-Security-Policy"])
+            self.assertNotRegex(page.decode(), r"(?i)<script|<img|https?://|<iframe")
+            self.assertEqual(self.headers["Cache-Control"], "no-store")
+
     def test_browser_to_device(self):
         self.assertEqual(self.exchange()[0],202)
         self.assertEqual(self.submit("/email", email="person@example.org")[0],200)

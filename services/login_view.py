@@ -77,6 +77,8 @@ class View:
             return self.error("unavailable")
         intro = self.t("同步偏好和快捷键。首次登录时自动创建账号。",
                        "Sync preferences and shortcuts. Your first sign-in creates an account.")
+        if "google" in enabled:
+            intro += self.t("Google 登录处于测试阶段。", " Google sign-in is in testing.")
         return self.render(self.t("登录 Stoat", "Sign in to Stoat"), f"<p>{intro}</p>" + body)
 
     def address(self, csrf, provider):
