@@ -6,6 +6,7 @@ mod discovery;
 mod editor;
 pub use editor::{Editor, editor};
 mod model;
+mod recovery;
 mod sessions;
 mod wire;
 
@@ -65,6 +66,10 @@ impl Client {
 
     pub fn list(&self) -> Result<Snapshot, String> {
         let _lock = configure::SWITCH.lock().unwrap();
+        self.list_locked()
+    }
+
+    fn list_locked(&self) -> Result<Snapshot, String> {
         let mut snapshot: Snapshot =
             decode(self.rpc("terminal.list", json!({"labels":labels()}))?)?;
         snapshot

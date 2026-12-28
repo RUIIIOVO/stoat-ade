@@ -41,21 +41,32 @@ fn input_clear(agent: &str, screen: &str) -> bool {
 }
 
 fn flags(t: &Terminal, model: &str, effort: &str) -> Result<Vec<String>, String> {
+    let history = t.transcript_path().filter(|p| {
+        p.symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+    });
+    launch_flags(t, model, effort, history.is_some())
+}
+
+// Recovery checks the exact same argv contract. A log file can appear after
+// launch, so it supplies the mode recorded in the candidate's actual argv.
+pub(super) fn launch_flags(
+    t: &Terminal,
+    model: &str,
+    effort: &str,
+    recorded: bool,
+) -> Result<Vec<String>, String> {
     let mut args = Vec::<String>::new();
     let log = t
         .labels
         .get("stoat-log")
         .filter(|v| uuid::Uuid::parse_str(v).is_ok())
         .ok_or("Unmanaged session")?;
-    let history = t.transcript_path().filter(|p| {
-        p.symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.len() > 0)
-    });
     match t.agent.as_deref() {
         Some("codex") => {
             args.extend(["-c".into(), super::sessions::CODEX_TITLE.into()]);
             if let Some(id) = &t.thread {
-                if history.is_some() {
+                if recorded {
                     args.extend(["resume".into(), id.clone()])
                 } else if t.argv.get(3).is_some_and(|s| s == "resume")
                     || t.status
@@ -69,14 +80,7 @@ fn flags(t: &Terminal, model: &str, effort: &str) -> Result<Vec<String>, String>
             }
         }
         Some("claude") => {
-            args.push(
-                if history.is_some() {
-                    "--resume"
-                } else {
-                    "--session-id"
-                }
-                .into(),
-            );
+            args.push(if recorded { "--resume" } else { "--session-id" }.into());
             args.push(log.clone());
         }
         Some("pi") => {
@@ -144,10 +148,16 @@ impl Client {
     }
 
     fn discard_candidate(&self, candidate: &Terminal, source: &Terminal) -> Result<(), String> {
-        let current: Terminal =
+        let mut current: Terminal =
             decode(self.rpc("terminal.get", json!({"terminal":candidate.address}))?)?;
-        if current.created_ms != candidate.created_ms
-            || current.labels.get("stoat-log") != source.labels.get("stoat-log")
+        current.normalize();
+        if current.address != candidate.address
+            || current.created_ms != candidate.created_ms
+            || current.argv != candidate.argv
+            || current.previous() != Some((source.address.clone(), source.created_ms))
+            || current.launch_id().is_none()
+            || current.launch_id() != source.launch_id()
+            || current.agent != source.agent
             || current.labels.get("stoat").map(String::as_str) != Some("pending")
         {
             return Err("Session changed during model selection".into());
@@ -155,18 +165,27 @@ impl Client {
         if current.state == "finished" {
             self.rpc("terminal.rm", json!({"terminal":candidate.address}))
                 .map(drop)
-        } else {
+        } else if current.state == "live" && current.reason.is_none() && !current.has_active_task()
+        {
             self.kill(&candidate.address)
+        } else {
+            Err("Session changed during model selection".into())
         }
     }
 
     fn idle_source(&self, t: &Terminal) -> Result<String, String> {
         let mut live: Terminal = decode(self.rpc("terminal.get", json!({"terminal":t.address}))?)?;
         self.normalize_and_pin(&mut live);
-        if live.created_ms != t.created_ms
+        if live.address != t.address
+            || live.created_ms != t.created_ms
             || live.state != "live"
+            || live.reason.is_some()
             || live.agent != t.agent
             || live.thread != t.thread
+            || live.labels.get("stoat-log") != t.labels.get("stoat-log")
+            || live.labels.get("stoat-agent") != t.labels.get("stoat-agent")
+            || live.labels.get("stoat").map(String::as_str) != Some("1")
+            || live.argv != t.argv
             || live.status.as_ref().is_some_and(|s| {
                 matches!(
                     s.state.as_str(),
@@ -190,7 +209,7 @@ impl Client {
         else {
             return Err("Unmanaged agent".into());
         };
-        if t.address.contains('/')
+        if t.launch_id().is_none()
             || model.is_empty()
             || [model, effort].iter().any(|s| {
                 s.starts_with('-')
@@ -212,6 +231,14 @@ impl Client {
         labels.insert("stoat".into(), "pending".into());
         labels.insert("stoat-model".into(), model.into());
         labels.insert("stoat-effort".into(), effort.into());
+        // Keep the original physical identity for clients upgrading from a
+        // store which has never seen the stable launch UUID.
+        let (address, created) = t
+            .origin()
+            .or_else(|| t.previous())
+            .unwrap_or_else(|| (t.address.clone(), t.created_ms));
+        labels.insert("stoat-origin".into(), address);
+        labels.insert("stoat-origin-ms".into(), created.to_string());
         labels.insert("stoat-previous".into(), t.address.clone());
         labels.insert("stoat-previous-ms".into(), t.created_ms.to_string());
         if !argv.iter().any(|s| s == "resume") {
@@ -220,25 +247,41 @@ impl Client {
         // A recorded thread is exclusively owned by one CLI. Never start the
         // successor while the original process still holds the writer lock.
         let _lock = SWITCH.lock().unwrap();
+        let _lease = self.switch_lease()?;
         if self.idle_source(t)? != screen {
             return Err("Session changed during model selection".into());
         }
+        recovery::CHECK_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
         let closed = self.rpc("terminal.kill", json!({"terminal":t.address}))?;
         if closed["state"] != "finished" {
             return Err("Could not switch the active process".into());
         }
+        // Core enforces uniqueness of names among live terminals. An RPC
+        // timeout can leave a started process even before its reply arrives.
+        let name = uuid::Uuid::new_v4().simple().to_string();
         let launch = |args: &[String],
                       labels: &std::collections::BTreeMap<String, String>|
          -> Result<Terminal, String> {
             decode(self.rpc(
                 "terminal.run",
                 json!({
-                    "argv":args,"cwd":t.cwd,"size":{"cols":t.cols.max(1),"rows":t.rows.max(1)},
+                    "name":name,"argv":args,"cwd":t.cwd,"size":{"cols":t.cols.max(1),"rows":t.rows.max(1)},
                     "keep":true,"no_parent":true,"no_notify":true,"labels":labels
                 }),
             )?)
         };
         let restore = || {
+            let live: Snapshot = decode(self.rpc(
+                "terminal.list",
+                json!({"labels":{"stoat-log":labels["stoat-log"]}}),
+            )?)?;
+            if live
+                .terminals
+                .iter()
+                .any(|term| !term.address.contains('/'))
+            {
+                return Err("Unconfirmed replacement is still running".into());
+            }
             let mut original = labels.clone();
             original.insert("stoat".into(), "1".into());
             for key in ["stoat-model", "stoat-effort"] {
@@ -274,7 +317,16 @@ impl Client {
                     break;
                 }
                 self.normalize_and_pin(&mut current);
-                if current.agent != t.agent {
+                if current.address != next.address
+                    || current.argv != argv
+                    || current.labels.get("stoat-log") != labels.get("stoat-log")
+                    || current.labels.get("stoat-agent") != labels.get("stoat-agent")
+                    || current.labels.get("stoat").map(String::as_str) != Some("pending")
+                    || current.previous() != Some((t.address.clone(), t.created_ms))
+                {
+                    return Err("Session changed during model selection".into());
+                }
+                if current.agent != t.agent || current.reason.is_some() {
                     ready = false;
                     continue;
                 }
@@ -336,13 +388,39 @@ impl Client {
 }
 
 impl Terminal {
+    /// Stoat creates a distinct UUID on every managed local launch. Only a
+    /// model switch copies it. Never infer continuity from the title or cwd.
+    pub fn launch_id(&self) -> Option<&str> {
+        if self.address.contains('/')
+            || self.is_shell()
+            || !matches!(self.agent.as_deref(), Some("codex" | "claude" | "pi"))
+            || self.labels.get("stoat-agent") != self.agent.as_ref()
+        {
+            return None;
+        }
+        let id = self.labels.get("stoat-log")?;
+        let uuid = uuid::Uuid::parse_str(id).ok()?;
+        (uuid.get_version_num() == 4 && uuid.hyphenated().to_string() == *id).then_some(id)
+    }
+
+    pub fn origin(&self) -> Option<(String, u64)> {
+        self.launch_id()?;
+        self.ancestor("stoat-origin", "stoat-origin-ms")
+    }
+
     pub fn previous(&self) -> Option<(String, u64)> {
+        self.launch_id()?;
+        self.ancestor("stoat-previous", "stoat-previous-ms")
+    }
+
+    fn ancestor(&self, key: &str, time_key: &str) -> Option<(String, u64)> {
         if self.address.contains('/') {
             return None;
         }
-        let name = self.labels.get("stoat-previous")?;
-        let time = self.labels.get("stoat-previous-ms")?.parse().ok()?;
-        (!name.contains('/') && time < self.created_ms).then(|| (name.clone(), time))
+        let name = self.labels.get(key)?;
+        let time = self.labels.get(time_key)?.parse().ok()?;
+        (!name.is_empty() && !name.contains('/') && time < self.created_ms)
+            .then(|| (name.clone(), time))
     }
 }
 
