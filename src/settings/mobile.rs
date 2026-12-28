@@ -1,5 +1,6 @@
 //! Desktop-side pairing. The UI never saves an invitation or device credential.
 //! A QR code only opens a request; the user must check the phone fingerprint.
+mod issue;
 mod relay;
 use super::{Dialog as SettingsDialog, Settings, controls::*};
 use crate::spacing as sp;
@@ -12,9 +13,11 @@ use egui::{
     Align2, Color32, ColorImage, Context, FontId, Rect, TextureHandle, TextureOptions, Ui, pos2,
     vec2,
 };
+use issue::{can_refresh_devices, error_text, problem};
 use qrcode::{Color, QrCode};
 pub(crate) use relay::RelayForm;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use stoat_link::{LinkPath, RelayNode, RelayState};
 
 pub(super) use crate::phone::AccessMode as Mode;
 
@@ -108,81 +111,29 @@ fn display_name(value: &str, s: &Settings) -> String {
     }
 }
 
-fn can_refresh_devices(error: &str) -> bool {
-    error.starts_with("Keychain ")
-        || matches!(
-            error,
-            "Login keychain unavailable"
-                | "Cannot access Stoat device files"
-                | "Cannot access the system credential store"
-                | "Credential store unavailable"
-                | "Another Stoat window is managing mobile access"
-        )
-}
-
-fn error_text<'a>(error: &'a str, s: &Settings) -> &'a str {
-    match error{
-        "Keychain access cancelled"=>return s.t("已取消钥匙串授权。重试时，请在系统提示中允许 Stoat 访问配对记录。","Keychain access was cancelled. Allow Stoat to access the pairing record when you retry."),
-        "Keychain authorization failed"=>return s.t("钥匙串未授权当前版本读取配对记录。请重试并在系统提示中允许访问。","Keychain did not authorize this build. Retry and allow access in the system prompt."),
-        "Keychain interaction required"=>return s.t("请解锁 Mac 并将 Stoat 切到前台，再重试钥匙串授权。","Unlock your Mac and bring Stoat to the foreground, then retry."),
-        "Login keychain unavailable"=>return s.t("登录钥匙串不可用。请在“钥匙串访问”中检查默认钥匙串。","Check your default login keychain in Keychain Access."),
-        "Keychain is read-only"=>return s.t("钥匙串为只读，无法保存设备授权。","Keychain is read-only. Device authorization could not be saved."),
-        "Keychain entitlement missing"=>return s.t("当前应用签名无法访问钥匙串，请使用正确签名的 Stoat。","This build lacks Keychain access. Use a signed build of Stoat."),
-        "Cannot access Stoat device files"=>return s.t("无法读写 ~/.stoat 下的设备文件。请检查目录权限。","Check file permissions for the device files in ~/.stoat."),
-        "Device record exceeds credential store limit"=>return s.t("设备记录过大，请移除不再使用的设备。","Device record too large. Remove unused devices."),
-        _=>{}
-    }
-    if !s.zh() {
-        return match error {
-            "Cannot access the system credential store" | "Credential store unavailable" => {
-                "Check access to your credential store and try again."
-            }
-            _ => error,
-        };
-    }
-    match error {
-        "Cannot read the private relay configuration" => {
-            "无法读取自建中继配置。请检查文件和访问权限。"
-        }
-        "invalid: invalid private relay configuration" => "请检查中继地址、访问令牌和证书。",
-        "expired: private relay credentials expired" => "中继令牌已过期，请更换令牌并更新有效期。",
-        "Import a relay configuration first" => "请填写中继地址和访问令牌。",
-        "Stop mobile access before changing relay" => "请先关闭手机连接，再更换中继。",
-        "Another Stoat window is managing mobile access" => "其他 Stoat 窗口正在管理手机连接。",
-        "Cannot access the system credential store" | "Credential store unavailable" => {
-            "无法访问系统凭据库。如果凭据库已锁定，请解锁后重试。"
-        }
-        "Invalid Stoat credential record" => "无法识别系统凭据库里的 Stoat 记录。",
-        "No private IPv4 network available" => {
-            "未检测到可用的局域网 IPv4 地址。请连接局域网后重试。"
-        }
-        "Cannot open the Stoat link on this network" | "Unable to bind the selected network" => {
-            "无法在当前网络开启手机连接。请检查网络后重试。"
-        }
-        "Revoke a device before adding another" | "Device limit reached" => {
-            "授权设备已达上限。请先撤销一台设备的授权。"
-        }
-        "Pairing request no longer active" | "Pairing request expired" => {
-            "配对请求已失效。请重新扫码。"
-        }
-        "Phone disconnected before approval" => "授权前手机已断开。请重新扫码。",
-        "Cannot reach relay. Try the local network instead." => "无法连接中继。请尝试局域网直连。",
-        "Unable to create invitation" => "无法生成配对码，请重试。",
-        "Turn on mobile access first" => "请先开启手机连接。",
-        "Mobile access unavailable" => "手机连接不可用。",
-        err if err.starts_with("Access blocked locally.") => {
-            "已在本机阻止此设备。请重试撤销授权，以更新系统凭据库。"
-        }
-        err if err.starts_with("Access ended,") => {
-            "设备已断开，撤销授权的结果未能保存。重启 Stoat 前请重试撤销。"
-        }
-        other => other,
+fn node_name(node: Option<RelayNode>, s: &Settings) -> &'static str {
+    match node {
+        Some(RelayNode::Us) => s.t("美国中继", "US relay"),
+        Some(RelayNode::Beijing) => s.t("北京中继", "Beijing relay"),
+        Some(RelayNode::Private) => s.t("自定义中继", "Custom relay"),
+        Some(RelayNode::Operator) => s.t("指定中继", "Operator relay"),
+        None => s.t("中继", "Relay"),
     }
 }
 
 fn device_status(device: &Device, s: &Settings) -> String {
     if device.online {
-        return s.t("在线", "Online").to_owned();
+        // Only the selected peer path says how this phone is connected.
+        let path = match device.link.path {
+            LinkPath::Direct => s.t("直连", "Direct"),
+            LinkPath::Relay => node_name(device.link.node, s),
+            LinkPath::Reconnecting => return s.t("重新连接中", "Reconnecting").into(),
+            _ => return s.t("已连接", "Connected").into(),
+        };
+        return match device.link.rtt_ms {
+            Some(ms) => format!("{path} · {ms} ms"),
+            None => path.to_owned(),
+        };
     }
     if device.last_seen == 0 {
         return s.t("离线", "Offline").to_owned();
@@ -273,6 +224,17 @@ fn device_row(ui: &mut Ui, device: &Device, s: &Settings, index: usize, view: &V
             p.muted
         },
     );
+    if device.online && device.link.rtt_ms.is_some() {
+        ui.interact(
+            status_text,
+            ui.id().with(("device-path", &device.id)),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(s.t(
+            "当前连接路径和到手机的往返延迟",
+            "Current path and round-trip time to this phone",
+        ));
+    }
     let bounds = Rect::from_min_max(
         r.min + vec2(32., 0.),
         pos2(status_text.left() - 12., r.bottom()),
@@ -282,54 +244,94 @@ fn device_row(ui: &mut Ui, device: &Device, s: &Settings, index: usize, view: &V
         ui,
         bounds,
         &display_name(&device.name, s),
-        &format!("{}  {fingerprint}", s.t("核对码", "Device ID")),
+        &format!("{}  {fingerprint}", s.t("配对核对码", "Pairing ID")),
     );
     clicked
 }
 
 fn internet_hint(s: &Settings) -> &'static str {
     if stoat_link::STOAT_RELAY.is_some() {
-        s.t("优先直连，必要时通过此版本指定的中继转发加密数据。中继可见设备标识、IP 地址和流量大小。","Connect directly when possible. The configured relay sees device IDs, IP addresses and traffic volume, not content.")
+        s.t("优先直连。此版本指定的中继可见设备公开标识、IP 地址和流量大小，无法读取加密内容。",
+            "Direct when possible. Configured relays can see public device IDs, IP addresses and traffic volume, but cannot read encrypted content.")
     } else {
-        s.t("无需登录。优先直连，必要时由美国节点转发端到端加密的数据。节点可见设备标识、IP 地址和流量大小。","No sign-in required. Direct when possible, otherwise via the US relay. It sees device IDs, IP addresses and traffic volume, not content.")
+        s.t(
+            "开启时会向美国节点登记设备公开标识。优先直连。中继可见 IP 地址和流量大小，无法读取加密内容。",
+            "Enabling this mode registers public device IDs with the US relay. Direct connections are preferred. The relay sees IP addresses and traffic volume, but cannot read encrypted content.",
+        )
     }
 }
 
-pub(super) fn show(ui: &mut Ui, app: &mut App) {
-    let s = &app.state.settings;
-    let p = palette(ui.ctx());
-    let view = app.phone.view();
-    let active = if view.custom {
+fn active_mode(view: &View) -> Mode {
+    if view.custom {
         Mode::Private
     } else if view.relay {
         Mode::Internet
     } else {
         Mode::Local
-    };
-    let state = &mut app.settings_ui;
-    if !state.mobile_initialized {
-        state.mobile_initialized = true;
-        state.mobile_setup = view.enabled;
-        state.relay = if view.enabled { active } else { Mode::Local };
     }
-    let access_failed = !view.enabled
-        && view
-            .error
-            .as_deref()
-            .is_some_and(|e| can_refresh_devices(e) || e == "Invalid Stoat credential record");
-    if access_failed && !view.busy {
-        state.mobile_setup = false;
+}
+
+fn mode_name(mode: Mode, s: &Settings) -> &'static str {
+    match mode {
+        Mode::Local => s.t("仅局域网", "LAN only"),
+        Mode::Internet => s.t("自动（允许跨网）", "Auto · Internet"),
+        Mode::Private => s.t("自定义中继", "Custom relay"),
     }
-    let mut enabled = state.mobile_setup || view.enabled;
-    let was = enabled;
-    let mut invite = false;
-    let mut apply = false;
-    let mut revoke = None;
-    let choices = [
-        (Mode::Local, s.t("仅局域网", "LAN only")),
-        (Mode::Internet, s.t("自动（允许跨网）", "Auto · Internet")),
-        (Mode::Private, s.t("自定义中继", "Custom relay")),
-    ];
+}
+
+fn access_detail(view: &View, s: &Settings) -> String {
+    if !view.enabled {
+        return s
+            .t(
+                "开启后，已授权的手机可重新连接",
+                "Paired phones can reconnect when enabled",
+            )
+            .into();
+    }
+    let lan = view.local_available;
+    match view.relay_status.state {
+        RelayState::Disabled => s
+            .t(
+                "仅允许同一局域网内的设备连接",
+                "Devices on this network only",
+            )
+            .into(),
+        RelayState::Ready => {
+            let relay = node_name(view.relay_status.node, s);
+            if s.zh() {
+                format!("{relay}已就绪")
+            } else {
+                format!("{relay} ready")
+            }
+        }
+        RelayState::Connecting if lan => s
+            .t(
+                "局域网可用，正在连接中继",
+                "LAN available · Connecting to relay",
+            )
+            .into(),
+        RelayState::Connecting => s.t("正在连接中继…", "Connecting to relay…").into(),
+        RelayState::Degraded if lan => s
+            .t(
+                "仅局域网可用，中继重连中",
+                "LAN only · Reconnecting to relay",
+            )
+            .into(),
+        RelayState::Degraded => s
+            .t("中继暂不可用，正在重连", "Relay unavailable · Reconnecting")
+            .into(),
+    }
+}
+
+fn can_pair(view: &View) -> bool {
+    view.enabled && (view.local_available || view.relay_status.state == RelayState::Ready)
+}
+
+// Read the requested mode independently from the active listener. Editing a
+// private profile or declining the privacy dialog never changes the switch.
+fn access_controls(ui: &mut Ui, view: &View, mode: &mut Mode, s: &Settings) -> bool {
+    let p = palette(ui.ctx());
+    let mut power = false;
     group(ui, s.t("远程访问", "Remote access"), |ui| {
         let label = s.t("允许手机连接", "Allow mobile access");
         let r = row(ui, label, true);
@@ -339,7 +341,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut App) {
                 egui::Spinner::new().size(18.).color(p.accent),
             );
         } else {
-            toggle(ui, r, "mobile-access", label, &mut enabled);
+            power = switch(ui, r, "mobile-access", label, view.enabled).clicked();
         }
         let r = row(ui, s.t("连接方式", "Connection"), false);
         ui.add_enabled_ui(!view.busy, |ui| {
@@ -347,219 +349,189 @@ pub(super) fn show(ui: &mut Ui, app: &mut App) {
                 ui,
                 right_box(r, 188.),
                 "mobile-mode",
-                &mut state.relay,
-                &choices,
+                mode,
+                &[Mode::Local, Mode::Internet, Mode::Private].map(|m| (m, mode_name(m, s))),
             )
         });
-        let hint=match state.relay {
-            Mode::Local=>s.t("手机和电脑连接同一局域网，数据直接在两台设备之间传输。","Connect both devices to the same local network. Traffic stays between them."),
-            Mode::Internet=>internet_hint(s),
-            Mode::Private=>s.t("使用自己的 Iroh 中继。电脑和手机需填写同一个中继地址，可分别使用不同的令牌。","Use your own Iroh relay. Enter the same address on both devices. Each device may use a separate token."),
+        let hint = match mode {
+            Mode::Local => s.t(
+                "手机和电脑需在同一局域网。扫码配对无需登录 Stoat 账号。",
+                "Use the same local network on both devices. No Stoat account is required.",
+            ),
+            Mode::Internet => internet_hint(s),
+            Mode::Private => s.t(
+                "仅通过指定的中继连接。两端使用同一地址，建议各用一个令牌。",
+                "Only this relay will be used. Use the same address and a separate token on each device.",
+            ),
         };
         paragraph(ui, hint, p.muted);
-        if !enabled && !view.busy && !access_failed && state.relay != Mode::Private {
-            ui.add_space(sp::CONTROL_GAP);
-            let action = row_rect(ui, sp::SETTINGS_ROW);
-            if button(
-                ui,
-                right_box(action, 176.),
-                "pair-now",
-                s.t("开启并配对手机", "Enable and pair"),
-                true,
-            )
-            .clicked()
-            {
-                enabled = true;
-                invite = true;
-            }
-        }
         ui.add_space(sp::SETTINGS_INSET);
     });
-    if enabled != was {
-        if !enabled {
-            state.mobile_setup = false;
-            app.phone.stop();
-            state.manage_devices = false;
-        } else if state.relay == Mode::Internet {
-            state.dialog = Some(SettingsDialog::Mobile(Dialog::Relay {
-                mode: Mode::Internet,
-                custom_host: None,
-                pair: invite,
-            }));
+    power
+}
+
+fn access_action(ui: &mut Ui, view: &View, changed: bool, s: &Settings) -> bool {
+    let p = palette(ui.ctx());
+    let mut clicked = false;
+    card(ui, |ui| {
+        let r = row_rect(ui, sp::SETTINGS_ROW + sp::ITEM_GAP);
+        let action = right_box(r, if view.enabled { 152. } else { 168. });
+        let area = Rect::from_min_max(r.min, pos2(action.left() - sp::ITEM_GAP, r.bottom()));
+        if view.busy {
+            text(
+                ui,
+                r.left_center(),
+                Align2::LEFT_CENTER,
+                s.t("正在更新连接状态…", "Updating mobile access…"),
+                14.,
+                p.muted,
+            );
+            return;
+        }
+        let title = if view.enabled {
+            format!(
+                "{} · {}",
+                s.t("当前", "Active"),
+                mode_name(active_mode(view), s)
+            )
         } else {
-            state.mobile_setup = true;
-            if state.relay == Mode::Local {
-                app.phone.start(false);
-                if invite {
-                    state.dialog =
-                        Some(SettingsDialog::Mobile(Dialog::Pair(Invitation::default())));
-                }
-            }
+            s.t("手机连接已关闭", "Mobile access is off").into()
+        };
+        let detail = access_detail(view, s);
+        let dot = area.left_center() + vec2(4., 0.);
+        let color = if !view.enabled {
+            p.subtle
+        } else if view.relay_status.state == RelayState::Degraded || !can_pair(view) {
+            p.waiting
+        } else {
+            p.positive
+        };
+        ui.painter().circle_filled(dot, 4., color);
+        title_detail(
+            ui,
+            Rect::from_min_max(area.min + vec2(sp::BLOCK_GAP, 0.), area.max),
+            &title,
+            &detail,
+        );
+        let (id, label) = if !view.enabled {
+            ("pair-now", s.t("开启并配对手机", "Enable and pair"))
+        } else if changed {
+            ("apply-mode", s.t("应用并连接", "Apply & connect"))
+        } else if can_pair(view) {
+            ("mobile-code", s.t("显示配对码", "Show code"))
+        } else {
+            text(
+                ui,
+                action.center(),
+                Align2::CENTER_CENTER,
+                s.t("等待网络", "Waiting for network"),
+                13.,
+                p.muted,
+            );
+            return;
+        };
+        clicked = button(ui, action, id, label, true).clicked();
+    });
+    clicked
+}
+
+fn start(app: &mut App, mode: Mode, pair: bool, switching: bool) {
+    if mode == Mode::Local && !switching {
+        app.phone.start(false);
+        if pair {
+            app.settings_ui.dialog =
+                Some(SettingsDialog::Mobile(Dialog::Pair(Invitation::default())));
         }
         return;
     }
-    if enabled {
-        if state.relay == Mode::Private {
-            let clear = ui
-                .add_enabled_ui(!view.busy, |ui| {
-                    relay::editor(ui, &mut app.phone.form, s, !view.custom)
-                })
-                .inner;
-            if clear {
-                app.phone.clear_relay();
+    let custom_host = if mode == Mode::Private {
+        match app.phone.form.validated(&app.state.settings) {
+            Ok((url, _)) => Some(url),
+            Err(e) => {
+                app.phone.form.error = Some(e);
                 return;
             }
         }
-        let pending = !view.enabled
-            || state.relay != active
-            || (active == Mode::Private && app.phone.form.dirty);
-        card(ui, |ui| {
-            let r = row_rect(ui, sp::SETTINGS_ROW);
-            let status = if view.enabled {
-                format!("{} · {}", s.t("当前", "Active"), choices[active as usize].1)
-            } else {
-                s.t("尚未连接", "Not connected").to_owned()
-            };
-            let action = right_box(r, 152.);
-            title_detail(
-                ui,
-                Rect::from_min_max(r.min, pos2(action.left() - 8., r.bottom())),
-                &status,
-                "",
-            );
-            if view.busy {
-                return;
-            }
-            if pending {
-                apply = button(
-                    ui,
-                    action,
-                    "apply-mode",
-                    s.t("应用并连接", "Apply & connect"),
-                    true,
-                )
-                .clicked();
-            } else {
-                invite = button(
-                    ui,
-                    action,
-                    "mobile-code",
-                    s.t("显示配对码", "Show code"),
-                    false,
-                )
-                .clicked();
-            }
-        });
+    } else {
+        None
+    };
+    app.settings_ui.dialog = Some(SettingsDialog::Mobile(Dialog::Relay {
+        mode,
+        pair,
+        custom_host,
+    }));
+}
+
+pub(super) fn show(ui: &mut Ui, app: &mut App) {
+    let s = &app.state.settings;
+    let view = app.phone.settings_view(ui.ctx());
+    let state = &mut app.settings_ui;
+    let active = active_mode(&view);
+    let mut selected = state.relay.or(view.failed_start).unwrap_or(active);
+    let prior = selected;
+    let power = access_controls(ui, &view, &mut selected, s);
+    state.relay = Some(selected);
+    if power && view.enabled {
+        state.manage_devices = false;
+        app.phone.stop();
+        return;
     }
-    if let Some(error) = &view.error {
-        let retry_load = !view.enabled && can_refresh_devices(error) && view.failed_start.is_none();
-        let retry_revoke = view.unsaved_revocations.first();
-        let retry_start = view.failed_start.filter(|_| access_failed);
-        let mut retry = false;
-        card(ui, |ui| {
-            ui.add_space(sp::ITEM_GAP);
-            let r = row_rect(ui, 32.);
-            let title = if retry_revoke.is_some() {
-                s.t("设备授权未保存", "Device changes not saved")
-            } else if view.failed_start.is_some() {
-                s.t("手机连接未开启", "Mobile access is off")
-            } else if retry_load {
-                s.t("无法读取授权设备", "Could not load devices")
-            } else {
-                s.t("手机连接遇到问题", "Mobile access issue")
-            };
-            icon(
-                ui.painter(),
-                r.left_center() + vec2(10., 0.),
-                "circle-alert",
-                18.,
-                p.negative,
-            );
-            text(
-                ui,
-                r.left_center() + vec2(28., 0.),
-                Align2::LEFT_CENTER,
-                title,
-                14.,
-                p.ink,
-            );
-            if retry_start.is_some() || retry_load || retry_revoke.is_some() {
-                let label = if retry_revoke.is_some() {
-                    s.t("重试撤销", "Retry revoke")
-                } else if retry_start.is_some() {
-                    s.t("重新开启", "Try again")
-                } else {
-                    s.t("重新读取", "Reload")
-                };
-                retry = ui
-                    .add_enabled_ui(!view.busy, |ui| {
-                        button(ui, right_box(r, 112.), "retry-phone", label, false)
-                    })
-                    .inner
-                    .clicked();
-            } else if icon_button(
-                ui,
-                right_box(r, 32.),
-                "dismiss-phone-error",
-                "x",
-                s.t("忽略提示", "Dismiss"),
-                !view.busy,
-            )
-            .clicked()
-            {
-                app.phone.clear_error();
-            }
-            ui.add_space(sp::DETAIL_GAP);
-            ui.horizontal_top(|ui| {
-                ui.add_space(sp::TREE_ICON);
-                ui.vertical(|ui| {
-                    if s.zh()
-                        && let Some(code) = error.strip_prefix("Keychain error ")
-                    {
-                        paragraph(
-                            ui,
-                            &format!(
-                                "钥匙串访问失败 {code}。请检查登录钥匙串和 Stoat 的访问权限。"
-                            ),
-                            p.muted,
-                        );
-                    } else {
-                        paragraph(ui, error_text(error, s), p.muted);
-                    }
-                });
-            });
-            ui.add_space(sp::SETTINGS_INSET);
-        });
-        if retry {
-            if let Some(id) = retry_revoke {
-                app.phone.revoke(id);
-            } else if let Some(mode) = retry_start {
-                state.relay = mode;
-                state.mobile_setup = true;
-                if mode == Mode::Private {
-                    if let Ok((_, config)) = app.phone.form.validated(s) {
-                        app.phone.start_custom(config);
-                    } else {
-                        app.phone.clear_error();
-                    }
-                } else {
-                    app.phone.start(mode == Mode::Internet);
-                }
-            } else {
-                app.phone.load_devices();
-            }
-        }
-        if access_failed && retry_revoke.is_none() {
+    if selected != prior && view.failed_start.is_some() {
+        app.phone.clear_error();
+    }
+    if selected == Mode::Private {
+        let clear = ui
+            .add_enabled_ui(!view.busy, |ui| {
+                relay::editor(ui, &mut app.phone.form, s, !view.enabled || !view.custom)
+            })
+            .inner;
+        if clear {
+            app.phone.clear_relay();
             return;
         }
     }
-    if !enabled && view.unsaved_revocations.is_empty() {
+    let changed = selected != active || (active == Mode::Private && app.phone.form.dirty);
+    let requested = access_action(ui, &view, changed, s);
+    if power || requested {
+        if view.enabled && !changed {
+            state.dialog = Some(SettingsDialog::Mobile(Dialog::Pair(Invitation::default())));
+        } else {
+            start(app, selected, requested && !view.enabled, view.enabled);
+        }
+        return;
+    }
+    if let Some(error) = &view.error {
+        if problem(ui, s, &view, &app.phone, error) {
+            start(app, selected, false, view.enabled);
+            return;
+        }
+    } else if view.relay_expired
+        && selected == Mode::Private
+        && !app.phone.form.dirty
+        && app.phone.form.error.is_none()
+    {
+        let p = palette(ui.ctx());
+        card(ui, |ui| {
+            ui.add_space(sp::ITEM_GAP);
+            paragraph(
+                ui,
+                error_text("expired: private relay credentials expired", s),
+                p.negative,
+            );
+            ui.add_space(sp::ITEM_GAP);
+        });
+    }
+    if !view.enabled && view.unsaved_revocations.is_empty() {
         let title = if state.manage_devices {
             s.t("收起授权管理", "Hide device access")
         } else {
             s.t("管理设备授权", "Manage device access")
         };
-        if ui.link(title).clicked() {
+        if ui
+            .add_enabled_ui(!view.busy, |ui| ui.link(title))
+            .inner
+            .clicked()
+        {
             state.manage_devices = !state.manage_devices;
             if state.manage_devices {
                 app.phone.load_devices();
@@ -570,62 +542,41 @@ pub(super) fn show(ui: &mut Ui, app: &mut App) {
         }
         ui.add_space(sp::BLOCK_GAP);
     }
+    let mut revoke = None;
     group(ui, s.t("已授权的设备", "Authorized devices"), |ui| {
         if view.devices.is_empty() {
             let r = row_rect(ui, sp::SETTINGS_ROW);
+            let label = if view.busy {
+                s.t("正在读取设备…", "Loading devices…")
+            } else if view.error.as_deref().is_some_and(can_refresh_devices) {
+                s.t("未能读取授权设备", "Unable to load devices")
+            } else {
+                s.t("暂无已授权的设备", "No authorized devices")
+            };
             text(
                 ui,
                 r.left_center(),
                 Align2::LEFT_CENTER,
-                if view.busy {
-                    s.t("正在读取设备…", "Loading devices…")
-                } else if view.error.as_deref().is_some_and(|e| {
-                    can_refresh_devices(e) || e == "Invalid Stoat credential record"
-                }) {
-                    s.t("未能读取授权设备。", "Unable to load devices.")
-                } else {
-                    s.t("暂无已授权的设备", "No authorized devices")
-                },
+                label,
                 14.,
-                p.muted,
+                palette(ui.ctx()).muted,
             );
         }
         for (i, device) in view.devices.iter().enumerate() {
             if device_row(ui, device, s, i, &view) {
                 if view.unsaved_revocations.contains(&device.id) {
-                    app.phone.clear_error();
                     app.phone.revoke(&device.id);
-                    continue;
+                } else {
+                    revoke = Some(Dialog::Revoke {
+                        id: device.id.clone(),
+                        name: display_name(&device.name, s),
+                    });
                 }
-                revoke = Some(Dialog::Revoke {
-                    id: device.id.clone(),
-                    name: display_name(&device.name, s),
-                });
             }
         }
     });
     if let Some(d) = revoke {
-        app.settings_ui.dialog = Some(SettingsDialog::Mobile(d));
-    } else if apply {
-        let mode = app.settings_ui.relay;
-        let custom_host = if mode == Mode::Private {
-            match app.phone.form.validated(s) {
-                Ok((url, _)) => Some(url),
-                Err(e) => {
-                    app.phone.form.error = Some(e);
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        app.settings_ui.dialog = Some(SettingsDialog::Mobile(Dialog::Relay {
-            mode,
-            custom_host,
-            pair: false,
-        }));
-    } else if invite {
-        app.settings_ui.dialog = Some(SettingsDialog::Mobile(Dialog::Pair(Invitation::default())));
+        state.dialog = Some(SettingsDialog::Mobile(d));
     }
 }
 
@@ -643,38 +594,71 @@ pub(super) fn dialog(ctx: &Context, app: &mut App, dialog: &mut Dialog) -> bool 
             let done = modal(
                 ctx,
                 "mobile-relay",
-                s.t("应用连接方式？", "Apply connection method?"),
+                match mode {
+                    Mode::Internet => s.t("允许跨网连接？", "Allow internet access?"),
+                    Mode::Private => s.t("使用自定义中继？", "Use this custom relay?"),
+                    Mode::Local => s.t("切换为仅局域网？", "Switch to LAN only?"),
+                },
                 close,
                 |ui| {
-                    if let Some(host) = custom_host {
-                        paragraph(ui, host, palette(ctx).accent);
-                        ui.add_space(sp::ITEM_GAP);
-                        paragraph(ui,s.t("请确认你信任这个中继。中继无法读取加密内容，但可见 IP 地址和流量大小。","Confirm you trust this relay. It cannot read encrypted content but sees IP addresses and traffic volume."),palette(ctx).ink);
-                    } else if *mode == Mode::Internet {
-                        paragraph(ui, internet_hint(s), palette(ctx).ink);
-                    }
-                    if phone.view().enabled {
-                        ui.add_space(sp::CONTROL_GAP);
-                        paragraph(ui,s.t("切换会断开当前连接。手机使用新方式时可能需要重新配对。","Changing methods disconnects current devices. You may need to pair again."),palette(ctx).muted);
-                    }
-                    let result = actions(ui, s.t("取消", "Cancel"), s.t("连接", "Connect"));
+                    egui::ScrollArea::vertical()
+                        .max_height((ctx.content_rect().height() - 176.).max(100.))
+                        .show(ui, |ui| {
+                            if let Some(host) = custom_host {
+                                paragraph(ui, host, palette(ctx).accent);
+                                ui.add_space(sp::ITEM_GAP);
+                                let note = s.t(
+                                    "请确认你信任这个中继。两端只通过该节点连接。节点可见设备公开标识、IP 地址和流量大小，无法读取加密内容。",
+                                    "Only use a relay you trust. All traffic will pass through this node. It sees public device IDs, IP addresses and traffic volume, but cannot read encrypted content.",
+                                );
+                                paragraph(ui, note, palette(ctx).ink);
+                            } else if *mode == Mode::Internet {
+                                paragraph(ui, internet_hint(s), palette(ctx).ink);
+                            }
+                            if phone.view().enabled {
+                                ui.add_space(sp::CONTROL_GAP);
+                                let note = s.t(
+                                    "切换会断开当前连接。手机使用新方式时可能需要重新配对。",
+                                    "Changing methods disconnects current devices. You may need to pair again.",
+                                );
+                                paragraph(ui, note, palette(ctx).muted);
+                            }
+                        });
+                    let confirm = if *pair {
+                        s.t("开启并配对手机", "Enable and pair")
+                    } else {
+                        s.t("连接", "Connect")
+                    };
+                    let result = actions(ui, s.t("取消", "Cancel"), confirm);
                     allow = result == Some(true);
                     result.is_some()
                 },
             );
             if allow {
                 if *mode == Mode::Private {
-                    if let Ok((_, config)) = phone.form.validated(s) {
-                        phone.start_custom(config);
-                        app.phone.form.dirty = false;
+                    match phone.form.validated(s) {
+                        Ok((url, config)) if custom_host.as_ref() == Some(&url) => {
+                            phone.start_custom(config);
+                            app.phone.form.dirty = false;
+                        }
+                        Ok(_) => {
+                            app.phone.form.error = Some(s.t(
+                                "中继地址已更改，请重新核对。",
+                                "The relay URL changed. Check the address again.",
+                            ));
+                            return true;
+                        }
+                        Err(error) => {
+                            app.phone.form.error = Some(error);
+                            return true;
+                        }
                     }
                 } else {
-                    app.settings_ui.mobile_setup = true;
                     phone.start(*mode == Mode::Internet);
-                    if *pair {
-                        app.settings_ui.dialog =
-                            Some(SettingsDialog::Mobile(Dialog::Pair(Invitation::default())));
-                    }
+                }
+                if *pair {
+                    app.settings_ui.dialog =
+                        Some(SettingsDialog::Mobile(Dialog::Pair(Invitation::default())));
                 }
             }
             done
@@ -693,8 +677,8 @@ pub(super) fn dialog(ctx: &Context, app: &mut App, dialog: &mut Dialog) -> bool 
                     paragraph(
                         ui,
                         s.t(
-                            "设备会断开连接。再次使用时需要重新扫码配对。",
-                            "This device will disconnect and will need to pair again.",
+                            "这台手机会立即断开，再次连接需要重新配对。电脑上的任务会继续运行。如使用自定义中继，请另行停用这台设备的令牌。",
+                            "This phone will disconnect and must pair again. Tasks will keep running. If you use a custom relay, revoke this device’s relay token separately.",
                         ),
                         palette(ctx).muted,
                     );
@@ -713,9 +697,14 @@ pub(super) fn dialog(ctx: &Context, app: &mut App, dialog: &mut Dialog) -> bool 
 
 fn pairing(ctx: &Context, s: &Settings, phone: &Phone, state: &mut Invitation) -> bool {
     let v = phone.view();
+    if !v.enabled && !v.busy {
+        // Show the startup error next to its retry action on the settings page.
+        ctx.request_repaint();
+        return true;
+    }
     let mut accept = false;
     let title = if v.pending.is_some() {
-        s.t("确认设备", "Check this device")
+        s.t("手机配对核对码", "Phone pairing code")
     } else {
         s.t("手机配对", "Pair phone")
     };
@@ -737,7 +726,18 @@ fn pairing(ctx: &Context, s: &Settings, phone: &Phone, state: &mut Invitation) -
                 24.,
                 p.accent,
             );
-            let bounds = Rect::from_min_max(header.min + vec2(40., 0.), header.max);
+            let timer = text(
+                ui,
+                header.right_center(),
+                Align2::RIGHT_CENTER,
+                &remaining(&v),
+                14.,
+                p.muted,
+            );
+            let bounds = Rect::from_min_max(
+                header.min + vec2(40., 0.),
+                pos2(timer.left() - sp::ITEM_GAP, header.bottom()),
+            );
             title_detail(ui, bounds, &display_name(&device.name, s), "");
             let code = row_rect(ui, sp::SETTINGS_ROW);
             ui.painter().rect_filled(code, 12, p.soft);
@@ -749,37 +749,27 @@ fn pairing(ctx: &Context, s: &Settings, phone: &Phone, state: &mut Invitation) -
                 p.ink,
             );
             ui.add_space(sp::ITEM_GAP);
-            let details=s.t(
-                "请确认这 8 位字符与手机上显示的一致。授权后，这台设备可以查看并操作所有 Stoat 终端。",
-                "Match these 8 characters on your phone. Once authorized, this device can view and control all Stoat terminals.",
+            let details = s.t(
+                "请核对手机上的 8 位字符。授权后，这台手机可查看和操作本机及已连接 SSH 主机上的所有 Stoat 终端。",
+                "Match these 8 characters on the phone. It will be able to view and control all Stoat terminals on this computer and its connected SSH hosts.",
             );
             paragraph(ui, details, p.ink);
             let result = actions(ui, s.t("拒绝", "Deny"), s.t("授权", "Allow"));
             accept = result == Some(true);
             result.is_some()
-        } else if let Some(error) = &v.error {
+        } else if let Some(error) = &v.error
+            && !v.busy
+        {
+            state.image = None;
             paragraph(ui, error_text(error, s), palette(ctx).negative);
-            if v.enabled && !v.busy {
-                match actions(ui, s.t("取消", "Cancel"), s.t("重试", "Retry")) {
-                    Some(true) => {
-                        phone.clear_error();
-                        *state = Invitation::default();
-                        false
-                    }
-                    Some(false) => true,
-                    None => false,
+            match actions(ui, s.t("取消", "Cancel"), s.t("重试", "Retry")) {
+                Some(true) => {
+                    phone.clear_error();
+                    *state = Invitation::default();
+                    false
                 }
-            } else {
-                ui.add_space(sp::FIELD_GAP);
-                let row = row_rect(ui, 32.);
-                button(
-                    ui,
-                    right_box(row, 88.),
-                    "dismiss-mobile",
-                    s.t("关闭", "Close"),
-                    false,
-                )
-                .clicked()
+                Some(false) => true,
+                None => false,
             }
         } else if state.observed {
             paragraph(
@@ -813,21 +803,17 @@ fn pairing(ctx: &Context, s: &Settings, phone: &Phone, state: &mut Invitation) -
     done
 }
 
+fn remaining(v: &View) -> String {
+    format!("{:02}:{:02}", v.expires_in / 60, v.expires_in % 60)
+}
+
 fn show_code(ui: &mut Ui, s: &Settings, phone: &Phone, state: &mut Invitation, v: &View) -> bool {
     let p = palette(ui.ctx());
     let Some(code) = v.code.as_deref().filter(|_| v.expires_in > 0) else {
         state.image = None;
-        if !state.requested && !state.shown && v.enabled && !v.busy {
+        if !state.requested && !state.shown && can_pair(v) && !v.busy {
             state.requested = true;
             phone.invite();
-        }
-        if state.requested && !v.busy && !v.enabled {
-            paragraph(
-                ui,
-                s.t("手机连接已关闭。", "Mobile access is off."),
-                p.muted,
-            );
-            return true;
         }
         if !v.busy && state.shown {
             paragraph(ui, s.t("配对码已过期。", "The code expired."), p.muted);
@@ -864,6 +850,9 @@ fn show_code(ui: &mut Ui, s: &Settings, phone: &Phone, state: &mut Invitation, v
             Rect::from_center_size(rect.center(), vec2(24., 24.)),
             egui::Spinner::new().color(p.accent),
         );
+        if v.enabled && !can_pair(v) {
+            paragraph(ui, &access_detail(v, s), p.muted);
+        }
         return false;
     };
     state.shown = true;
@@ -884,7 +873,7 @@ fn show_code(ui: &mut Ui, s: &Settings, phone: &Phone, state: &mut Invitation, v
         );
     }
     ui.add_space(sp::ITEM_GAP);
-    let timer = format!("{:02}:{:02}", v.expires_in / 60, v.expires_in % 60);
+    let timer = remaining(v);
     let label = if s.zh() {
         format!("用 Stoat 手机端扫码 · {timer}")
     } else {
@@ -897,6 +886,18 @@ fn show_code(ui: &mut Ui, s: &Settings, phone: &Phone, state: &mut Invitation, v
         Align2::CENTER_CENTER,
         &label,
         14.,
+        p.muted,
+    );
+    let warning = row_rect(ui, 20.);
+    text(
+        ui,
+        warning.center(),
+        Align2::CENTER_CENTER,
+        s.t(
+            "仅供本人扫码，请勿公开或转发。",
+            "Keep this one-time pairing code private.",
+        ),
+        12.,
         p.muted,
     );
     let copy = if state.copied {
@@ -916,52 +917,4 @@ fn show_code(ui: &mut Ui, s: &Settings, phone: &Phone, state: &mut Invitation, v
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn locked_keychain_retries_loading_without_enabling_a_listener() {
-        use super::super::Language;
-        let locked = "Cannot access the system credential store";
-        let mut s = Settings {
-            language: Language::Chinese,
-            ..Settings::default()
-        };
-        assert!(error_text(locked, &s).contains("解锁后重试"));
-        s.language = Language::English;
-        assert!(error_text(locked, &s).contains("try again"));
-        assert!(can_refresh_devices(locked));
-        assert!(!can_refresh_devices(
-            "Cannot read the private relay configuration"
-        ));
-        assert!(!can_refresh_devices(
-            "expired: private relay credentials expired"
-        ));
-    }
-
-    #[test]
-    fn scanner_decodes_rendered_modules_at_desktop_scales() {
-        let code = format!("stoat://pair/v1/{}", "XA12z_aBw-3Q5".repeat(21));
-        let matrix = qr_image(&code).unwrap();
-        let n = matrix.width();
-        for scale in [2, 3, 5] {
-            let mut reader =
-                rqrr::PreparedImage::prepare_from_greyscale(n * scale, n * scale, |x, y| {
-                    matrix[(x / scale, y / scale)].r()
-                });
-            let grids = reader.detect_grids();
-            assert_eq!(grids.len(), 1);
-            assert_eq!(grids[0].decode().unwrap().1, code);
-        }
-    }
-
-    #[test]
-    fn device_identity_is_not_derived_from_its_display_name() {
-        assert_eq!(suffix("1234567890ABCD"), "7890abcd");
-        let s = Settings::default();
-        assert_eq!(
-            display_name("Laptop\n\u{202e}phone\u{2069}", &s),
-            "Laptopphone"
-        );
-    }
-}
+mod tests;

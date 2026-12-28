@@ -180,7 +180,18 @@ impl Handset {
         self.until(d, "verification", |v| {
             v["verification"].as_str().is_some_and(|s| s.len() == 8)
         });
-        let pending = d.app.phone.view().pending.unwrap();
+        d.position(&["手机配对核对码", "Phone pairing code"]);
+        let view = d.app.phone.view();
+        assert!(view.code.is_none());
+        assert!((1..=120).contains(&view.expires_in));
+        assert!(
+            d.frame
+                .shapes
+                .iter()
+                .any(|item| matches!(&item.shape, Shape::Text(t) if
+            t.galley.text().len() == 5 && t.galley.text().as_bytes()[2] == b':'))
+        );
+        let pending = view.pending.unwrap();
         assert!(
             pending
                 .id
@@ -230,6 +241,13 @@ fn desktop_approval_reconnect_and_revocation() {
     let accepted = desktop.code();
     assert!(denied != accepted);
     first.authorize(&mut desktop, &accepted, true);
+    desktop.until(|a| {
+        a.phone
+            .view()
+            .devices
+            .iter()
+            .any(|device| device.online && device.link.path == stoat_link::LinkPath::Direct)
+    });
     first.screen(&mut desktop, "from-desktop-405");
     let mut second = Handset::new(dir.join("two"), "Phone B");
     second.call(json!({"op":"pair","code":accepted}));
@@ -664,4 +682,44 @@ while True:
     d.app.phone.stop();
     d.until(|a| !a.phone.view().enabled);
     fs::remove_file(fake).unwrap();
+}
+
+#[test]
+#[ignore = "requires a fresh isolated sqa-phone-* workspace with STOAT_LINK_LOOPBACK=1"]
+fn desktop_access_requires_explicit_selection() {
+    let _lease = EXCLUSIVE.lock().unwrap();
+    let _dir = environment();
+    let mut d = Desktop::new();
+    d.app.action("mobile");
+    d.click(&["管理设备授权", "Manage device access"]);
+    d.until(|a| !a.phone.view().busy);
+    assert!(!d.app.phone.view().enabled);
+    d.click(&["仅局域网", "LAN only"]);
+    d.click(&["自动（允许跨网）", "Auto · Internet"]);
+    d.click(&["允许手机连接", "Allow mobile access"]);
+    d.position(&["允许跨网连接？", "Allow internet access?"]);
+    assert!(!d.app.phone.view().enabled);
+    d.click(&["取消", "Cancel"]);
+    assert!(!d.app.phone.view().enabled);
+    d.click(&["自动（允许跨网）", "Auto · Internet"]);
+    d.click(&["自定义中继", "Custom relay"]);
+    d.position(&["访问令牌", "Access token"]);
+    d.click(&["允许手机连接", "Allow mobile access"]);
+    d.position(&[
+        "请填写中继地址和访问令牌。",
+        "Enter the relay URL and token.",
+    ]);
+    assert!(!d.app.phone.view().enabled);
+    d.click(&["自定义中继", "Custom relay"]);
+    d.click(&["仅局域网", "LAN only"]);
+    d.click(&["开启并配对手机", "Enable and pair"]);
+    d.until(|a| a.phone.view().code.is_some());
+    let view = d.app.phone.view();
+    assert!(view.enabled && view.local_available && !view.relay);
+    let code = view.code.unwrap();
+    d.click(&["取消", "Cancel"]);
+    d.until(|a| a.phone.view().code.is_none() && !a.phone.view().busy);
+    assert!(stoat_link::Client::pair(&code, "Phone").is_err());
+    d.click(&["允许手机连接", "Allow mobile access"]);
+    d.until(|a| !a.phone.view().enabled);
 }

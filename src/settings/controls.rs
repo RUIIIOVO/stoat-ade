@@ -57,8 +57,13 @@ pub(super) fn left_box(row: Rect, width: f32) -> Rect {
 }
 
 pub(super) fn hit(ui: &Ui, rect: Rect, id: impl Hash, label: &str) -> Response {
-    let resp = ui.interact(rect, ui.make_persistent_id(id), Sense::click());
+    let resp = clickable(ui, rect, id);
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+    resp
+}
+
+fn clickable(ui: &Ui, rect: Rect, id: impl Hash) -> Response {
+    let resp = ui.interact(rect, ui.make_persistent_id(id), Sense::click());
     // Each control owns its focus fill. A second, expanded stroke would
     // cross the row boundary and get clipped by the scrolling container.
     if resp.gained_focus() && !ui.clip_rect().contains_rect(rect) {
@@ -560,16 +565,25 @@ pub(crate) fn choose<T: Copy + PartialEq>(
 }
 
 pub(super) fn toggle(ui: &mut Ui, row: Rect, id: &str, label: &str, value: &mut bool) {
+    if switch(ui, row, id, label, *value).clicked() {
+        *value = !*value;
+        ui.ctx().request_repaint();
+    }
+}
+
+// Synchronous preferences and asynchronous access requests share the same
+// switch. The owner decides when the checked state actually changes.
+pub(super) fn switch(ui: &mut Ui, row: Rect, id: &str, label: &str, checked: bool) -> Response {
     let p = palette(ui.ctx());
     let hitbox = right_box(row, 40.);
-    let resp = hit(ui, row.shrink2(vec2(0., sp::DETAIL_GAP)), id, label);
-    if resp.clicked() {
-        *value = !*value;
-    }
+    let resp = clickable(ui, row.shrink2(vec2(0., sp::DETAIL_GAP)), id);
+    resp.widget_info(|| {
+        WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), checked, label)
+    });
     let switch = hitbox.shrink2(vec2(0., 4.));
     let amount = ui
         .ctx()
-        .animate_bool_with_time(resp.id.with("on"), *value, 0.14);
+        .animate_bool_with_time(resp.id.with("on"), checked, 0.14);
     let color = p
         .muted
         .gamma_multiply(0.4)
@@ -578,6 +592,7 @@ pub(super) fn toggle(ui: &mut Ui, row: Rect, id: &str, label: &str, value: &mut 
     ui.painter().rect_filled(switch, 12, color);
     ui.painter()
         .circle_filled(switch.center() + vec2(16. * amount - 8., 0.), 8., p.canvas);
+    resp
 }
 
 pub(super) fn stepper(

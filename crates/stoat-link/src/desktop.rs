@@ -55,6 +55,9 @@ pub struct View {
     pub enabled: bool,
     pub relay: bool,
     pub relay_status: RelayStatus,
+    /// The paired phone can try an advertised local address even if no relay is ready.
+    pub local_available: bool,
+    pub relay_expired: bool,
     pub busy: bool,
     pub code: Option<String>,
     pub expires_in: u64,
@@ -196,8 +199,15 @@ impl State {
     }
     fn view(&self) -> View {
         let instant = Instant::now();
-        let code = self.invite.as_ref().filter(|v| v.expires > instant);
-        let pending = self.pending.as_ref().filter(|v| v.expires > instant);
+        let active = self.active();
+        let code = self
+            .invite
+            .as_ref()
+            .filter(|v| active && v.expires > instant);
+        let pending = self
+            .pending
+            .as_ref()
+            .filter(|v| active && v.expires > instant);
         let mut devices = self
             .vault
             .as_ref()
@@ -205,13 +215,14 @@ impl State {
             .unwrap_or_default();
         devices.extend(self.unsaved.values().cloned());
         for device in &mut devices {
-            if let Some(link) = self.connections.get(&device.id) {
+            if active && let Some(link) = self.connections.get(&device.id) {
                 device.online = link.connection.close_reason().is_none();
                 device.link = LinkStatus::observe(&link.connection, self.custom);
             }
         }
         View {
-            enabled: self.alive,
+            enabled: active,
+            relay_expired: self.custom && self.profile.as_ref().is_some_and(Profile::expired),
             relay: self.relay,
             custom: self.custom,
             custom_host: self.profile.as_ref().map(|p| p.url.clone()),
@@ -247,6 +258,12 @@ struct Shared {
 pub struct Server {
     shared: Arc<Shared>,
     endpoint: Mutex<Option<Endpoint>>,
+}
+
+fn invitation_addresses(ep: &Endpoint) -> impl Iterator<Item = std::net::SocketAddr> {
+    ep.bound_sockets().into_iter().filter(|socket| {
+        matches!(socket.ip(), std::net::IpAddr::V4(ip) if ip.is_private() || ip.is_loopback() || ip.is_link_local())
+    }).take(4)
 }
 
 impl Server {
@@ -290,15 +307,17 @@ impl Server {
     pub fn view(&self) -> View {
         let state = self.shared.state.lock().unwrap();
         let mut view = state.view();
-        if state.active()
-            && state.relay
+        if view.enabled
             && let Some(ep) = self.endpoint.lock().unwrap().as_ref()
         {
-            view.relay_status = RelayStatus::observe(
-                ep,
-                state.custom,
-                state.automatic.as_ref().is_some_and(Automatic::unavailable),
-            );
+            view.local_available = !state.custom && invitation_addresses(ep).next().is_some();
+            if state.relay {
+                view.relay_status = RelayStatus::observe(
+                    ep,
+                    state.custom,
+                    state.automatic.as_ref().is_some_and(Automatic::unavailable),
+                );
+            }
         }
         view
     }
@@ -481,15 +500,7 @@ impl Server {
         let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
         let route = Route {
             id: ep.id(),
-            ips: ep
-                .bound_sockets()
-                .into_iter()
-                .filter(|s| {
-                    matches!(s.ip(),std::net::IpAddr::V4(ip) if
-            ip.is_private()||ip.is_loopback()||ip.is_link_local())
-                })
-                .take(4)
-                .collect(),
+            ips: invitation_addresses(ep).collect(),
             relay: state.relay,
             custom: state
                 .profile

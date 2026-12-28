@@ -225,10 +225,8 @@ pub struct SettingsUi {
     dialog: Option<Dialog>,
     open_when_connected: Option<u64>,
     terminal_key: Option<(u64, f64)>,
-    relay: mobile::Mode,
-    mobile_initialized: bool,
+    relay: Option<mobile::Mode>,
     manage_devices: bool,
-    mobile_setup: bool,
     sync: sync::SyncUi,
 }
 

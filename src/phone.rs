@@ -3,7 +3,7 @@
 use crate::{conversation, transcripts::Transcripts};
 use std::{
     sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 pub use stoat_link::desktop::{AccessMode, Device, View};
 use stoat_link::{
@@ -35,11 +35,45 @@ struct CachedHost {
     available: Vec<crate::app::Kind>,
 }
 
+// The server may hold a keychain or endpoint lock. Rendering uses only this
+// short-lived snapshot lock, even when refreshing live path observations.
+#[derive(Default)]
+struct Snapshot {
+    view: View,
+    pending: usize,
+    sampled: Option<Instant>,
+}
+
+impl Snapshot {
+    fn update(&mut self, mut view: View, command: bool) {
+        if command {
+            self.pending -= 1;
+        }
+        view.busy = self.pending != 0;
+        self.view = view;
+        self.sampled = Some(Instant::now());
+    }
+
+    fn wants_refresh(&mut self, now: Instant) -> bool {
+        if self.view.busy
+            || !self.view.enabled
+            || !self.view.devices.iter().any(|device| device.online)
+            || self
+                .sampled
+                .is_some_and(|at| now.duration_since(at) < Duration::from_secs(2))
+        {
+            return false;
+        }
+        self.sampled = Some(now);
+        true
+    }
+}
+
 pub struct Phone {
     pub(crate) form: crate::settings::RelayForm,
     server: Arc<Server>,
     hosts: Mutex<Vec<CachedHost>>,
-    ui: Arc<Mutex<View>>,
+    ui: Arc<Mutex<Snapshot>>,
     tx: mpsc::Sender<Command>,
 }
 
@@ -81,7 +115,7 @@ pub(crate) fn history() -> History {
 
 impl Phone {
     pub fn new(ctx: egui::Context) -> Self {
-        let ui = Arc::new(Mutex::new(View::default()));
+        let ui = Arc::new(Mutex::new(Snapshot::default()));
         let state = ui.clone();
         let (tx, rx) = mpsc::channel();
         let notify = tx.clone();
@@ -110,6 +144,9 @@ impl Phone {
                 } else {
                     break;
                 };
+                // A transport notification must not mark a start/stop or
+                // revocation complete before its command has actually run.
+                let requested = !matches!(command, Command::Refresh);
                 let starting = match &command {
                     Command::Start(false) => Some(AccessMode::Local),
                     Command::Start(true) => Some(AccessMode::Internet),
@@ -149,7 +186,7 @@ impl Phone {
                 countdown = view.expires_in > 0;
                 view.error = error.clone();
                 view.failed_start = failed_start;
-                *state.lock().unwrap() = view;
+                state.lock().unwrap().update(view, requested);
                 ctx.request_repaint();
             }
         });
@@ -224,14 +261,29 @@ impl Phone {
         );
     }
     pub fn view(&self) -> View {
-        self.ui.lock().unwrap().clone()
+        self.ui.lock().unwrap().view.clone()
     }
+
+    /// Read existing QUIC counters only while the user is looking at the
+    /// device list. The normal desktop repaint cadence supplies the clock.
+    pub fn settings_view(&self, ctx: &egui::Context) -> View {
+        let visible = ctx.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false));
+        let mut ui = self.ui.lock().unwrap();
+        if visible && ui.wants_refresh(Instant::now()) {
+            let _ = self.tx.send(Command::Refresh);
+        }
+        ui.view.clone()
+    }
+
     fn send(&self, cmd: Command) {
-        self.ui.lock().unwrap().busy = true;
-        if self.tx.send(cmd).is_err() {
-            let mut view = self.ui.lock().unwrap();
-            view.busy = false;
-            view.error = Some("Mobile access unavailable".into());
+        let mut ui = self.ui.lock().unwrap();
+        if self.tx.send(cmd).is_ok() {
+            ui.pending += 1;
+            ui.view.busy = true;
+        } else {
+            ui.pending = 0;
+            ui.view.busy = false;
+            ui.view.error = Some("Mobile access unavailable".into());
         }
     }
     pub fn clear_relay(&mut self) {
@@ -275,11 +327,43 @@ impl Drop for Phone {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
+    #[test]
+    fn a_transport_update_does_not_complete_a_queued_command() {
+        let mut ui = Snapshot {
+            pending: 2,
+            ..Default::default()
+        };
+        ui.update(View::default(), false);
+        assert!(ui.view.busy);
+        ui.update(View::default(), true);
+        assert!(ui.view.busy);
+        ui.update(View::default(), true);
+        assert!(!ui.view.busy);
+    }
+
+    #[test]
+    fn only_sample_counters_for_active_devices_at_most_once_per_interval() {
+        let mut ui = Snapshot::default();
+        let now = Instant::now();
+        assert!(!ui.wants_refresh(now));
+        ui.view.enabled = true;
+        ui.view.devices.push(Device::default());
+        assert!(!ui.wants_refresh(now));
+        ui.view.devices[0].online = true;
+        assert!(ui.wants_refresh(now));
+        assert!(!ui.wants_refresh(now + Duration::from_millis(1999)));
+        assert!(ui.wants_refresh(now + Duration::from_secs(2)));
+        ui.view.busy = true;
+        assert!(!ui.wants_refresh(now + Duration::from_secs(4)));
+        ui.view.busy = false;
+        ui.view.enabled = false;
+        assert!(!ui.wants_refresh(now + Duration::from_secs(8)));
+    }
+    #[cfg(unix)]
     #[test]
     #[ignore = "requires an isolated temporary HOME with a regular file blocking .stoat/locks"]
     fn unavailable_credentials_leave_listener_off_and_report_error() {

@@ -66,6 +66,7 @@ fn approve(server: &Server) -> (String, Client) {
     assert!(view.devices[0].online);
     assert_eq!(c.link_status().path, crate::LinkPath::Direct);
     assert_eq!(view.devices[0].link.path, crate::LinkPath::Direct);
+    assert!(view.local_available);
     assert_eq!(view.relay_status.state, crate::RelayState::Disabled);
     assert_eq!(c.relay_status().state, crate::RelayState::Disabled);
     (device.id, c)
@@ -81,6 +82,46 @@ fn malformed_codes_and_external_targets_are_rejected_before_connecting() {
         custom: None,
     };
     assert!(route.target().is_err());
+}
+
+#[test]
+fn private_expiry_hides_invitation_before_shutdown_and_keeps_authorizations() {
+    let server = Server::loopback();
+    let mut profile = Profile::parse(
+        &serde_json::json!({
+            "url":"https://127.0.0.1/",
+            "token":"a".repeat(32)
+        })
+        .to_string(),
+    )
+    .unwrap();
+    profile.expires_at = Some(1);
+    {
+        let mut state = server.shared.state.lock().unwrap();
+        state.custom = true;
+        state.alive = true;
+        state.relay = true;
+        state.profile = Some(profile);
+        state
+            .vault
+            .get_or_insert_with(vault::Vault::default)
+            .devices
+            .push(Device {
+                id: "old".into(),
+                ..Default::default()
+            });
+        state.invite = Some(Invite {
+            code: "stale".into(),
+            nonce: "stale".into(),
+            expires: Instant::now() + EXPIRY,
+        });
+    }
+    let view = server.view();
+    assert!(!view.enabled && !view.local_available && view.relay_expired);
+    assert!(view.code.is_none() && view.pending.is_none());
+    assert_eq!(view.expires_in, 0);
+    assert_eq!(view.devices.len(), 1);
+    assert!(!view.devices[0].online);
 }
 
 #[test]
