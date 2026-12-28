@@ -52,19 +52,35 @@ pub(super) fn sha256_hex(data: &[u8]) -> String {
         .collect()
 }
 
+// If an in-flight exchange reached the server just before cancellation,
+// dropping an unread result must also revoke the orphaned device session.
+struct Unclaimed(Option<Arc<Account>>);
+impl Drop for Unclaimed {
+    fn drop(&mut self) {
+        if let Some(account) = self.0.take() {
+            drop(account.logout());
+        }
+    }
+}
+
 pub struct Login {
     pub url: String,
     pub check: String,
-    result: SessionJob,
-    task: tokio::task::JoinHandle<()>,
+    result: mpsc::Receiver<Result<Unclaimed, Error>>,
+    waiting: Arc<AtomicBool>,
+    proof: Arc<Zeroizing<String>>,
 }
 impl Drop for Login {
     fn drop(&mut self) {
-        self.task.abort();
-        // If the reply arrived between a cancel and the next UI poll, revoke
-        // the orphaned session instead of leaving it live until expiration.
-        if let Ok(Ok(account)) = self.result.try_recv() {
-            drop(account.logout());
+        // Stop polling even offline. Only the device holds the proof.
+        // The browser alone cannot create an account or attach an identity.
+        if self.waiting.swap(false, Ordering::AcqRel)
+            && let Ok(rt) = crate::transport::runtime()
+        {
+            let header = Zeroizing::new(format!("Cancel {}", self.proof.as_str()));
+            rt.spawn(async move {
+                let _ = revoke(header).await;
+            });
         }
     }
 }
@@ -72,41 +88,48 @@ impl Login {
     pub fn begin() -> Result<Self, Error> {
         let mut seed = Zeroizing::new([0; 32]);
         getrandom::fill(&mut *seed).map_err(|_| Error::Invalid)?;
-        let proof = Zeroizing::new(B64.encode(&seed[..]));
+        let proof = Arc::new(Zeroizing::new(B64.encode(&seed[..])));
         let challenge = sha256_hex(proof.as_bytes());
         let (sender, result) = mpsc::channel();
-        let task = crate::transport::runtime()
+        let waiting = Arc::new(AtomicBool::new(true));
+        let active = waiting.clone();
+        let device_proof = proof.clone();
+        crate::transport::runtime()
             .map_err(|_| Error::Offline)?
             .spawn(async move {
-                let outcome = tokio::time::timeout(Duration::from_secs(600), login(proof))
-                    .await
-                    .unwrap_or(Err(Error::Code));
-                if let Err(mpsc::SendError(Ok(account))) = sender.send(outcome) {
-                    drop(account.logout());
-                }
+                let outcome =
+                    tokio::time::timeout(Duration::from_secs(600), login(&device_proof, &active))
+                        .await
+                        .unwrap_or(Err(Error::Code));
+                active.store(false, Ordering::Release);
+                let _ = sender.send(outcome.map(|account| Unclaimed(Some(account))));
             });
         Ok(Self {
             check: challenge[..8].to_ascii_uppercase(),
             url: format!("{LOGIN}?request={challenge}"),
             result,
-            task,
+            waiting,
+            proof,
         })
     }
     pub fn poll(&self) -> Option<Result<Arc<Account>, Error>> {
         match self.result.try_recv() {
-            Ok(reply) => Some(reply),
+            Ok(reply) => Some(reply.and_then(|mut account| account.0.take().ok_or(Error::Invalid))),
             Err(mpsc::TryRecvError::Empty) => None,
             Err(_) => Some(Err(Error::Offline)),
         }
     }
 }
 
-async fn login(proof: Zeroizing<String>) -> Result<Arc<Account>, Error> {
+async fn login(proof: &str, waiting: &AtomicBool) -> Result<Arc<Account>, Error> {
     let http = http()?;
     let mut failures = 0;
     loop {
         tokio::time::sleep(Duration::from_secs(3)).await;
-        let response = match http.post(SESSION).bearer_auth(proof.as_str()).send().await {
+        if !waiting.load(Ordering::Acquire) {
+            return Err(Error::Code);
+        }
+        let response = match http.post(SESSION).bearer_auth(proof).send().await {
             Ok(r) => r,
             Err(_) if failures < 2 => {
                 failures += 1;
