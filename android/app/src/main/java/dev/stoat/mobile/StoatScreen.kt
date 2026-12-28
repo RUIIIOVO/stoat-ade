@@ -77,6 +77,7 @@ internal fun StoatScreen(w: Workspace, controller: MobileController, issue: Stri
                 Page.Appearance,
                 Page.Terminal,
                 Page.Agents,
+                Page.Sync,
                 Page.Connection -> Page.Settings
                 else -> Page.Home
             }
