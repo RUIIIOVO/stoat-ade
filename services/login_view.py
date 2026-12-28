@@ -56,6 +56,47 @@ class View:
                 .replace("{{title}}", escape(title)).replace("{{scope}}", scope)
                 .replace("{{status}}", icon).replace("{{body}}", body).encode())
 
+    def link_device(self, csrf):
+        title = self.t("核对设备", "Check your device")
+        hint = self.t("输入当前设备「账号与同步」里的 10 位绑定码。请勿使用他人提供的绑定码。",
+                      "Enter the 10-character code shown in Account & Sync on this device. Never use a code sent by someone else.")
+        fields = f'''<label for="device">{self.t("设备绑定码", "Device code")}</label>
+            <input id="device" name="device" type="text" autocomplete="off" autocapitalize="characters"
+                   spellcheck="false" maxlength="13" placeholder="XXXXX-XXXXX" required>'''
+        return self.render(title, f"<p>{hint}</p>" + form(csrf, "link", self.t("核对账号", "Check account"), fields))
+
+    def link_choice(self, csrf, provider, account):
+        name = PROVIDERS[provider]
+        title = self.t("添加登录方式", "Add sign-in method")
+        caption = self.t("要添加登录方式的 Stoat 账号", "Your Stoat account")
+        info = self.t(f"请确认这是你当前的账号。接下来授权 {name}，再验证原 Stoat 邮箱。不会创建新账号。",
+                      f"Check this is your account. Authorize {name}, then verify your original Stoat email. No new account is created.")
+        if provider == "google":
+            info += self.t("Google 登录处于测试阶段。", " Google sign-in is in testing.")
+        button = self.t(f"确认账号，继续授权 {name}", f"Continue with {name}")
+        return self.render(title, address_line(caption, account) + f"<p>{info}</p>" + form(csrf, provider, button))
+
+    def link_proof(self, csrf, provider, account, identity, *, confirm=False):
+        name = PROVIDERS[provider]
+        body = address_line(self.t("Stoat 账号", "Stoat account"), account)
+        body += address_line(self.t(f"要绑定的 {name} 身份", f"{name} identity to link"), identity)
+        if confirm:
+            title = self.t("确认绑定", "Confirm link")
+            note = self.t(f"绑定后，此 {name} 身份可以登录该 Stoat 账号并访问云端设置。原邮箱不会更改。若身份有误，请返回应用取消绑定。",
+                          f"This {name} identity will be able to sign in and access your cloud settings. Your Stoat email stays the same. If either account is wrong, cancel in the app.")
+            action = form(csrf, "approve", self.t(f"确认绑定 {name}", f"Link {name}"))
+        else:
+            title = self.t("验证原邮箱", "Verify your original email")
+            note = self.t("验证码将发送至上方的 Stoat 邮箱。验证后还需确认绑定。",
+                          "We’ll send a code to the Stoat email above. You’ll confirm the link after verification.")
+            action = form(csrf, "email", self.t("向原邮箱发送验证码", "Send code to Stoat email"))
+        return self.render(title, body + f"<p>{note}</p>" + action)
+
+    def link_success(self, seconds):
+        note = self.t(f"请在 {seconds} 秒内返回发起请求的 Stoat 设备，查看绑定结果。",
+                      f"Return to Stoat on this device within {seconds} seconds to finish linking.")
+        return self.render(self.t("已确认绑定请求", "Link request confirmed"), f"<p>{note}</p>", "success")
+
     def email_form(self, csrf):
         label = self.t("邮箱地址", "Email address")
         fields = f'''<label for="email">{label}</label>
@@ -75,8 +116,8 @@ class View:
             body += self.email_form(csrf)
         if not body:
             return self.error("unavailable")
-        intro = self.t("同步偏好和快捷键。首次登录时自动创建账号。",
-                       "Sync preferences and shortcuts. Your first sign-in creates an account.")
+        intro = self.t("首次登录会创建账号。想绑定另一邮箱的登录方式？请先用原账号登录，再前往「账号与同步」。",
+                       "First sign-in creates an account. To link a different email, sign in to your original account first and open Account & Sync.")
         if "google" in enabled:
             intro += self.t("Google 登录处于测试阶段。", " Google sign-in is in testing.")
         return self.render(self.t("登录 Stoat", "Sign in to Stoat"), f"<p>{intro}</p>" + body)
@@ -95,7 +136,7 @@ class View:
         return self.render(self.t("验证邮箱", "Verify your email"), address_line(caption, email)
                            + form(csrf, "email", self.t("发送验证码", "Send code")))
 
-    def otp(self, csrf, email, status=""):
+    def otp(self, csrf, email, status="", resend="1"):
         title = self.t("查看邮箱", "Check your email")
         body = address_line(self.t("我们已将验证码发送至", "We sent a code to"), email)
         if status == "expired":
@@ -117,7 +158,7 @@ class View:
                 <p class="feedback" id="feedback" {alert}>{hint}</p>'''
             body += form(csrf, "verify", self.t("验证邮箱", "Verify email"), fields)
         body += form(csrf, "email", self.t("重新发送验证码", "Resend code"),
-                     '<input type="hidden" name="resend" value="1">',
+                     f'<input type="hidden" name="resend" value="{escape(resend)}">',
                      "primary" if status == "expired" else "resend")
         return self.render(title, body)
 
@@ -130,8 +171,8 @@ class View:
             caption = self.t(f"确认后会将 {name} 绑定到已有账号。以后可通过 {name} 登录并读取云端设置。",
                              f"Link {name} to your existing account? Anyone signing in with this {name} identity can access your synced settings.")
         elif name:
-            caption = self.t(f"确认后会绑定 {name}，以后可用它登录并读取云端设置。",
-                             f"Confirming links {name} to this email and lets you use it to access your synced settings.")
+            caption = self.t(f"确认后将为此邮箱登录或注册，并绑定 {name}。若已有其他邮箱的账号，请关闭此页，登录原账号后再添加登录方式。",
+                             f"Confirm to sign in or register this email and link {name}. Already use a different email? Close this page, sign in to your original account and link it there.")
         else:
             caption = self.t("即将使用此邮箱登录或注册", "Signing in or registering with")
         compare = self.t("请核对 Stoat 显示的 8 位字符。若不一致或并非本人发起，请关闭此页。",
@@ -149,6 +190,10 @@ class View:
     def error(self, reason=""):
         # Whitelist public messages. Never show raw errors or provider responses.
         errors = {
+            "设备码无效或已过期": ("设备码无效或已过期，请返回 Stoat 重新发起绑定。", "Invalid or expired device code. Start again from Stoat."),
+            "绑定已过期或已取消": ("绑定已过期或已取消，请返回 Stoat。", "Link expired or cancelled. Return to Stoat."),
+            "暂时无法添加登录方式": ("暂时无法添加登录方式，请稍后重试。", "Account linking is unavailable. Try again later."),
+            "此登录方式已被使用，账号不会合并": ("此登录方式已被使用。原账号保持不变，账号不会合并。", "This sign-in method is already in use. Nothing was merged or replaced."),
             "stale": ("此页面已失效。请返回 Stoat 重新登录。", "This page expired. Start again from Stoat."),
             "busy": ("登录请求较多，请稍后重试。", "Too many sign-in requests. Try again later."),
             "unavailable": ("暂时无法登录。你仍可使用工作区和手机配对。",
