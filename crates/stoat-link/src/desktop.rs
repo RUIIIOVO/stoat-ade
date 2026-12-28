@@ -4,12 +4,12 @@ mod bridge;
 pub mod models;
 mod vault;
 use crate::{
-    Entry,
-    relay::{MAX_CONFIG, Profile},
+    Entry, LinkStatus, RelayStatus,
+    relay::{MAX_CONFIG, Profile, automatic::Automatic},
     transport::*,
 };
 use iroh::{
-    Endpoint, SecretKey,
+    Endpoint, SecretKey, Watcher,
     endpoint::{Connection, presets},
 };
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,8 @@ pub struct Device {
     pub name: String,
     #[serde(skip)]
     pub online: bool,
+    #[serde(skip)]
+    pub link: LinkStatus,
     // A persisted timestamp may predate a crash. Only show observations
     // from this process instead of presenting pairing time as last activity.
     #[serde(skip)]
@@ -52,6 +54,7 @@ pub struct View {
     pub failed_start: Option<AccessMode>,
     pub enabled: bool,
     pub relay: bool,
+    pub relay_status: RelayStatus,
     pub busy: bool,
     pub code: Option<String>,
     pub expires_in: u64,
@@ -93,6 +96,7 @@ struct State {
     generation: u64,
     alive: bool,
     relay: bool,
+    automatic: Option<Automatic>,
     custom: bool,
     profile: Option<Profile>,
     connections: HashMap<String, Link>,
@@ -201,7 +205,10 @@ impl State {
             .unwrap_or_default();
         devices.extend(self.unsaved.values().cloned());
         for device in &mut devices {
-            device.online = self.connections.contains_key(&device.id);
+            if let Some(link) = self.connections.get(&device.id) {
+                device.online = link.connection.close_reason().is_none();
+                device.link = LinkStatus::observe(&link.connection, self.custom);
+            }
         }
         View {
             enabled: self.alive,
@@ -259,6 +266,7 @@ impl Server {
             generation: 0,
             alive: false,
             relay: false,
+            automatic: None,
             custom: false,
             profile: None,
             connections: HashMap::new(),
@@ -280,7 +288,19 @@ impl Server {
         *self.shared.remotes.lock().unwrap() = hosts;
     }
     pub fn view(&self) -> View {
-        self.shared.state.lock().unwrap().view()
+        let state = self.shared.state.lock().unwrap();
+        let mut view = state.view();
+        if state.active()
+            && state.relay
+            && let Some(ep) = self.endpoint.lock().unwrap().as_ref()
+        {
+            view.relay_status = RelayStatus::observe(
+                ep,
+                state.custom,
+                state.automatic.as_ref().is_some_and(Automatic::unavailable),
+            );
+        }
+        view
     }
 
     pub fn load_devices(&self) -> Result<(), String> {
@@ -358,7 +378,14 @@ impl Server {
             None
         };
         let relay = custom || (relay && !loopback);
-        let ep = runtime()?.block_on(bind(loopback, relay, key, port, profile.as_ref()))?;
+        let (ep, automatic) = runtime()?.block_on(bind(
+            loopback,
+            relay,
+            key,
+            port,
+            profile.as_ref(),
+            self.shared.notify.clone(),
+        ))?;
         let mut state = self.shared.state.lock().unwrap();
         if state.generation != generation {
             return Err("Link start was cancelled".into());
@@ -378,6 +405,7 @@ impl Server {
         }
         state.owner = lease;
         state.relay = relay;
+        state.automatic = automatic;
         state.custom = custom;
         state.alive = true;
         if let Some(expiry) = profile.as_ref().and_then(|p| p.expires_at) {
@@ -406,6 +434,15 @@ impl Server {
                 endpoint.close().await;
             });
         }
+        if relay {
+            let mut status = ep.home_relay_status();
+            let notify = self.shared.notify.clone();
+            runtime()?.spawn(ep.closed().run_until(async move {
+                while status.updated().await.is_ok() {
+                    notify();
+                }
+            }));
+        }
         *self.endpoint.lock().unwrap() = Some(ep.clone());
         runtime()?.spawn(bridge::listen(self.shared.clone(), ep, generation));
         Ok(())
@@ -417,6 +454,8 @@ impl Server {
             state.generation += 1;
             state.alive = false;
             state.owner = None;
+            state.automatic = None;
+            state.relay = false;
             state.custom = false;
             state.cancel();
             state.end_connections();
@@ -531,8 +570,8 @@ async fn bind(
     key: SecretKey,
     port: u16,
     profile: Option<&Profile>,
-) -> Result<Endpoint, String> {
-    let identity = key.public();
+    notify: Arc<dyn Fn() + Send + Sync>,
+) -> Result<(Endpoint, Option<Automatic>), String> {
     let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(key)
         .alpns(vec![ALPN.to_vec()])
@@ -569,7 +608,10 @@ async fn bind(
                 .map_err(|_| "Unable to bind the selected network")?;
         }
         if relay {
-            builder = builder.relay_mode(crate::relay::prepare(identity).await?);
+            // A private UDP path can accept a phone immediately. Never block
+            // it on the public Internet. Keep relay registration alive until stop.
+            let (ep, auto) = Automatic::bind(builder, None, Some(notify)).await?;
+            return Ok((ep, Some(auto)));
         }
     }
     let ep = builder
@@ -584,10 +626,7 @@ async fn bind(
         ep.close().await;
         return Err("Cannot reach relay. Try the local network instead.".into());
     }
-    if relay && profile.is_none() {
-        crate::relay::renew(&ep);
-    }
-    Ok(ep)
+    Ok((ep, None))
 }
 
 #[cfg(test)]

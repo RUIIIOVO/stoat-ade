@@ -1,4 +1,8 @@
-use crate::{Request, Response, relay::Profile, transport::*};
+use crate::{
+    LinkPath, LinkStatus, RelayStatus, Request, Response,
+    relay::{Profile, automatic::Automatic},
+    transport::*,
+};
 use iroh::{
     Endpoint, SecretKey,
     endpoint::{Connection, presets},
@@ -7,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     net::Ipv4Addr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::time::timeout;
@@ -28,12 +32,33 @@ impl Drop for Saved {
 
 #[derive(Clone)]
 pub struct Client(Arc<Inner>);
+/// A read-only observer for UI threads and platform network callbacks. It
+/// neither grants terminal control nor keeps credentials or sockets alive.
+#[derive(Clone, Default)]
+pub struct LinkMonitor(Weak<Inner>);
+impl LinkMonitor {
+    pub fn status(&self) -> (LinkStatus, RelayStatus) {
+        self.0.upgrade().map_or_else(Default::default, |inner| {
+            let client = Client(inner);
+            (client.link_status(), client.relay_status())
+        })
+    }
+
+    pub fn network_change(&self) {
+        if let Some(inner) = self.0.upgrade() {
+            Client(inner).network_change();
+        }
+    }
+}
+
 struct Inner {
     endpoint: Endpoint,
     route: Route,
     computer: String,
     profile: Option<Profile>,
     connection: Mutex<Option<Connection>>,
+    requests: Mutex<()>,
+    automatic: Option<Automatic>,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -129,7 +154,7 @@ impl Client {
             ticket.route,
             key,
             profile,
-            Some(cancelled),
+            Some(&|| cancelled.load(Ordering::Acquire)),
             Message::Pair {
                 nonce: ticket.nonce,
                 name: name.trim().to_string(),
@@ -137,12 +162,23 @@ impl Client {
         )
     }
     pub fn restore(credentials: &str) -> Result<Self, String> {
+        Self::resume(credentials, None)
+    }
+    /// Stop a stale foreground restore promptly, unless a pending device
+    /// revocation still needs this connection.
+    pub fn restore_cancellable(
+        credentials: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Self, String> {
+        Self::resume(credentials, Some(&cancelled))
+    }
+    fn resume(credentials: &str, cancelled: Option<&dyn Fn() -> bool>) -> Result<Self, String> {
         let saved: Saved = decode(credentials)?;
         Self::open(
             saved.route.clone(),
             SecretKey::from_bytes(&saved.secret),
             saved.profile.clone(),
-            None,
+            cancelled,
             Message::Resume,
         )
     }
@@ -154,7 +190,7 @@ impl Client {
         route: Route,
         key: SecretKey,
         profile: Option<Profile>,
-        cancelled: Option<Arc<AtomicBool>>,
+        cancelled: Option<&dyn Fn() -> bool>,
         msg: Message,
     ) -> Result<Self, String> {
         if profile.as_ref().map(|p| &p.url) != route.custom.as_ref() {
@@ -162,7 +198,9 @@ impl Client {
         }
         route.target()?;
         runtime()?.block_on(async move {
-            let id = key.public();
+            if cancelled.is_some_and(|signal| signal()) {
+                return Err("cancelled".into());
+            }
             let mut builder = Endpoint::builder(presets::Minimal).secret_key(key);
             if let Some(p) = &profile {
                 builder = p.configure(builder)?;
@@ -171,25 +209,22 @@ impl Client {
                     .clear_ip_transports()
                     .bind_addr((Ipv4Addr::LOCALHOST, 0))
                     .map_err(|_| "offline: local bind failed")?;
-            } else if route.relay {
-                // A local address can still work even if enrollment is offline.
-                let mode = match crate::relay::prepare(id).await {
-                    Ok(mode) => mode,
-                    Err(_) if !route.ips.is_empty() => iroh::RelayMode::Disabled,
-                    Err(e) => return Err(e),
-                };
-                builder = builder.relay_mode(mode);
             }
-            let endpoint = builder
-                .bind()
-                .await
-                .map_err(|_| "offline: unable to initialize network")?;
-            if route.relay && profile.is_none() {
-                crate::relay::renew(&endpoint);
-            }
+            let (endpoint, automatic) = if route.relay && profile.is_none() {
+                let (ep, auto) = Automatic::bind(builder, Some(route.id), None).await?;
+                (ep, Some(auto))
+            } else {
+                (
+                    builder
+                        .bind()
+                        .await
+                        .map_err(|_| "offline: unable to initialize network")?,
+                    None,
+                )
+            };
             let cancel = async {
-                if let Some(signal) = cancelled {
-                    while !signal.load(Ordering::Acquire) {
+                if let Some(cancelled) = cancelled {
+                    while !cancelled() {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 } else {
@@ -197,8 +232,9 @@ impl Client {
                 }
             };
             let (conn, computer) = tokio::select! {
-                result=connect(&endpoint,&route,msg)=>result?,
+                biased;
                 _=cancel=>{ endpoint.close().await;return Err("cancelled".into()); }
+                result=connect(&endpoint,&route,msg)=>result?,
             };
             Ok(Client(Arc::new(Inner {
                 endpoint,
@@ -206,6 +242,8 @@ impl Client {
                 computer,
                 profile,
                 connection: Mutex::new(Some(conn)),
+                requests: Mutex::new(()),
+                automatic,
             })))
         })
     }
@@ -220,33 +258,104 @@ impl Client {
             profile: self.0.profile.clone(),
         })
     }
+    pub fn monitor(&self) -> LinkMonitor {
+        LinkMonitor(Arc::downgrade(&self.0))
+    }
+
+    /// Non-blocking even while another thread awaits an RPC.
+    pub fn link_status(&self) -> LinkStatus {
+        let current = self.0.connection.lock().unwrap();
+        if let Some(conn) = current.as_ref() {
+            return LinkStatus::observe(conn, self.0.profile.is_some());
+        }
+        if self.0.requests.try_lock().is_err() {
+            return LinkStatus {
+                path: LinkPath::Reconnecting,
+                ..Default::default()
+            };
+        }
+        LinkStatus::default()
+    }
+
+    pub fn relay_status(&self) -> RelayStatus {
+        if !self.0.route.relay {
+            return RelayStatus::default();
+        }
+        RelayStatus::observe(
+            &self.0.endpoint,
+            self.0.profile.is_some(),
+            self.0
+                .automatic
+                .as_ref()
+                .is_some_and(Automatic::unavailable),
+        )
+    }
+
+    /// Call on an OS network-change notification (especially Android).
+    /// No unacknowledged messages or terminal input are ever replayed.
+    pub fn network_change(&self) {
+        if let Some(auto) = &self.0.automatic {
+            auto.network_change();
+        }
+        if let Ok(rt) = runtime() {
+            let endpoint = self.0.endpoint.clone();
+            rt.spawn(async move {
+                endpoint.network_change().await;
+            });
+        }
+    }
+
     /// Serialized calls preserve terminal input order. Never replay a write whose
     /// acknowledgement may have been lost in transit.
     pub fn request(&self, request: Request) -> Result<Response, String> {
         if self.0.profile.as_ref().is_some_and(Profile::expired) {
             return Err("expired: private relay expired".into());
         }
-        let mut current = self
+        let _ordered = self
             .0
-            .connection
+            .requests
             .lock()
             .map_err(|_| "offline: client closed")?;
         runtime()?.block_on(async {
-            if current.as_ref().is_none_or(|c| c.close_reason().is_some()) {
-                *current = Some(
-                    connect(&self.0.endpoint, &self.0.route, Message::Resume)
-                        .await?
-                        .0,
-                );
+            let current = {
+                let mut slot = self.0.connection.lock().unwrap();
+                if let Some(conn) = slot.as_ref() {
+                    if conn.close_reason().is_some() {
+                        *slot = None;
+                    } else if self
+                        .0
+                        .automatic
+                        .as_ref()
+                        .is_some_and(|a| a.replace_failed_path(&self.0.endpoint, conn))
+                    {
+                        // No action is in flight while holding the request gate.
+                        // Resume first and deliver this request at most once.
+                        conn.close(0u32.into(), b"relay unavailable");
+                        *slot = None;
+                    }
+                }
+                slot.clone()
+            };
+            let conn = match current {
+                Some(c) => c,
+                None => {
+                    let (c, _) = connect(&self.0.endpoint, &self.0.route, Message::Resume).await?;
+                    *self.0.connection.lock().unwrap() = Some(c.clone());
+                    c
+                }
+            };
+            // An ordered request may have waited for another RPC or a
+            // reconnect long enough for this device's own profile to expire.
+            if self.0.profile.as_ref().is_some_and(Profile::expired) {
+                return Err("expired: private relay expired".into());
             }
-            let conn = current.as_ref().unwrap();
-            match exchange(conn, Message::Action(request)).await {
+            match exchange(&conn, Message::Action(request)).await {
                 Ok(Answer::Data(response)) => Ok(response),
                 Ok(_) => Err("invalid: unexpected authorization response".into()),
                 Err(error) => {
                     if error.starts_with("offline") || error.starts_with("revoked") {
                         conn.close(0u32.into(), b"reset");
-                        *current = None;
+                        *self.0.connection.lock().unwrap() = None;
                     }
                     Err(error)
                 }

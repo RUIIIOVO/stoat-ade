@@ -62,7 +62,12 @@ fn approve(server: &Server) -> (String, Client) {
     assert!(server.approve("another device").is_err());
     server.approve(&device.id).unwrap();
     let c = pair.join().unwrap().unwrap();
-    assert!(server.view().devices[0].online);
+    let view = server.view();
+    assert!(view.devices[0].online);
+    assert_eq!(c.link_status().path, crate::LinkPath::Direct);
+    assert_eq!(view.devices[0].link.path, crate::LinkPath::Direct);
+    assert_eq!(view.relay_status.state, crate::RelayState::Disabled);
+    assert_eq!(c.relay_status().state, crate::RelayState::Disabled);
     (device.id, c)
 }
 
@@ -113,11 +118,20 @@ fn device_identity_survives_restart_and_revocation_closes_live_links() {
     server.start(false).unwrap();
     let (id, c) = approve(&server);
     let secret = c.credentials();
+    assert!(
+        matches!(Client::restore_cancellable(&secret,||true),Err(reason) if reason=="cancelled")
+    );
+    let observer = c.monitor();
+    assert_eq!(observer.status().0.path, crate::LinkPath::Direct);
+    observer.network_change();
     let mut forged: serde_json::Value = decode(&secret).unwrap();
     forged["secret"] = serde_json::json!(SecretKey::generate().to_bytes());
     assert!(matches!(Client::restore(&encode(&forged)),Err(e) if e=="revoked"));
     server.stop().unwrap();
     assert!(!server.view().enabled);
+    drop(c);
+    assert_eq!(observer.status(), Default::default());
+    observer.network_change();
     server.start(false).unwrap();
     let restored = Client::restore(&secret).unwrap();
     server.revoke(&id).unwrap();
@@ -333,6 +347,9 @@ fn profile_from_env(name: &str) -> zeroize::Zeroizing<String> {
 fn assert_relay(server: &Server, id: &str) {
     let state = server.shared.state.lock().unwrap();
     let link = state.connections.get(id).unwrap();
+    let status = crate::LinkStatus::observe(&link.connection, true);
+    assert_eq!(status.path, crate::LinkPath::Relay);
+    assert_eq!(status.node, Some(crate::RelayNode::Private));
     let paths = link.connection.paths();
     assert!(paths.iter().all(|p| p.is_relay() && !p.is_ip()));
     assert!(paths.iter().any(|p| p.is_selected() && p.is_relay()));
@@ -468,4 +485,84 @@ fn private_relay_requires_trusted_tls_and_relay_token() {
         assert!(server.view().pending.is_none());
         assert!(server.view().code.is_some());
     }
+}
+
+#[test]
+#[ignore = "uses ephemeral IDs on the configured Internet relay, no workspace or system credentials"]
+fn direct_then_resume_via_relay_after_address_change() {
+    let server = Server::loopback();
+    let key = SecretKey::generate();
+    let start = |direct| {
+        let (ep, auto) = runtime().unwrap().block_on(async {
+            if direct {
+                bind(
+                    true,
+                    true,
+                    key.clone(),
+                    0,
+                    None,
+                    server.shared.notify.clone(),
+                )
+                .await
+                .unwrap()
+            } else {
+                // The original LAN route has disappeared. Reuse only the same
+                // endpoint identity and the previously granted mobile credentials.
+                let builder = Endpoint::builder(presets::Minimal)
+                    .secret_key(key.clone())
+                    .clear_ip_transports()
+                    .alpns(vec![ALPN.to_vec()]);
+                let (ep, auto) = Automatic::bind(builder, None, None).await.unwrap();
+                (ep, Some(auto))
+            }
+        });
+        let mut state = server.shared.state.lock().unwrap();
+        assert!(state.loopback);
+        state.reload().unwrap();
+        state.alive = true;
+        state.relay = true;
+        state.automatic = auto;
+        *server.endpoint.lock().unwrap() = Some(ep.clone());
+        runtime()
+            .unwrap()
+            .spawn(bridge::listen(server.shared.clone(), ep, state.generation));
+    };
+    let then = Instant::now();
+    start(true);
+    server.invite().unwrap();
+    let code = server.view().code.unwrap();
+    let phone = thread::spawn(move || Client::pair(&code, "Phone"));
+    let pending = wait_for(|| server.view().pending);
+    server.approve(&pending.id).unwrap();
+    let c = phone.join().unwrap().unwrap();
+    eprintln!("cold desktop + direct pairing {:?}", then.elapsed());
+    assert_eq!(c.link_status().path, crate::LinkPath::Direct);
+    assert_eq!(server.view().devices[0].link.path, crate::LinkPath::Direct);
+    wait_for(|| {
+        (c.relay_status().state == crate::RelayState::Ready
+            && server.view().relay_status.state == crate::RelayState::Ready)
+            .then_some(())
+    });
+    assert_eq!(c.link_status().path, crate::LinkPath::Direct);
+    let secret = zeroize::Zeroizing::new(c.credentials());
+    server.stop().unwrap();
+    wait_for(|| (c.link_status().path == crate::LinkPath::Offline).then_some(()));
+    drop(c);
+
+    let then = Instant::now();
+    start(false);
+    let restored = Client::restore(&secret).unwrap();
+    let status = restored.link_status();
+    eprintln!(
+        "stale direct address + relay resume {:?}, observed RTT {:?} ms",
+        then.elapsed(),
+        status.rtt_ms
+    );
+    assert_eq!(status.path, crate::LinkPath::Relay);
+    assert_eq!(server.view().devices[0].link.path, crate::LinkPath::Relay);
+    assert!(status.rtt_ms.is_some());
+    assert!(restored.credentials() == *secret);
+    server.revoke(&pending.id).unwrap();
+    wait_for(|| (restored.link_status().path == crate::LinkPath::Offline).then_some(()));
+    server.stop().unwrap();
 }

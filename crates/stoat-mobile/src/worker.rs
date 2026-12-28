@@ -185,7 +185,9 @@ impl Worker {
                         let _ = events.send(Reply::Verification(proof));
                     },
                 ),
-                Start::Restore(secret) => Client::restore(&secret),
+                Start::Restore(secret) => Client::restore_cancellable(&secret, || {
+                    cancel.load(Ordering::Acquire) && !forget.load(Ordering::Acquire)
+                }),
             };
             let client = match result {
                 Ok(c) => c,
