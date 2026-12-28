@@ -6,6 +6,7 @@ mod delivery;
 mod ffi;
 pub mod model;
 mod recovery;
+mod schedule;
 mod storage;
 mod sync;
 mod terminal;
@@ -108,6 +109,8 @@ pub struct Mobile {
     close_guard: bool,
     reconnect_at: Option<Instant>,
     failures: u32,
+    suspended: bool,
+    request_at: Instant,
 }
 
 impl Mobile {
@@ -168,6 +171,8 @@ impl Mobile {
             close_guard: false,
             reconnect_at: None,
             failures: 0,
+            suspended: false,
+            request_at: Instant::now(),
         }
     }
 
@@ -181,7 +186,10 @@ impl Mobile {
             None
         };
         let revision = cmd.as_ref().and_then(|e| {
-            if matches!(e.command, Command::Poll) {
+            if matches!(
+                e.command,
+                Command::Poll | Command::Write { .. } | Command::Resize { .. }
+            ) {
                 e.if_revision
             } else {
                 None
@@ -225,7 +233,8 @@ impl Mobile {
                                 p.submitted = None;
                             }
                             p.draft = text;
-                            self.save();
+                            self.store.draft(&self.local);
+                            self.changed();
                         }
                     }
                 } else {
@@ -254,13 +263,17 @@ impl Mobile {
             self.data.terminal_ready = ready;
             self.changed();
         }
+        self.data.link_wake_ms = self.link_wake();
         if revision == Some(self.data.revision)
             && self.account.request().is_none()
             && self.data.secret.is_empty()
             && !self.data.forget_secret
             && self.data.confirm_close.is_empty()
         {
-            return r#"{"unchanged":true}"#.into();
+            return match self.data.link_wake_ms {
+                Some(ms) => format!(r#"{{"unchanged":true,"link_wake_ms":{ms}}}"#),
+                None => r#"{"unchanged":true}"#.into(),
+            };
         }
         self.data.account = self.account.view(self.chinese_ui());
         self.data.account_vault = self.account.request();
@@ -379,6 +392,7 @@ impl Mobile {
             );
             return false;
         }
+        self.request_at = Instant::now();
         if mutation {
             self.mutation_pending = true;
             self.data.error.clear();
@@ -395,6 +409,7 @@ impl Mobile {
         .into();
         self.data.error.clear();
         self.data.verification.clear();
+        self.request_at = Instant::now();
         self.worker = Some(Worker::new(
             start,
             #[cfg(test)]
@@ -533,6 +548,15 @@ impl Mobile {
                 Ok(reply) => reply,
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
+                    if worker.draining() {
+                        self.stop_worker();
+                        self.data.connection = "offline".into();
+                        if !self.secret.is_empty() {
+                            self.reconnect_at = Some(Instant::now());
+                        }
+                        self.changed();
+                        return;
+                    }
                     self.failed("offline");
                     return;
                 }
@@ -554,7 +578,7 @@ impl Mobile {
                     self.data.relay_url = relay_url;
                     self.data.relay_target.clear();
                     self.relay_config = None;
-                    self.local.bind(&secret);
+                    let new_owner = self.local.bind(&secret);
                     if *self.secret != *secret {
                         self.data.secret.clone_from(&secret);
                     }
@@ -562,10 +586,15 @@ impl Mobile {
                     self.data.computer = computer;
                     self.data.verification.clear();
                     self.data.connection = "connected".into();
-                    self.failures = 0;
+                    self.idle_polls = 0;
                     self.next_list = Instant::now();
                     self.next_read = Instant::now();
-                    self.save();
+                    self.input_until = Instant::now();
+                    if new_owner {
+                        self.save()
+                    } else {
+                        self.changed()
+                    }
                 }
                 Reply::Deferred(task) => {
                     if matches!(task, Task::Refresh) {
@@ -638,6 +667,9 @@ impl Mobile {
     }
     fn tick(&mut self) {
         let now = Instant::now();
+        if self.suspended || self.worker.as_ref().is_some_and(Worker::draining) {
+            return;
+        }
         if self.reconnect_at.is_some_and(|t| now >= t) && !self.secret.is_empty() {
             self.start(Start::Restore(self.secret.clone()));
             return;
@@ -645,21 +677,20 @@ impl Mobile {
         if self.data.connection != "connected" {
             return;
         }
-        let writing = self.worker.as_ref().is_some_and(Worker::writing);
-        // Give keystrokes priority over background snapshots without starving
-        // session/offline notifications during continuous input.
-        if !self.refresh_pending && now >= self.next_list && !writing && now >= self.input_until {
-            self.refresh_pending = self.queue(Task::Refresh, Request::List);
-            let active = self
-                .sessions
-                .iter()
-                .any(|s| s.online && s.status == "running");
-            self.next_list = now + Duration::from_millis(if active { 1500 } else { 3500 });
-            if self.data.terminal {
-                return;
-            }
+        // A single ordered stream can have one outstanding request. Don't
+        // put another snapshot ahead of an edit that might arrive next.
+        if self.refresh_pending
+            || self.read_pending
+            || self.mutation_pending
+            || self.worker.as_ref().is_some_and(Worker::writing)
+        {
+            return;
         }
-        if self.read_pending || writing {
+        if now >= self.next_list && now >= self.input_until {
+            self.refresh_pending = self.queue(Task::Refresh, Request::List);
+            // A rejected snapshot must also back off instead of hot-looping.
+            // Successful replies set the normal deadline from completion.
+            self.next_list = now + Duration::from_millis(3500);
             return;
         }
         let id = self.data.active.clone();
@@ -680,6 +711,7 @@ impl Mobile {
             // Core expands detached shells. Very narrow PTYs can lose wrapped
             // output during reflow. Use an ordinary shell width and let the
             // native text view wrap it. Full-screen programs need exact cells.
+            let running = p.status == "running";
             let (mut cols, rows) = self.desired;
             if p.kind == "terminal" && !self.terminal.alternate() {
                 cols = cols.max(96);
@@ -705,12 +737,12 @@ impl Mobile {
             } else {
                 self.queue(Task::Poll(id), Request::Poll { pane })
             };
-            let delay = if self.idle_polls >= 8 {
-                550
-            } else if self.idle_polls >= 3 {
-                220
-            } else {
-                65
+            let delay = match self.idle_polls {
+                0..=2 => 85,
+                _ if running => 240,
+                3..=7 => 240,
+                8..=15 => 550,
+                _ => 1000,
             };
             self.next_read = now + Duration::from_millis(delay);
         } else {
@@ -940,8 +972,24 @@ impl Mobile {
                     close_guard,
                 },
             ) => {
+                // A welcome alone is not a usable connection if Core is down.
+                self.failures = 0;
                 self.close_guard = close_guard;
-                self.reconcile(panes, hosts)
+                self.reconcile(panes, hosts);
+                // Measure from completion: a slow List must not continually
+                // requeue itself ahead of the first frame or an attach.
+                let active = self
+                    .sessions
+                    .iter()
+                    .any(|s| s.online && s.status == "running");
+                let delay = if active {
+                    1500
+                } else if self.data.terminal && self.idle_polls >= 16 {
+                    6000
+                } else {
+                    3500
+                };
+                self.next_list = Instant::now() + Duration::from_millis(delay);
             }
             (Task::Close(id), Response::ConfirmClose(prompt)) => self.warn_close(&id, prompt),
             (
@@ -1083,7 +1131,27 @@ impl Mobile {
         match cmd {
             Poll => (),
             ReviewDraft { id, discard } => self.review_draft(id, discard),
-            SyncForeground { active } => self.sync_foreground(active),
+            SyncForeground { active, suspend } => {
+                self.sync_foreground(active);
+                if !active && !self.store.flush_edits() {
+                    self.error("未能保存本机偏好。", "Could not save local preferences.");
+                }
+                if active {
+                    self.suspended = false;
+                } else if suspend {
+                    self.suspended = true;
+                    self.receive();
+                    // An in-flight pair still belongs to the approval dialog.
+                    // Do not revoke it merely because a camera or picker hid us.
+                    if matches!(self.data.connection.as_str(), "connected" | "connecting")
+                        && let Some(worker) = &mut self.worker
+                    {
+                        worker.drain();
+                        self.data.connection = "offline".into();
+                        self.changed();
+                    }
+                }
+            }
             SyncCloud { epoch, request } => self.cloud_command(epoch, request),
             SyncSettings { action, value } => self.sync_command(&action, Zeroizing::new(value)),
             Locale { language } => {
@@ -1247,7 +1315,8 @@ impl Mobile {
                     p.mirror.pending = false;
                     p.submitted = None;
                     p.draft = text;
-                    self.save();
+                    self.store.draft(&self.local);
+                    self.changed();
                 }
             }
             Recipient { id: recipient } => {
@@ -1431,6 +1500,8 @@ impl Mobile {
                 }
                 if let Some(pane) = self.panes.get(&id).cloned() {
                     self.input_until = Instant::now() + Duration::from_millis(480);
+                    self.next_read = Instant::now();
+                    self.idle_polls = 0;
                     self.queue(
                         Task::Write(id),
                         Request::WriteEcho {

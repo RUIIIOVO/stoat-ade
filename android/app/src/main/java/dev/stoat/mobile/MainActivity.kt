@@ -79,7 +79,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        controller.foreground(false)
+        controller.foreground(false, suspendLink = !isChangingConfigurations)
         super.onStop()
     }
 }

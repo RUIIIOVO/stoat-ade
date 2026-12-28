@@ -189,6 +189,33 @@ fn paired_phone_lifecycle() {
             .unwrap()
             .contains(&format!("{line}-941"))
     });
+    // Backgrounding differs from an explicit disconnect. A command that
+    // just entered the queue must reach its original pane once before resume.
+    command(
+        &mut resumed,
+        json!({"op":"write","expected":first,"text":"printf 'suspend-%d\\n' 935\r"}),
+    );
+    command(
+        &mut resumed,
+        json!({"op":"sync_foreground","active":false,"suspend":true}),
+    );
+    let paused = wait(&mut resumed, "link suspended", |v| {
+        v["connection"] == "offline" && !server.view().devices.iter().any(|d| d.online)
+    });
+    assert_eq!(paused["link_wake_ms"], 0);
+    command(&mut resumed, json!({"op":"sync_foreground","active":true}));
+    let again = wait(&mut resumed, "foreground after write", |v| {
+        v["terminal_ready"] == true && v["screen"].as_str().unwrap().contains("suspend-935")
+    });
+    assert_eq!(again["active"], first);
+    assert_eq!(again["draft"], "隔离的草稿");
+    assert_eq!(
+        core.read(&address, 256)
+            .unwrap()
+            .matches("suspend-935")
+            .count(),
+        1
+    );
     server.revoke(&id).unwrap();
     let revoked = wait(&mut resumed, "revocation", |s| s["connection"] == "revoked");
     assert_eq!(revoked["forget_secret"], true);

@@ -129,7 +129,7 @@ pub struct Worker {
     pub(super) samples: Arc<std::sync::Mutex<Vec<Sample>>>,
     #[cfg(test)]
     pub(super) marker: Arc<AtomicUsize>,
-    work: SyncSender<(Task, Request)>,
+    work: Option<SyncSender<Work>>,
     queued_bytes: Arc<AtomicUsize>,
     pub replies: Receiver<Reply>,
     cancelled: Arc<AtomicBool>,
@@ -145,7 +145,7 @@ impl Worker {
             Self {
                 samples: Default::default(),
                 marker: Default::default(),
-                work,
+                work: Some(work),
                 queued_bytes: Default::default(),
                 replies,
                 cancelled: Default::default(),
@@ -281,7 +281,7 @@ impl Worker {
             samples,
             #[cfg(test)]
             marker,
-            work,
+            work: Some(work),
             queued_bytes,
             replies,
             cancelled,
@@ -293,7 +293,11 @@ impl Worker {
         if size > 0 {
             self.queued_bytes.fetch_add(size, Ordering::AcqRel);
         }
-        if self.work.try_send((task, request)).is_ok() {
+        if self
+            .work
+            .as_ref()
+            .is_some_and(|work| work.try_send((task, request)).is_ok())
+        {
             true
         } else {
             if size > 0 {
@@ -301,6 +305,15 @@ impl Worker {
             }
             false
         }
+    }
+    /// Backgrounding is different from cancelling. Flush the ordered
+    /// commands the user has already submitted and retire this connection.
+    /// A new foreground connection must wait for this sender to finish.
+    pub fn drain(&mut self) {
+        self.work.take();
+    }
+    pub fn draining(&self) -> bool {
+        self.work.is_none()
     }
     pub fn writing(&self) -> bool {
         self.queued_bytes.load(Ordering::Acquire) > 0
