@@ -37,9 +37,18 @@ internal fun ChatInput(
     val session = w.current ?: return
     var draft by
         remember(w.active) { mutableStateOf(TextFieldValue(w.draft, TextRange(w.draft.length))) }
-    var pending by remember(w.active) { mutableStateOf(if (w.busy) w.draft else null) }
+    var syncedText by remember(w.active) { mutableStateOf(w.draft) }
+    var pending by remember(w.active) { mutableStateOf<String?>(null) }
     var focus by remember { mutableStateOf(false) }
     LaunchedEffect(w.draft, w.busy, w.active, w.error) {
+        // The terminal snapshot can arrive after this editor has appeared.
+        // Do not replace a local edit, including uncommitted IME input.
+        if (w.draft != syncedText && draft.text == syncedText &&
+            draft.composition == null && pending == null
+        ) {
+            draft = TextFieldValue(w.draft, TextRange(w.draft.length))
+        }
+        syncedText = w.draft
         if (!w.busy && pending != null) {
             if (w.draft.isEmpty() && draft.text == pending && w.error.isEmpty())
                 draft = TextFieldValue()

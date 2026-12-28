@@ -163,34 +163,6 @@ impl Terminal {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn title_uuid_requires_our_own_launch_flags() {
-        let mut t = Terminal {
-            title: "01960f65-722a-71fd-bcac-d12c88a61035 | 01960f65-722a-71fd-bcac-d12c8...".into(),
-            ..Default::default()
-        };
-        t.extract_codex_id();
-        assert!(t.thread.is_none());
-        t.argv = vec!["codex".into(), "-c".into(), CODEX_TITLE.into()];
-        t.labels
-            .insert("stoat-log".into(), Uuid::new_v4().to_string());
-        t.extract_codex_id();
-        assert!(t.title.is_empty());
-        t.labels
-            .insert("stoat-thread".into(), t.thread.take().unwrap());
-        t.title = "Generate docs | 01960f65-722a-71fd-bcac-d12c8...".into();
-        t.extract_codex_id();
-        assert_eq!(t.title, "Generate docs");
-        assert_eq!(
-            t.thread.as_deref(),
-            Some("01960f65-722a-71fd-bcac-d12c88a61035")
-        );
-    }
-}
-
 // A terminal user may also change settings while GUI mode is hidden. Only
 // consider records from this process, not prior turns from a resumed thread.
 impl Terminal {
@@ -268,5 +240,33 @@ impl Terminal {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn title_uuid_requires_our_own_launch_flags() {
+        let mut t = Terminal {
+            title: "01960f65-722a-71fd-bcac-d12c88a61035 | 01960f65-722a-71fd-bcac-d12c8...".into(),
+            ..Default::default()
+        };
+        t.extract_codex_id();
+        assert!(t.thread.is_none());
+        t.argv = vec!["codex".into(), "-c".into(), CODEX_TITLE.into()];
+        t.labels
+            .insert("stoat-log".into(), Uuid::new_v4().to_string());
+        t.extract_codex_id();
+        assert!(t.title.is_empty());
+        t.labels
+            .insert("stoat-thread".into(), t.thread.take().unwrap());
+        t.title = "Generate docs | 01960f65-722a-71fd-bcac-d12c8...".into();
+        t.extract_codex_id();
+        assert_eq!(t.title, "Generate docs");
+        assert_eq!(
+            t.thread.as_deref(),
+            Some("01960f65-722a-71fd-bcac-d12c88a61035")
+        );
     }
 }

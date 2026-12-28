@@ -352,11 +352,24 @@ impl App {
     pub(super) fn pump(&mut self, ctx: &Context) {
         let start = Instant::now();
         while let Ok(e) = self.backend.events.try_recv() {
+            // Resolve the ticket before updating the UI. A removed host has
+            // already discarded its pending messages, including late replies.
+            let e = match e {
+                Event::Delivery(ticket, result) => {
+                    let Some(m) = self.state.pending_messages.remove(&ticket) else { continue };
+                    match result {
+                        Ok(Some(created)) => Event::Submitted(m.source, created),
+                        Ok(None) => continue,
+                        Err(reason) => Event::Rejected(m.source,m.recipient,m.text,reason),
+                    }
+                }
+                other => other,
+            };
             match e {
+                Event::Delivery(..) => unreachable!(),
                 Event::Snapshot(s) => self.reconcile(s),
-                Event::Submitted(ticket, created, mirrored) => {
-                    let Some(sent) = self.state.pending_messages.remove(&ticket) else { continue };
-                    if mirrored && let Some(p) = self.state.panes.get_mut(&sent.source) && p.created_ms == created {
+                Event::Submitted(id, created) => {
+                    if let Some(p) = self.state.panes.get_mut(&id) && p.created_ms == created {
                         p.mirror.original = None;
                     }
                 }
@@ -427,8 +440,7 @@ impl App {
                     });
                 }
                 Event::Failed(e) => self.notice(e),
-                Event::Rejected(ticket, error) => {
-                    let Some(model::Unsent{source:id, recipient:to, text,..}) = self.state.pending_messages.remove(&ticket) else { continue };
+                Event::Rejected(id, to, text, error) => {
                     let reason = if error.starts_with("draft:") {
                         self.state.settings.t(
                             "终端草稿与当前消息不一致。请到终端核对，当前草稿已保留。",

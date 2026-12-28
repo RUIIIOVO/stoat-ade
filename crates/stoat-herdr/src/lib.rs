@@ -404,6 +404,13 @@ pub fn codex_resume_locked(content: &str) -> bool {
 /// Some native menus await user input even before OSC status is available.
 /// Never infer a choice or send Enter from the chat composer while one is open.
 pub fn interactive_prompt(content: &str) -> bool {
+    // A quoted prompt in an earlier answer is not the current dialog. Only
+    // discard history when there is a recognizable, empty Codex editor.
+    let content = content.rsplit_once("\n› ").and_then(|(_, tail)| {
+        let (hint,footer)=tail.split_once('\n')?;
+        (matches!(hint.trim(),"Ask Codex to do anything" | "Ask Codex anything" | "Ask Codex to do something")
+            && footer.lines().any(|line| line.contains(" · "))).then_some(tail)
+    }).unwrap_or(content);
     codex_resume_locked(content)
         || (content.contains("Choose how you want to use Codex")
             && content.contains("Sign in with ChatGPT"))
@@ -467,6 +474,8 @@ mod prompt_tests {
             "Choose how you want to use Codex\nSign in with ChatGPT"
         ));
         assert!(interactive_prompt("Trust this folder?"));
+        assert!(!interactive_prompt("• Trust this folder?\n› Ask Codex anything\n\nmodel · /tmp"));
+        assert!(interactive_prompt("› Ask Codex anything\n\nmodel · /tmp\nTrust this folder?"));
         assert!(interactive_prompt("Select Model and Effort · Esc"));
         assert!(!interactive_prompt("› ordinary user message"));
     }

@@ -103,7 +103,8 @@ pub enum Input {
 pub enum Event {
     Choices(String, u64, stoat_link::Choices),
     Configured(u64),
-    Submitted(u64, u64, bool),
+    Delivery(u64, Result<Option<u64>, String>),
+    Submitted(u64, u64),
     Snapshot(Snapshot),
     Transcript(String, u64, Vec<crate::conversation::Entry>),
     Agents(u64, Vec<Kind>),
@@ -114,7 +115,7 @@ pub enum Event {
     InvalidPath(String),
     Failed(String),
     Offline(String),
-    Rejected(u64, String),
+    Rejected(u64, Option<u64>, String, String),
     Attached(u64, u16, u16),
     Detached(u64),
     Output(u64, Vec<u8>),
@@ -293,11 +294,8 @@ fn send_queue(rx: Receiver<Message>, sink: Sink) {
                 .client
                 .send_message(&terminal, &message.text, message.target.shell, message.expected_editor.as_deref())
         });
-        if let Err(e) = result {
-            sink.emit(Event::Rejected(message.ticket, e));
-        } else {
-            sink.emit(Event::Submitted(message.ticket, message.target.created_ms, message.expected_editor.is_some()));
-        }
+        let mirror = message.expected_editor.is_some().then_some(message.target.created_ms);
+        sink.emit(Event::Delivery(message.ticket, result.map(|()| mirror)));
     }
 }
 
@@ -391,7 +389,7 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
         let Some(client) = client.as_ref() else {
             let reason = "Herdr is offline".to_owned();
             match request {
-                Request::Send {ticket, ..} => sink.emit(Event::Rejected(ticket,reason)),
+                Request::Send {ticket, ..} => sink.emit(Event::Delivery(ticket,Err(reason))),
                 Request::Configure(id, ..) => {
                     sink.emit(Event::Configured(id));
                     sink.emit(Event::Failed(reason));
@@ -453,7 +451,7 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
                     expected_editor,
                     text,
                 }).is_err() {
-                    sink.emit(Event::Rejected(ticket,"Message queue offline".into()));
+                    sink.emit(Event::Delivery(ticket,Err("Message queue offline".into())));
                 }
                 Ok(())
             }
