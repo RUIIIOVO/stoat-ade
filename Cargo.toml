@@ -15,6 +15,7 @@ resvg = { version = "0.45", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sys-locale = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 directories = "6"
 vt100 = "0.18.1"
 rfd = "0.15"
@@ -35,6 +36,11 @@ stoat-mobile = { path = "crates/stoat-mobile" }
 # eframe's default features are disabled, so choose the native GPU backend explicitly.
 [target.'cfg(target_os = "macos")'.dependencies]
 core-text = "20.1"
+core-foundation = "0.9"
+core-graphics = "0.23"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSButton", "NSControl", "NSResponder", "NSView", "NSWindow"] }
+raw-window-handle = "0.6.2"
 ttf-parser = "0.25"
 wgpu = { version = "27", default-features = false, features = ["metal"] }
 

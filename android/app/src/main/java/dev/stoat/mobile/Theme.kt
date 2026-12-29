@@ -188,7 +188,7 @@ internal fun ActionRow(
     Row(
         Modifier.fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
-            .background(if (selected) colors.selected else Color.Transparent)
+            .background(if (selected) colors.surface else Color.Transparent)
             .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = Spacing.itemGap)
             .heightIn(min = 48.dp),
@@ -252,7 +252,7 @@ internal fun ChoiceField(
         Row(
             Modifier.fillMaxWidth().heightIn(min = Spacing.menuRow)
                 .clip(shape).background(colors.surface)
-                .border(1.dp, if (expanded) colors.accent else colors.line, shape)
+                .border(1.dp, if (expanded) colors.outline else colors.line, shape)
                 .clickable(role = Role.DropdownList) { expanded = true }
                 .padding(horizontal = Spacing.fieldInset),
             verticalAlignment = Alignment.CenterVertically,
@@ -264,6 +264,9 @@ internal fun ChoiceField(
             expanded = expanded,
             onDismissRequest = { expanded = false },
             modifier = Modifier.width(fieldWidth),
+            containerColor = colors.panel,
+            shape = RoundedCornerShape(12.dp),
+            tonalElevation = 0.dp,
             offset = androidx.compose.ui.unit.DpOffset(0.dp, Spacing.menuGap),
         ) {
             options.forEach { (key, title) ->
@@ -272,7 +275,7 @@ internal fun ChoiceField(
                     Modifier.fillMaxWidth().heightIn(min = Spacing.menuRow)
                         .padding(horizontal = Spacing.menuInset)
                         .clip(shape)
-                        .background(if (selected) colors.selected else Color.Transparent)
+                        .background(if (selected) colors.surface else Color.Transparent)
                         .clickable {
                             expanded = false
                             set(key)
@@ -281,7 +284,7 @@ internal fun ChoiceField(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     ChoiceLabel(key, title, agents)
-                    if (selected) Glyph(R.drawable.ic_check, 16, colors.accent)
+                    if (selected) Glyph(R.drawable.ic_check, 16, colors.ink)
                     else Spacer(Modifier.width(Spacing.menuTrailing))
                 }
             }

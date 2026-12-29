@@ -18,6 +18,7 @@ pub struct Target {
     pub address: String,
     pub created_ms: u64,
     pub shell: bool,
+    pub codex_thread: Option<String>,
     pub remote: Option<(String, String)>,
     pub kind: Kind,
 }
@@ -49,6 +50,11 @@ impl Target {
         {
             return Err("The agent is no longer running in this terminal".into());
         }
+        if let Some(history) = &t.codex_resume
+            && self.codex_thread.as_ref() != Some(&history.id)
+        {
+            return Err("Codex switched conversations. Wait for the history tab to open.".into());
+        }
         if t.status.as_ref().is_some_and(|s| {
             matches!(
                 s.state.as_str(),
@@ -73,6 +79,13 @@ pub struct Launch {
 pub enum Request {
     Configure(u64, Target, String, String),
     RetryResume(Target),
+    PreserveCodex {
+        pane: u64,
+        target: Target,
+        resumed: String,
+        previous: Option<String>,
+        cwd: String,
+    },
     Refresh,
     Visible(Vec<(String, u64)>),
     Discover(u64, Option<String>),
@@ -109,8 +122,14 @@ pub enum Event {
     Transcript(String, u64, Vec<crate::conversation::Entry>),
     Agents(u64, Vec<Kind>),
     Created(Launch, Box<Terminal>),
+    CodexPreserved {
+        pane: u64,
+        live: Box<Terminal>,
+        original: Box<Terminal>,
+    },
+    PreserveFailed(u64, String),
     Closed(u64),
-    ConfirmClose(u64),
+    ConfirmClose(u64, bool),
 
     InvalidPath(String),
     Failed(String),
@@ -291,9 +310,12 @@ fn send_queue(rx: Receiver<Message>, sink: Sink) {
             message.target.confirm_agent(&terminal)?;
             // Shell-launched agents can return to an ordinary shell. Ask
             // Core to recheck their reported state at delivery time.
-            message
-                .client
-                .send_message(&terminal, &message.text, message.target.shell, message.expected_editor.as_deref())
+            message.client.send_message(
+                &terminal,
+                &message.text,
+                message.target.shell,
+                message.expected_editor.as_deref(),
+            )
         });
         if let Err(e) = result {
             sink.emit(Event::Rejected(
@@ -409,6 +431,9 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
                     sink.emit(Event::Failed(reason));
                 }
                 Request::Attach(id, ..) => sink.emit(Event::Detached(id)),
+                Request::PreserveCodex { pane, .. } => {
+                    sink.emit(Event::PreserveFailed(pane, reason))
+                }
                 _ => sink.emit(Event::Failed(reason)),
             }
             continue;
@@ -416,6 +441,37 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
         let mut invalidate = true;
         let result = match request {
             Request::Refresh | Request::Visible(_) => Ok(()),
+            Request::PreserveCodex {
+                pane,
+                target,
+                resumed,
+                previous,
+                cwd,
+            } => {
+                let result = target.live(client).and_then(|live| {
+                    if live.agent.as_deref() != Some("codex")
+                        || live
+                            .codex_resume
+                            .as_ref()
+                            .is_none_or(|history| history.id != resumed)
+                        || previous.as_ref() == Some(&resumed)
+                    {
+                        return Err("Codex changed while restoring the conversation".to_owned());
+                    }
+                    let original = client.reopen_codex(
+                        &cwd,
+                        previous.as_deref(),
+                        (live.cols.max(1), live.rows.max(1)),
+                    )?;
+                    Ok(Event::CodexPreserved {
+                        pane,
+                        live: Box::new(live),
+                        original: Box::new(original),
+                    })
+                });
+                sink.emit(result.unwrap_or_else(|e| Event::PreserveFailed(pane, e)));
+                Ok(())
+            }
             Request::RetryResume(target) => target
                 .live(client)
                 .and_then(|t| client.retry_stale_resume(&t)),
@@ -474,9 +530,14 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
                 .live(client)
                 .and_then(|_| client.label(&target.address, "title", &title)),
             Request::Close(id, target, confirm) => target.live(client).and_then(|t| {
-                if confirm && (t.has_active_task() || (t.agent.is_some() && client.read(&t.address, 0).ok()
-                    .is_some_and(|screen| t.editor(&screen).is_some_and(|v| v.draft.as_deref() != Some(""))))) {
-                    sink.emit(Event::ConfirmClose(id));
+                let draft = confirm
+                    && t.agent.is_some()
+                    && client.read(&t.address, 0).ok().is_some_and(|screen| {
+                        t.editor(&screen)
+                            .is_some_and(|v| v.draft.as_deref() != Some(""))
+                    });
+                if confirm && (t.has_active_task() || draft) {
+                    sink.emit(Event::ConfirmClose(id, draft));
                     Ok(())
                 } else {
                     client

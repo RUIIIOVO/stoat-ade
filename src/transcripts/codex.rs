@@ -4,6 +4,13 @@ use super::{Entry, Log, Value};
 
 impl Log {
     pub(super) fn codex(&mut self, record: &Value) -> bool {
+        let before = self.entries.len();
+        let dirty = self.codex_event(record);
+        self.stamp(before, record);
+        dirty
+    }
+
+    fn codex_event(&mut self, record: &Value) -> bool {
         let p = &record["payload"];
         let Some(kind) = p["type"].as_str() else {
             return false;
@@ -94,9 +101,9 @@ impl Log {
         // repeated message in a later turn must remain a separate message.
         let duplicate = self.last_codex_item == Some(!item)
             && match (role, self.entries.last()) {
-                ("summary", Some(Entry::Thinking(previous)))
-                | ("user", Some(Entry::User(previous)))
-                | ("assistant", Some(Entry::Reply(previous))) => previous == text,
+                ("summary", Some(Entry::Thinking(previous))) => previous == text,
+                ("user", Some(Entry::User(previous)))
+                | ("assistant", Some(Entry::Reply(previous))) => previous.text == text,
                 _ => false,
             };
         if duplicate {

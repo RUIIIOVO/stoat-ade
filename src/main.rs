@@ -2,6 +2,8 @@
 mod app;
 mod conversation;
 mod layout;
+#[cfg(target_os = "macos")]
+mod macos;
 mod phone;
 mod settings;
 mod spacing;

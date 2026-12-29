@@ -22,14 +22,30 @@ struct Session {
     choices: stoat_link::Choices,
     earlier: usize,
     hold_scroll: bool,
+    selection: thread::Selection,
     tried_resume: bool,
     handoff_until: Option<std::time::Instant>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Message {
+    pub text: String,
+    pub time: Option<String>,
+}
+
+impl From<&str> for Message {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            time: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Entry {
-    User(String),
-    Reply(String),
+    User(Message),
+    Reply(Message),
     Thinking(String),
     Tool { command: String, output: String },
     File { path: String, diff: String },
@@ -93,12 +109,43 @@ fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-pub fn show(ui: &mut Ui, app: &mut App, id: u64) {
+// ScrollArea ignores wheel events during a drag. Route them only to the
+// selection owner, and keep scrolling while the pointer rests on an edge.
+fn scroll_selection(ui: &Ui, viewport: Rect) {
+    let Some(pointer) = ui.ctx().pointer_interact_pos() else {
+        return;
+    };
+    let (wheel, dt) = ui.input_mut(|i| {
+        (
+            std::mem::take(&mut i.smooth_scroll_delta.y),
+            i.stable_dt.min(0.05),
+        )
+    });
+    let edge = (viewport.height() * 0.2).min(20.);
+    let top = viewport.top() + edge - pointer.y;
+    let bottom = pointer.y - (viewport.bottom() - edge);
+    let speed = (top.max(0.) - bottom.max(0.)) * 16.;
+    let delta = if wheel != 0. {
+        wheel
+    } else {
+        speed.clamp(-900., 900.) * dt
+    };
+    let content = ui.min_rect();
+    let delta = delta.clamp(
+        (viewport.bottom() - content.bottom()).min(0.),
+        (viewport.top() - content.top()).max(0.),
+    );
+    if delta != 0. {
+        ui.scroll_with_delta(egui::vec2(0., delta));
+    }
+}
+
+pub fn show(ui: &mut Ui, app: &mut App, id: u64, multi: bool) {
     let Some(pane) = app.state.panes.get(&id) else {
         return;
     };
     let terminal = pane.cli || pane.kind == Kind::Terminal;
-    let request = app.focus == Some(id) && !app.blocked();
+    let request = app.focus == Some(id) && app.state.active == Some(id) && !app.blocked();
     if request {
         app.focus = None;
     }
@@ -110,20 +157,39 @@ pub fn show(ui: &mut Ui, app: &mut App, id: u64) {
         }
         session.terminal.show(ui, app, id, request);
     } else {
+        // Text selection uses a distinct background, independent of pane focus.
+        let c = crate::visual::palette(ui.ctx());
+        let amount = if ui.visuals().dark_mode { 0.30 } else { 0.22 };
+        let selection = &mut ui.visuals_mut().selection;
+        selection.bg_fill = c.canvas.lerp_to_gamma(c.accent, amount);
+        selection.stroke.color = c.ink;
         session.tried_resume = false;
         if let Some(deadline) = session.handoff_until {
             let pane = app.state.panes.get_mut(&id).unwrap();
-            if pane.mirror.pending && pane.recipient.is_none()
-                && !matches!(pane.status, crate::app::Status::Waiting | crate::app::Status::Running)
-                && let Some(edit) = stoat_herdr::editor(pane.kind.icon(), &session.terminal.live_screen())
+            if pane.mirror.pending
+                && pane.recipient.is_none()
+                && !matches!(
+                    pane.status,
+                    crate::app::Status::Waiting | crate::app::Status::Running
+                )
+                && let Some(edit) =
+                    stoat_herdr::editor(pane.kind.icon(), &session.terminal.live_screen())
             {
-                stoat_link::desktop::models::apply_footer(&mut session.choices, pane.kind.icon(), edit.footer);
-                if let Some(text) = edit.draft && pane.mirror.capture(&mut pane.draft, text) {
+                stoat_link::desktop::models::apply_footer(
+                    &mut session.choices,
+                    pane.kind.icon(),
+                    edit.footer,
+                );
+                if let Some(text) = edit.draft
+                    && pane.mirror.capture(&mut pane.draft, text)
+                {
                     let key = egui::Id::new(("draft", id));
                     let mut state = egui::TextEdit::load_state(ui.ctx(), key).unwrap_or_default();
-                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
-                        egui::text::CCursor::new(pane.draft.chars().count())
-                    )));
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(
+                            egui::text::CCursor::new(pane.draft.chars().count()),
+                        )));
                     state.store(ui.ctx(), key);
                 }
             }
@@ -131,13 +197,15 @@ pub fn show(ui: &mut Ui, app: &mut App, id: u64) {
                 session.handoff_until = None;
                 pane.mirror.pending = false;
             } else {
-                ui.ctx().request_repaint_after(deadline.saturating_duration_since(std::time::Instant::now()));
+                ui.ctx().request_repaint_after(
+                    deadline.saturating_duration_since(std::time::Instant::now()),
+                );
             }
         }
         let area = ui.available_rect_before_wrap();
         let width = (area.width() - 2. * gutter(area.width())).clamp(1., 760.);
         let mut body = Rect::from_center_size(area.center(), egui::vec2(width, area.height()));
-        body.max.y = composer::show(ui, app, id, body, &mut session, request) - sp::ITEM_GAP;
+        body.max.y = composer::show(ui, app, id, body, &mut session, request, multi) - sp::ITEM_GAP;
         body.min.y += sp::ITEM_GAP;
         if body.is_positive() {
             thread::show(ui, app, id, body, &mut session);

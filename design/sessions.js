@@ -109,7 +109,7 @@ function pickerList(panel, { renderGroup, renderItem, choose, actions, onHighlig
     if (!row || items[Number(row.id.slice(6))].run) return;
     ev.preventDefault();
     ev.stopPropagation();
-    actions(items[Number(row.id.slice(6))], row);
+    actions(items[Number(row.id.slice(6))], row, { x: ev.clientX, y: ev.clientY });
   };
   panel.onkeydown = (ev) => {
     if (actions && cursor >= 0 && !items[cursor].run && !ev.isComposing &&
@@ -201,7 +201,7 @@ function sessionPicker(trigger, source = null, startWithCreate = false) {
   previousTrigger = trigger;
   app.inert = true;
   overlay.innerHTML = `<div class="layer modal pickerLayer">
-    <section class="dialog picker sessionPicker${entries.length >= 7 ? ' longList' : ''}" role="dialog" aria-modal="true" aria-label="${title}">
+    <section class="dialog picker sessionPicker${startWithCreate ? ' quickCreate' : ''}" role="dialog" aria-modal="true" aria-label="${title}">
       <header class="pickerHeader">
         <label class="pickerSearch">${icon(choosing ? 'at-sign' : 'search')}
           <input id="findSession" type="search" autocomplete="off" spellcheck="false" role="combobox"
@@ -277,13 +277,13 @@ function sessionPicker(trigger, source = null, startWithCreate = false) {
       return pickerRow(index, body, description.join(' · '), current,
         [...description, last].filter(Boolean).join('\n'));
     },
-    actions({ id }, anchor) {
+    actions({ id }, anchor, point = null) {
       const rect = anchor.getBoundingClientRect();
       const refreshed = hasResult(panes[id]) && !panes[id].resultRead;
       const scroll = $('#matches').scrollTop;
       markResultRead(id);
       panel.inert = true;
-      showMenu(rect, sessionOptions(id));
+      showMenu(rect, sessionOptions(id), '', point);
       overlay.onBack = () => {
         $('.popover').parentElement.remove();
         panel.inert = false;

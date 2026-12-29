@@ -386,3 +386,23 @@ fn pi_multi_edit_results_and_redacted_blocks() {
         ]
     );
 }
+
+#[test]
+fn multilingual_codex_utf8() {
+    for &(lang, sample) in crate::visual::languages::SAMPLES {
+        let mut log = Log::default();
+        for kind in ["user_message", "agent_message"] {
+            let record = json!({"type":"event_msg","payload":{"type":kind,"message":sample}});
+            let encoded = serde_json::to_vec(&record).unwrap();
+            assert!(
+                log.codex(&serde_json::from_slice(&encoded).unwrap()),
+                "{lang}"
+            );
+        }
+        assert_eq!(
+            log.entries,
+            [Entry::User(sample.into()), Entry::Reply(sample.into())],
+            "{lang}"
+        );
+    }
+}

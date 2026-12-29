@@ -107,10 +107,21 @@ const fn unbound(id: &'static str, zh: &'static str, en: &'static str) -> Action
 const ACTIONS: &[Action] = &[
     binding(
         "focusSwitch",
-        "侧栏与输入框切换焦点",
-        "Switch sidebar and input focus",
+        "在侧栏和主区域间切换焦点",
+        "Switch focus between sidebar and content",
         CMD,
         Key::E,
+    ),
+    binding(
+        "focusEditor",
+        "聚焦输入框",
+        "Focus message input",
+        if cfg!(target_os = "macos") {
+            CMD
+        } else {
+            CTRL | SHIFT
+        },
+        Key::L,
     ),
     binding(
         "paneLeft",
@@ -174,8 +185,7 @@ const ACTIONS: &[Action] = &[
     unbound("claude", "新建 Claude Code 对话", "New Claude Code chat"),
     unbound("pi", "新建 Pi 对话", "New Pi chat"),
     unbound("terminal", "新建终端", "New terminal"),
-    unbound("focusTree", "聚焦目录树", "Focus folders"),
-    unbound("focusEditor", "回到输入框", "Focus input"),
+    unbound("focusTree", "聚焦侧栏", "Focus sidebar"),
     unbound("nextPane", "下一个窗格", "Next pane"),
     binding("space", "新建工作空间", "New workspace", CMD, Key::N),
     binding("new", "新建标签页", "New tab", CMD, Key::T),
@@ -218,10 +228,12 @@ impl Settings {
     }
 
     fn binding(&self, action: &Action) -> Option<Chord> {
-        self.bindings
-            .get(action.id)
-            .copied()
-            .unwrap_or(action.default)
+        // An existing custom shortcut takes precedence over new defaults.
+        self.bindings.get(action.id).copied().unwrap_or_else(|| {
+            action
+                .default
+                .filter(|key| !self.bindings.values().any(|v| v.as_ref() == Some(key)))
+        })
     }
     fn set_binding(&mut self, action: &Action, key: Option<Chord>) {
         if action.default == key {
@@ -252,6 +264,16 @@ impl Settings {
     /// Consume only the exact modifier combination. egui's consume_key allows
     /// extra shift or alt, which would conflate split down with split right.
     pub fn action(&self, ctx: &Context) -> Option<&'static str> {
+        self.take_action(ctx, |_| true)
+    }
+
+    pub(super) fn focus_action(&self, ctx: &Context) -> Option<&'static str> {
+        self.take_action(ctx, |id| {
+            matches!(id, "focusSwitch" | "focusTree" | "focusEditor")
+        })
+    }
+
+    fn take_action(&self, ctx: &Context, accept: impl Fn(&str) -> bool) -> Option<&'static str> {
         ctx.input_mut(|i| {
             let mut triggered = None;
             i.events.retain(|event| {
@@ -263,6 +285,7 @@ impl Settings {
                     ..
                 } = event
                     && let Some(a) = self.lookup(Chord::from_event(*key, *modifiers))
+                    && accept(a.id)
                 {
                     if !*repeat && triggered.is_none() {
                         triggered = Some(a.id);

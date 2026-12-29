@@ -44,6 +44,9 @@ fn terminal_host(t: &Terminal) -> Option<u64> {
     }
 }
 fn pane_title(t: &Terminal, kind: Kind) -> String {
+    if t.codex_resume.is_some() && !t.title.is_empty() {
+        return t.title.clone();
+    }
     if let Some(name) = t.labels.get("title").filter(|name| !name.trim().is_empty()) {
         return name.clone();
     }
@@ -125,6 +128,7 @@ impl App {
     }
     fn forget(&mut self, id: u64) {
         let was_active = self.state.active == Some(id);
+        self.preserving.remove(&id);
         self.state.forget(id);
         self.backend.input(Input::Detach(id));
         self.attaching.remove(&id);
@@ -133,9 +137,9 @@ impl App {
         self.sizes.remove(&id);
         conversation::remove(&mut self.conversation_ui, id);
         if was_active {
-            self.focus = self.state.active;
+            self.focus = self.state.auto_focus_target();
         }
-        if self.close_pending == Some(id) {
+        if self.close_pending.is_some_and(|(pane, _)| pane == id) {
             self.close_pending = None;
         }
     }
@@ -193,7 +197,9 @@ impl App {
             .filter(|p| p.kind == kind)
             .map_or(self.state.settings.start_terminal, |p| p.cli);
         let cli = kind == Kind::Terminal || launch.as_ref().map_or(inherited, |s| s.cli);
-        let cwd = if t.cwd.is_empty() {
+        let cwd = if let Some(history) = &t.codex_resume {
+            history.cwd.clone()
+        } else if t.cwd.is_empty() {
             launch
                 .as_ref()
                 .map(|s| s.path.clone())
@@ -209,6 +215,7 @@ impl App {
             address: t.address.clone(),
             title: pane_title(&t, kind),
             created_ms: t.created_ms,
+            codex_thread: t.thread.clone(),
             cli,
             read: false,
             renamed: false,
@@ -228,6 +235,67 @@ impl App {
         }
         Some(id)
     }
+    // Keep the existing attachment (and the history reader keyed by its
+    // address) with the resumed conversation. Replace just its old layout
+    // leaf so the original tab, split ratios, sibling panes and draft survive.
+    fn preserve_codex(&mut self, id: u64, live: Terminal, original: Terminal) {
+        self.preserving.remove(&id);
+        let Some(history) = live.codex_resume.as_ref() else {
+            return;
+        };
+        let Some((s, t)) = self.state.locate(id) else {
+            return;
+        };
+        let Some(current) = self.state.panes.get(&id) else {
+            return;
+        };
+        if current.address != live.address
+            || current.created_ms != live.created_ms
+            || current.codex_thread.as_ref() == Some(&history.id)
+        {
+            return;
+        }
+        let mut prior = current.clone();
+        prior.id = self.state.next_id();
+        prior.address = original.address.clone();
+        prior.created_ms = original.created_ms;
+        prior.codex_thread = original
+            .thread
+            .clone()
+            .or_else(|| original.labels.get("stoat-thread").cloned());
+        prior.mirror = Default::default();
+        prior.status = state_of(&original);
+        if !prior.renamed && prior.codex_thread.is_none() {
+            prior.title = Kind::Codex.name().to_owned();
+        }
+        self.state.spaces[s].tabs[t].replace_pane(id, prior.id);
+        self.sizes
+            .insert(prior.id, (original.cols.max(1), original.rows.max(1)));
+        for pane in self.state.panes.values_mut() {
+            if pane.recipient == Some(id) {
+                pane.recipient = Some(prior.id);
+            }
+        }
+        self.state.panes.insert(prior.id, prior);
+        let mut resumed = self.state.panes.remove(&id).unwrap();
+        resumed.codex_thread = Some(history.id.clone());
+        resumed.cwd = history.cwd.clone();
+        resumed.title = pane_title(&live, Kind::Codex);
+        resumed.renamed = false;
+        resumed.recipient = None;
+        resumed.draft.clear();
+        resumed.mirror = Default::default();
+        resumed.cli = false;
+        resumed.read = self.state.active == Some(id);
+        self.state.place(resumed, None, None);
+        if self.state.active == Some(id) {
+            self.state.zoom = None;
+            self.workspace_ui.reveal_active();
+            self.focus = self.state.auto_focus_target();
+        }
+        self.save_workspace();
+    }
+
     fn reconcile(&mut self, snapshot: Snapshot) {
         self.offline = None;
         let mut online = HashSet::from([0]);
@@ -287,9 +355,38 @@ impl App {
                 self.created(t, None);
                 continue;
             };
-            let Some(p) = self.state.panes.get_mut(&id) else {
+            if let Some(previous) = t.codex_resume.as_ref().and_then(|h| h.previous.as_ref())
+                && let Some(p) = self.state.panes.get_mut(&id)
+                && p.codex_thread.is_none()
+            {
+                p.codex_thread = Some(previous.clone());
+            }
+            let Some(pane) = self.state.panes.get(&id) else {
                 continue;
             };
+            if let Some(history) = &t.codex_resume
+                && t.agent.as_deref() == Some("codex")
+                && pane.codex_thread.as_ref() != Some(&history.id)
+                && !pane.shell
+                && pane.host == 0
+            {
+                // Leave the CLI alone until the user returns to the chat view.
+                if !pane.cli && !self.preserving.contains_key(&id) {
+                    self.preserving.insert(id, history.id.clone());
+                    self.backend.request(Request::PreserveCodex {
+                        pane: id,
+                        target: self.target(pane),
+                        resumed: history.id.clone(),
+                        previous: pane.codex_thread.clone(),
+                        cwd: pane.cwd.clone(),
+                    });
+                }
+                continue;
+            }
+            let p = self.state.panes.get_mut(&id).unwrap();
+            if let Some(thread) = &t.thread {
+                p.codex_thread = Some(thread.clone());
+            }
             if let Some(kind) = t.agent.as_deref().and_then(Kind::parse) {
                 p.kind = kind;
             } else if p.shell || t.foreground.is_some() {
@@ -303,17 +400,23 @@ impl App {
                 p.read = false;
             }
             if !p.renamed
-                || t.labels
-                    .get("title")
-                    .is_some_and(|name| !name.trim().is_empty())
+                || (t.codex_resume.is_none()
+                    && t.labels
+                        .get("title")
+                        .is_some_and(|name| !name.trim().is_empty()))
             {
                 p.title = pane_title(&t, p.kind);
             }
             let current = t
-                .foreground
+                .codex_resume
                 .as_ref()
-                .map(|fg| &fg.cwd)
-                .filter(|s| !s.is_empty())
+                .map(|history| &history.cwd)
+                .or_else(|| {
+                    t.foreground
+                        .as_ref()
+                        .map(|fg| &fg.cwd)
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or(&t.cwd);
             if !current.is_empty() {
                 p.cwd = current.clone();
@@ -345,7 +448,7 @@ impl App {
         }
         if self.state.active.is_none() && self.state.settings.restore {
             self.state.active = self.state.panes.keys().next().copied();
-            self.focus = self.state.active;
+            self.focus = self.state.auto_focus_target();
         }
     }
     pub(super) fn pump(&mut self, ctx: &Context) {
@@ -354,7 +457,9 @@ impl App {
             match e {
                 Event::Snapshot(s) => self.reconcile(s),
                 Event::Submitted(id, created) => {
-                    if let Some(p) = self.state.panes.get_mut(&id) && p.created_ms == created {
+                    if let Some(p) = self.state.panes.get_mut(&id)
+                        && p.created_ms == created
+                    {
                         p.mirror.original = None;
                     }
                 }
@@ -382,10 +487,31 @@ impl App {
                 Event::Created(spec, t) => {
                     self.created(*t, Some(spec));
                 }
+                Event::CodexPreserved {
+                    pane,
+                    live,
+                    original,
+                } => {
+                    self.preserve_codex(pane, *live, *original);
+                }
+                Event::PreserveFailed(id, reason) => {
+                    if let Some(thread) = self.preserving.remove(&id)
+                        && let Some(pane) = self.state.panes.get_mut(&id)
+                    {
+                        // Avoid repeatedly launching a replacement on every refresh.
+                        pane.codex_thread = Some(thread);
+                        self.notice(format!(
+                            "{} {reason}",
+                            self.state
+                                .settings
+                                .t("未能保留原窗格。", "Could not preserve the original pane.")
+                        ));
+                    }
+                }
                 Event::Closed(id) => self.forget(id),
-                Event::ConfirmClose(id) => {
+                Event::ConfirmClose(id, draft) => {
                     if self.state.panes.contains_key(&id) {
-                        self.close_pending = Some(id);
+                        self.close_pending = Some((id, draft));
                     }
                 }
                 Event::Agents(host, list) => {
@@ -426,19 +552,20 @@ impl App {
                 }
                 Event::Failed(e) => self.notice(e),
                 Event::Rejected(id, to, text, error) => {
-                    let reason = if error.starts_with("draft:") {
-                        self.state.settings.t(
+                    let reason =
+                        if error.starts_with("draft:") {
+                            self.state.settings.t(
                             "终端草稿与当前消息不一致。请到终端核对，当前草稿已保留。",
                             "Check the draft in the terminal first. Your chat draft is saved.",
                         ).to_owned()
-                    } else if error.starts_with("blocked:") {
-                        self.state.settings.t(
+                        } else if error.starts_with("blocked:") {
+                            self.state.settings.t(
                             "请先在目标终端处理当前提示。当前草稿已保留。",
                             "Finish the prompt in the target terminal first. Your draft is saved.",
                         ).to_owned()
-                    } else {
-                        error
-                    };
+                        } else {
+                            error
+                        };
                     self.reject(id, to, text, reason)
                 }
                 Event::Attached(id, w, h) => {

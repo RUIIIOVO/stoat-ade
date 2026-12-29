@@ -4798,6 +4798,9 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 name = "stoat"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "core-foundation 0.9.4",
+ "core-graphics",
  "core-text",
  "directories",
  "eframe",
@@ -4805,8 +4808,11 @@ dependencies = [
  "font-kit",
  "glob",
  "linkify",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "pulldown-cmark",
  "qrcode",
+ "raw-window-handle",
  "resvg",
  "rfd",
  "rqrr",

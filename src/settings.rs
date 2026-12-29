@@ -15,7 +15,9 @@ use crate::{
     visual::{icon, palette},
 };
 use controls::*;
-use egui::{Align2, Context, Key, Popup, Rect, ScrollArea, Ui, UiBuilder, pos2, vec2};
+use egui::{
+    Align2, Context, FocusDirection, Id, Key, Popup, Rect, ScrollArea, Ui, UiBuilder, pos2, vec2,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::LazyLock};
 
@@ -69,6 +71,7 @@ pub struct Settings {
     theme: Appearance,
     pub hosts: Vec<Host>,
     pub restore: bool,
+    pub auto_focus_input: bool,
     pub confirm: bool,
     pub send_with_command: bool,
     pub start_terminal: bool,
@@ -94,6 +97,7 @@ impl Default for Settings {
                 agent: None,
             }],
             restore: true,
+            auto_focus_input: true,
             confirm: true,
             send_with_command: false,
             start_terminal: false,
@@ -178,6 +182,16 @@ enum Section {
 }
 
 impl Section {
+    const ALL: [Self; 7] = [
+        Self::General,
+        Self::Appearance,
+        Self::Agents,
+        Self::Terminal,
+        Self::Shortcuts,
+        Self::Hosts,
+        Self::Mobile,
+    ];
+
     fn info(self, s: &Settings) -> (&'static str, &'static str) {
         match self {
             Self::General => ("sliders", s.t("通用", "General")),
@@ -194,6 +208,7 @@ impl Section {
 #[derive(Default)]
 pub struct SettingsUi {
     section: Section,
+    return_focus: Option<(Section, Id)>,
     query: String,
     recording: Option<&'static str>,
     shortcut_scroll: f32,
@@ -216,6 +231,94 @@ enum Dialog {
 }
 
 impl SettingsUi {
+    // Use real widget focus so tabbing or clicking a control immediately
+    // gives arrow keys back to the editor, dropdown or shortcut recorder.
+    fn navigate(&mut self, ui: &Ui, settings: &Settings, compact: bool) -> bool {
+        let ctx = ui.ctx();
+        if self.recording.is_some() || self.dialog.is_some() || Popup::is_any_open(ctx) {
+            return false;
+        }
+        let section_id = |section| {
+            if compact {
+                ui.make_persistent_id("section-menu")
+            } else {
+                ui.make_persistent_id(("section", section))
+            }
+        };
+        let focus = ctx.memory(|m| m.focused());
+        let index = Section::ALL.iter().position(|&section| {
+            (!compact || section == self.section) && focus == Some(section_id(section))
+        });
+        let action = settings.focus_action(ctx);
+        if action == Some("focusEditor") || (action == Some("focusSwitch") && index.is_some()) {
+            return true;
+        }
+        if matches!(action, Some("focusSwitch" | "focusTree")) {
+            if index.is_none() {
+                self.return_focus = focus.map(|id| (self.section, id));
+            }
+        } else {
+            let Some(index) = index else { return false };
+            let key = ctx.input_mut(|i| {
+                if !i.modifiers.is_none() {
+                    return None;
+                }
+                [
+                    Key::ArrowUp,
+                    Key::ArrowDown,
+                    Key::ArrowRight,
+                    Key::Home,
+                    Key::End,
+                ]
+                .into_iter()
+                .find(|&k| i.consume_key(egui::Modifiers::NONE, k))
+            });
+            let count = Section::ALL.len();
+            let next = match key {
+                Some(Key::ArrowUp) => (index + count - 1) % count,
+                Some(Key::ArrowDown) => (index + 1) % count,
+                Some(Key::Home) => 0,
+                Some(Key::End) => count - 1,
+                Some(Key::ArrowRight) => {
+                    self.section = Section::ALL[index];
+                    return true;
+                }
+                _ => return false,
+            };
+            self.section = Section::ALL[next];
+        }
+        ctx.memory_mut(|m| {
+            m.move_focus(FocusDirection::None);
+            m.request_focus(section_id(self.section));
+        });
+        ctx.request_repaint();
+        false
+    }
+
+    fn focus_body(&mut self, ctx: &Context) {
+        let previous = self.return_focus.take().filter(|&(section, id)| {
+            section == self.section
+                && ctx.read_response(id).is_some_and(|r| {
+                    r.enabled()
+                        && r.rect.center().y
+                            >= ctx.content_rect().top() + header_top(ctx) + HEADER_HEIGHT
+                })
+        });
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+            if let Some((_, id)) = previous {
+                m.move_focus(FocusDirection::None);
+                m.request_focus(id);
+            } else {
+                // Invoked after the navigation and before the section is drawn.
+                m.move_focus(FocusDirection::Next);
+            }
+        });
+        ctx.request_repaint();
+    }
+
     pub fn open_shortcuts(&mut self) {
         *self = Self {
             section: Section::Shortcuts,
@@ -242,17 +345,16 @@ impl SettingsUi {
     }
 }
 
-const HEADER_TOP: f32 = sp::SECTION_GAP;
+fn header_top(ctx: &Context) -> f32 {
+    sp::SECTION_GAP.max(crate::workspace::native_row_height(ctx))
+}
+
 const HEADER_HEIGHT: f32 = sp::ROW;
-const SETTINGS_START: f32 = HEADER_TOP + HEADER_HEIGHT + sp::SETTINGS_GAP;
 
 fn back_button(ui: &Ui, s: &Settings, origin: egui::Pos2) -> bool {
     let p = palette(ui.ctx());
-    let title = s.t("返回工作区", "Back to workspace");
-    let back = Rect::from_min_size(
-        origin,
-        vec2(if s.zh() { 128. } else { 184. }, HEADER_HEIGHT),
-    );
+    let title = s.t("返回", "Back");
+    let back = Rect::from_min_size(origin, vec2(88., HEADER_HEIGHT));
     let response = hit(ui, back, "settings-back", title);
     let hover = crate::visual::hover(&response);
     ui.painter()
@@ -276,35 +378,26 @@ fn back_button(ui: &Ui, s: &Settings, origin: egui::Pos2) -> bool {
     response.clicked()
 }
 
-fn sidebar(ui: &mut Ui, app: &mut App, rect: Rect) -> bool {
+fn sidebar(ui: &mut Ui, app: &mut App, rect: Rect) -> (bool, bool) {
     let s = &app.state.settings;
     let p = palette(ui.ctx());
-    let back = back_button(ui, s, rect.min + vec2(0., HEADER_TOP));
+    let top = header_top(ui.ctx());
+    let back = back_button(ui, s, rect.min + vec2(0., top));
     let mut nav = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(
-        rect.min + vec2(0., SETTINGS_START),
+        rect.min + vec2(0., top + HEADER_HEIGHT + sp::SETTINGS_GAP),
         rect.max,
     )));
-    ScrollArea::vertical()
+    let focus_body = ScrollArea::vertical()
         .id_salt("settings-rail")
         .show(&mut nav, |ui| {
+            let focus_body = app.settings_ui.navigate(ui, s, false);
             let highlight = ui.painter().add(egui::Shape::Noop);
             let selected = app.settings_ui.section;
             ui.spacing_mut().item_spacing.y = 0.;
+            let groups = Section::ALL.split_at(5);
             for (title, sections) in [
-                (
-                    s.t("偏好设置", "Preferences"),
-                    &[
-                        Section::General,
-                        Section::Appearance,
-                        Section::Agents,
-                        Section::Terminal,
-                        Section::Shortcuts,
-                    ][..],
-                ),
-                (
-                    s.t("连接", "Connections"),
-                    &[Section::Hosts, Section::Mobile][..],
-                ),
+                (s.t("偏好设置", "Preferences"), groups.0),
+                (s.t("连接", "Connections"), groups.1),
             ] {
                 let h = row_rect(ui, 20.);
                 text(
@@ -321,6 +414,7 @@ fn sidebar(ui: &mut Ui, app: &mut App, rect: Rect) -> bool {
                     let row = row_rect(ui, sp::ROW);
                     let resp = hit(ui, row, ("section", section), title);
                     if resp.clicked() {
+                        resp.request_focus();
                         app.settings_ui.section = section;
                         app.settings_ui.recording = None;
                         ui.ctx().request_repaint();
@@ -339,7 +433,7 @@ fn sidebar(ui: &mut Ui, app: &mut App, rect: Rect) -> bool {
                         row.left_center() + vec2(sp::ROW_INSET + sp::TREE_ICON * 0.5, 0.),
                         glyph,
                         20.,
-                        p.muted.lerp_to_gamma(p.accent, weight),
+                        p.muted.lerp_to_gamma(p.ink, weight),
                     );
                     text(
                         ui,
@@ -353,8 +447,10 @@ fn sidebar(ui: &mut Ui, app: &mut App, rect: Rect) -> bool {
                 }
                 ui.add_space(sp::SETTINGS_GAP - sp::DETAIL_GAP);
             }
-        });
-    back
+            focus_body
+        })
+        .inner;
+    (back, focus_body)
 }
 
 pub fn show(ui: &mut Ui, app: &mut App) {
@@ -382,16 +478,17 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         ui,
         Rect::from_min_max(
             rect.min + vec2(controls, 0.),
-            pos2(rect.right(), rect.top() + HEADER_TOP),
+            pos2(rect.right(), rect.top() + header_top(&ctx)),
         ),
     );
     let mut close = false;
+    let mut focus_body = false;
     if width > 0. {
         let nav = Rect::from_min_max(
             rect.min + vec2(sp::RAIL_INSET, 0.),
             pos2(rect.left() + width - sp::RAIL_INSET, rect.bottom() - 8.),
         );
-        close = sidebar(ui, app, nav);
+        (close, focus_body) = sidebar(ui, app, nav);
     }
     let body = Rect::from_min_max(rect.min + vec2(width, 0.), rect.max);
     ui.painter().rect_filled(body, 0, p.canvas);
@@ -406,21 +503,15 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     let mut content = ui.new_child(UiBuilder::new().max_rect(inner));
     content.set_clip_rect(body.intersect(ui.clip_rect()));
     content.spacing_mut().item_spacing.y = 0.;
-    content.add_space(HEADER_TOP);
+    content.add_space(header_top(&ctx));
     let header = row_rect(&mut content, HEADER_HEIGHT);
     let (_, title) = app.settings_ui.section.info(&app.state.settings);
     if width == 0. {
         close = back_button(&content, &app.state.settings, header.min);
-        let options = [
-            Section::General,
-            Section::Appearance,
-            Section::Agents,
-            Section::Terminal,
-            Section::Shortcuts,
-            Section::Hosts,
-            Section::Mobile,
-        ]
-        .map(|k| (k, k.info(&app.state.settings).1));
+        focus_body = app
+            .settings_ui
+            .navigate(&content, &app.state.settings, true);
+        let options = Section::ALL.map(|k| (k, k.info(&app.state.settings).1));
         let previous = app.settings_ui.section;
         choose(
             &mut content,
@@ -498,7 +589,10 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         outer.scope_builder(UiBuilder::new().max_rect(area), |ui| {
             ui.set_width(inner_width);
             ui.spacing_mut().item_spacing.y = 0.;
-            ui.add_space(SETTINGS_START - HEADER_TOP - HEADER_HEIGHT);
+            ui.add_space(sp::SETTINGS_GAP);
+            if focus_body {
+                app.settings_ui.focus_body(ui.ctx());
+            }
             match section {
                 Section::General => pages::general(ui, &mut app.state.settings),
                 Section::Appearance => pages::appearance(ui, &mut app.state.settings),

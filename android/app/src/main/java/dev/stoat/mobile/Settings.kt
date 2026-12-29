@@ -117,10 +117,6 @@ internal fun Settings(
                         Stepper(t("对话字号", "Chat size"), prefs.chatSize) {
                             controller.prefs(prefs.copy(chatSize = it))
                         }
-                        Preview(
-                            t("新窗格沿用当前主机和工作目录。", "New panes keep the current host and directory."),
-                            prefs.chatSize,
-                        )
                     }
                 }
                 Page.Agents -> {
@@ -129,6 +125,7 @@ internal fun Settings(
                             t("默认视图", "Default view"),
                             if (prefs.startTerminal) "terminal" else "chat",
                             listOf("chat" to t("图形对话", "Chat"), "terminal" to terminal),
+                            wide = true,
                         ) {
                             controller.prefs(prefs.copy(startTerminal = it == "terminal"))
                         }
@@ -361,13 +358,14 @@ private fun Choice(
     value: String,
     options: List<Pair<String, String>>,
     agent: String? = null,
+    wide: Boolean = false,
     set: (String) -> Unit,
 ) {
     val agents = agent != null || options.any { it.first in listOf("codex", "claude", "pi") }
     Setting(title) {
         ChoiceField(
             value, options,
-            Modifier.width(if (agents) Spacing.agentField else Spacing.settingsField),
+            Modifier.width(if (agents || wide) Spacing.agentField else Spacing.settingsField),
             agents = agents,
             set = set,
         )
@@ -392,17 +390,4 @@ private fun Stepper(label: String, value: Int, set: (Int) -> Unit) {
             Tool(R.drawable.ic_plus, t("增大", "Increase"), value < 18) { set(value + 1) }
         }
     }
-}
-
-@Composable
-private fun Preview(text: String, size: Int) {
-    Text(
-        text,
-        Modifier.fillMaxWidth()
-            .padding(start = Spacing.itemGap, end = Spacing.itemGap, bottom = Spacing.itemGap)
-            .background(colors.surface, RoundedCornerShape(8.dp))
-            .padding(Spacing.itemGap),
-        fontSize = size.sp,
-        lineHeight = (1.55f * size).sp,
-    )
 }

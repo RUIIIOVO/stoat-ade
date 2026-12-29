@@ -35,7 +35,7 @@ function createIn(s, kind) {
 function openSession(id) {
   markResultRead(id);
   activate(id);
-  render(id);
+  renderSelected(id);
   $('[data-active=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 // 草稿和终端各自记住选区。输入内容发生变化时使用新文本的末尾。
@@ -78,17 +78,58 @@ function switchFocus() {
   else focusTree();
 }
 
+let previousSetting;
+function settingsKeys(ev, action) {
+  if (!settings || phone.matches) return false;
+  const inNav = ev.target.matches('.settingLink');
+  const focusContent = () => {
+    if (previousSetting?.section === settings && restoreFocus(previousSetting.control)) return;
+    $('.settingsInner > :not(header) :is(button,select,input,textarea):not(:disabled)')?.focus();
+  };
+  if (['focusSwitch', 'focusTree', 'focusEditor'].includes(action)) {
+    if (!ev.repeat) {
+      if (action === 'focusEditor' || (action === 'focusSwitch' && inNav)) {
+        focusContent();
+      } else {
+        if (!inNav) previousSetting = ev.target.closest('.settingsBody')
+          ? { section: settings, control: savedFocus(ev.target) } : null;
+        $('.settingLink.selected')?.focus();
+      }
+    }
+    return true;
+  }
+  if (!inNav || ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return false;
+  const links = $$('.settingLink');
+  const index = links.indexOf(ev.target);
+  if (ev.key === 'ArrowRight') {
+    if (!ev.target.classList.contains('selected')) ev.target.click();
+    focusContent();
+    return true;
+  }
+  const next = {
+    ArrowUp: (index + links.length - 1) % links.length,
+    ArrowDown: (index + 1) % links.length,
+    Home: 0,
+    End: links.length - 1,
+  }[ev.key];
+  if (next === undefined) return false;
+  links[next].click();
+  $('.settingLink.selected')?.focus();
+  return true;
+}
+
 function focusPane(id) {
-  if (!id || id === active) return focusCurrent();
+  if (!id || id === active) return id && shouldFocusInput(id) && focusCurrent();
   const enlarged = !!zoom;
   markResultRead(id);
   if (drawer || enlarged || phone.matches) {
     activate(id);
     if (enlarged && !phone.matches) zoom = id;
-    render(id);
+    renderSelected(id);
   } else {
     focusOnly(id);
-    focusEditor(id);
+    if (shouldFocusInput(id)) focusEditor(id);
+    else document.activeElement?.blur();
   }
   $('[data-active=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
@@ -103,11 +144,11 @@ function neighbor(direction) {
   function visit(n, left, top, right, bottom) {
     if (n.id) return rects.set(n.id, { left, top, right, bottom });
     if (n.axis === 'x') {
-      const x = left + (right - left) * n.ratio;
+      const x = left + (right - left) * splitFraction(n);
       visit(n.a, left, top, x, bottom);
       visit(n.b, x, top, right, bottom);
     } else {
-      const y = top + (bottom - top) * n.ratio;
+      const y = top + (bottom - top) * splitFraction(n);
       visit(n.a, left, top, right, y);
       visit(n.b, left, y, right, bottom);
     }

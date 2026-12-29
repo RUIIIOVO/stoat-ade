@@ -374,7 +374,7 @@ internal fun Picker(
             }
         }
     }
-    LazyColumn(contentPadding = PaddingValues(Spacing.itemGap)) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(Spacing.itemGap)) {
         if (rows.isEmpty())
             item {
                 Text(

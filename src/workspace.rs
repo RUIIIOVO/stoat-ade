@@ -13,16 +13,30 @@ use egui::{
 };
 use std::collections::{HashMap, HashSet};
 
-const GAP: f32 = sp::CONTROL_GAP;
+const GAP: f32 = sp::PANE_GAP;
 const BAR: f32 = sp::BAR;
 const ROW: f32 = sp::ROW;
 const KINDS: [Kind; 4] = [Kind::Codex, Kind::Claude, Kind::Pi, Kind::Terminal];
 
 // Only the top-left corner overlaps native window controls in full-size mode.
-pub(crate) fn window_controls(ui: &Ui) -> f32 {
-    if cfg!(target_os = "macos") && !ui.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
-        76.
-    } else {
+pub(crate) fn window_controls(_ui: &Ui) -> f32 {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::controls(_ui.ctx()).right
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0.
+    }
+}
+
+pub(crate) fn native_row_height(_ctx: &Context) -> f32 {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::controls(_ctx).row_height
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
         0.
     }
 }
@@ -48,6 +62,7 @@ pub(crate) fn drag_title(ui: &Ui, area: Rect) {
 pub struct WorkspaceUi {
     drawer: bool,
     narrow: bool,
+    rail_fraction: f32,
     pub(crate) stacked: bool,
     tree: Option<sidebar::Row>,
     scroll_to_tree: bool,
@@ -62,10 +77,19 @@ pub struct WorkspaceUi {
     welcome: Option<popup::Dialog>,
     picker: Option<picker::Picker>,
     pane_rects: Vec<(u64, Rect)>,
+    pane_viewport: Option<Rect>,
+    last_view: Option<(u64, egui::Vec2, egui::Vec2)>,
+    focus_on_click: Option<u64>,
+    split_buttons: HashMap<u64, Rect>,
     resize: Option<u64>,
 }
 
 impl WorkspaceUi {
+    pub(crate) fn reveal_active(&mut self) {
+        // After a resume, the same live pane may now be in another folder.
+        self.previous = None;
+    }
+
     /// Use the same order as the phone. Inserting a split before an existing
     /// pane must not transfer that pane's number to the new session.
     fn index_titles(&mut self, state: &crate::app::State) {
@@ -88,6 +112,9 @@ impl WorkspaceUi {
             || pane.title.clone(),
             |number| format!("{} #{number}", pane.title),
         )
+    }
+    pub(crate) fn rail_moving(&self) -> bool {
+        self.rail_fraction > 0. && self.rail_fraction < 1.
     }
     pub fn toggle_rail(&mut self, collapsed: &mut bool) {
         self.tree = None;
@@ -292,7 +319,11 @@ fn tool(ui: &Ui, area: Rect, glyph: &str, hint: &str, size: f32, c: &Palette) ->
         size,
         c.muted.lerp_to_gamma(c.ink, hot),
     );
-    response.on_hover_text(hint)
+    if glyph == "sidebar" {
+        response
+    } else {
+        response.on_hover_text(hint)
+    }
 }
 
 fn describe(ui: &Ui, response: &Response, name: &str) {
@@ -340,25 +371,72 @@ fn mark(ui: &Ui, center: Pos2, status: Status, read: bool, c: &Palette) {
     ui.painter().circle_filled(center, 4., color);
 }
 
-fn minimum(node: &Layout, axis: Axis, preferred: bool) -> f32 {
-    match node {
-        Layout::Pane(_) => match axis {
-            Axis::X if preferred => 384.,
-            Axis::X => 288.,
-            Axis::Y => 272.,
-        },
-        Layout::Split {
-            axis: split, a, b, ..
-        } => {
-            let x = minimum(a, axis, preferred);
-            let y = minimum(b, axis, preferred);
-            if *split == axis {
-                x + GAP + y
-            } else {
-                x.max(y)
-            }
-        }
+fn minimum(node: &Layout, axis: Axis) -> f32 {
+    let min = match axis {
+        Axis::X => sp::PANE_MIN_WIDTH,
+        Axis::Y => sp::PANE_MIN_HEIGHT,
+    };
+    node.tracks(axis) as f32 * (min + GAP) - GAP
+}
+
+fn grid_size(layout: &Layout, viewport: Rect) -> egui::Vec2 {
+    vec2(minimum(layout, Axis::X), minimum(layout, Axis::Y)).max(viewport.size())
+}
+
+fn split_rects(node: &Layout, area: Rect) -> (Rect, Rect) {
+    let Layout::Split { axis, a, b, .. } = node else {
+        unreachable!()
+    };
+    let dim = usize::from(*axis == Axis::Y);
+    let length = area.size()[dim] - GAP;
+    let min = minimum(a, *axis);
+    let max = (length - minimum(b, *axis)).max(min);
+    // Assign one trailing gap per track, then remove the last gap. The
+    // nested dividers consume space too, so scaling just 'length' is biased.
+    let cut = match node.manual_ratio() {
+        Some(ratio) => length * ratio,
+        None => (length + 2. * GAP) * node.fraction() - GAP,
+    };
+    let mut first = area;
+    let mut second = area;
+    first.max[dim] = area.min[dim] + cut.round().clamp(min, max);
+    second.min[dim] = first.max[dim] + GAP;
+    (first, second)
+}
+
+fn split_preview(app: &App, target: u64, axis: Axis) -> Option<Rect> {
+    let viewport = app.workspace_ui.pane_viewport?;
+    let mut layout = app.state.layout(target)?.clone();
+    let new = u64::MAX;
+    if !layout.split(target, new, new, axis) {
+        return None;
     }
+    let origin = app.workspace_ui.pane_rects.first()?.1.min;
+    let mut area = Rect::from_min_size(origin, grid_size(&layout, viewport));
+    let mut node = &layout;
+    while let Layout::Split { a, b, .. } = node {
+        let (first, second) = split_rects(node, area);
+        (node, area) = if a.contains(new) {
+            (a, first)
+        } else {
+            (b, second)
+        };
+    }
+    let visible = area.intersect(viewport);
+    visible.is_positive().then_some(visible)
+}
+
+fn slide(ctx: &Context, id: &'static str, open: bool) -> f32 {
+    ctx.animate_bool_with_time_and_easing(Id::new(id), open, 0.22, |t| t * t * (3. - 2. * t))
+}
+
+fn sliding_sidebar(ui: &mut Ui, app: &mut App, area: Rect, fraction: f32, open: bool, c: &Palette) {
+    let mut content = within(ui, area, "sliding-sidebar");
+    if !open {
+        content.disable();
+    }
+    content.set_opacity(fraction);
+    sidebar::show(&mut content, app, area, c);
 }
 
 pub fn show(ui: &mut Ui, app: &mut App) {
@@ -376,14 +454,9 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     ui.painter().rect_filled(bounds, 0, c.panel);
     let rail = if bounds.width() <= 1160. { 244. } else { 268. };
     let mut layout = app.layout();
-    // Present one pane when the full grid cannot fit. Leave the layout tree
-    // and its split ratios untouched so expanding the window restores them.
-    app.workspace_ui.stacked = layout.as_ref().is_some_and(|l| {
-        matches!(l, Layout::Split { .. })
-            && (bounds.width() <= 760.
-                || minimum(l, Axis::X, false) > bounds.width() - 2. * GAP
-                || minimum(l, Axis::Y, false) > bounds.height() - 2. * GAP)
-    });
+    // Opening a tab or splitting a pane never changes sidebar visibility.
+    let narrow = bounds.width() <= 760.;
+    app.workspace_ui.stacked = narrow && matches!(layout, Some(Layout::Split { .. }));
     if app.workspace_ui.stacked {
         layout = app.state.active.map(Layout::Pane);
     }
@@ -397,11 +470,6 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     {
         app.workspace_ui.resize = None;
     }
-    let narrow = app.workspace_ui.stacked
-        || bounds.width() <= 960.
-        || layout
-            .as_ref()
-            .is_some_and(|l| minimum(l, Axis::X, true) + rail + GAP > bounds.width());
     let permanent = !narrow && !app.state.collapsed;
     app.workspace_ui.narrow = narrow;
     if permanent {
@@ -410,17 +478,21 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     if app.workspace_ui.tree_focused() && !permanent {
         app.workspace_ui.drawer = true;
     }
+    // Slide a full-width rail under the left clip. The tree keeps the same
+    // text widths, scroll position and hit targets throughout the transition.
+    let fraction = slide(ui.ctx(), "workspace-rail", permanent);
+    app.workspace_ui.rail_fraction = fraction;
     let mut stage = bounds;
-    if permanent {
-        stage.min.x = bounds.left() + rail;
-        sidebar::show(
-            ui,
-            app,
-            rect(bounds.left(), bounds.top(), rail, stage.height()),
-            &c,
-        );
+    stage.min.x += rail * fraction;
+    if fraction > 0. {
+        let area = rect(stage.left() - rail, bounds.top(), rail, stage.height());
+        sliding_sidebar(ui, app, area, fraction, permanent, &c);
+    }
+    if ui.input(|i| i.pointer.primary_pressed() || !i.focused) {
+        app.workspace_ui.focus_on_click = None;
     }
     app.workspace_ui.pane_rects.clear();
+    app.workspace_ui.split_buttons.clear();
     if app.workspace_ui.tree_focused()
         && permanent
         && ui.rect_contains_pointer(stage)
@@ -430,75 +502,126 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     }
     if let Some(layout) = layout {
         app.workspace_ui.welcome = None;
+        let multi = matches!(layout, Layout::Split { .. });
+        if multi {
+            // The expanded rail already supplies the left gutter.
+            stage = stage.shrink(GAP);
+            stage.min.x -= GAP * fraction;
+            // Keep the outline clear of the native window buttons when the rail folds.
+            if window_controls(ui) > 0. {
+                stage.min -= vec2(GAP, GAP) * (1. - fraction);
+            }
+        }
         let mut body = within(ui, stage, "panes");
-        let w = minimum(&layout, Axis::X, false).max(stage.width());
-        let h = minimum(&layout, Axis::Y, false).max(stage.height());
+        app.workspace_ui.pane_viewport = Some(stage);
+        let size = grid_size(&layout, stage);
+        let view = app.state.active.map(|id| (id, stage.size(), size));
+        let reveal_active = app.workspace_ui.last_view != view;
+        app.workspace_ui.last_view = view;
         ScrollArea::both()
             .id_salt("workspace-panes")
             .auto_shrink([false, false])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .animated(false)
             .scroll_source(egui::scroll_area::ScrollSource {
                 drag: false,
                 ..Default::default()
             })
             .show(&mut body, |ui| {
-                let area = Rect::from_min_size(ui.cursor().min, vec2(w, h));
+                let area = Rect::from_min_size(ui.cursor().min, size);
                 ui.allocate_rect(area, Sense::hover());
-                split(
-                    ui,
-                    app,
-                    &layout,
-                    area,
-                    !permanent,
-                    matches!(layout, Layout::Split { .. }),
-                    &c,
-                );
+                split(ui, app, &layout, area, 1. - fraction, multi, &c);
+                if reveal_active
+                    && size != stage.size()
+                    && let Some((_, active)) = app
+                        .workspace_ui
+                        .pane_rects
+                        .iter()
+                        .find(|(id, _)| Some(*id) == app.state.active)
+                {
+                    ui.scroll_to_rect(*active, None);
+                }
             });
     } else {
         ui.painter().rect_filled(stage, 0, c.canvas);
-        let drag_left = stage.left()
-            + if permanent {
-                0.
-            } else {
-                window_controls(ui) + 56.
-            };
+        let drag_left = stage.left() + (window_controls(ui) + 56.) * (1. - fraction);
         drag_title(
             ui,
             rect(drag_left, stage.top(), stage.right() - drag_left, BAR),
         );
-        if !permanent {
-            unfold(ui, app, stage, &c);
-        }
+        unfold(ui, app, stage, 1. - fraction, &c);
         popup::welcome(ui, app, stage, &c);
     }
-    if app.workspace_ui.drawer {
-        let area = rect(bounds.left(), bounds.top(), 320., bounds.height());
-        let modal = egui::Modal::new(Id::new("tree-drawer"))
-            .area(
-                egui::Area::new(Id::new("tree-drawer"))
-                    .fixed_pos(area.min)
-                    .movable(false)
-                    .order(egui::Order::Foreground),
-            )
-            .frame(Frame::NONE.fill(c.panel))
-            .backdrop_color(Color32::from_black_alpha(40))
-            .show(ui.ctx(), |ui| {
-                ui.set_min_size(area.size());
-                sidebar::show(ui, app, area, &c);
-            });
-        if modal.should_close() {
-            app.workspace_ui.close_tree();
-            app.focus = app.state.active;
+    let drawer = app.workspace_ui.drawer;
+    let reveal = slide(ui.ctx(), "workspace-drawer", drawer);
+    if reveal > 0. {
+        let width = 320.;
+        let area = rect(
+            bounds.left() - width * (1. - reveal),
+            bounds.top(),
+            width,
+            bounds.height(),
+        );
+        let backdrop = Color32::from_black_alpha((40. * reveal).round() as u8);
+        if drawer {
+            let id = Id::new("tree-drawer");
+            let modal = egui::Modal::new(id)
+                .area(
+                    egui::Area::new(id)
+                        .fixed_pos(area.min)
+                        .constrain(false)
+                        .fade_in(false)
+                        .movable(false)
+                        .order(egui::Order::Foreground),
+                )
+                .frame(Frame::NONE.fill(c.panel))
+                .backdrop_color(backdrop)
+                .show(ui.ctx(), |ui| {
+                    ui.set_min_size(area.size());
+                    sliding_sidebar(ui, app, area, reveal, true, &c);
+                });
+            if modal.should_close() {
+                app.workspace_ui.close_tree();
+                app.focus = app.state.auto_focus_target();
+                ui.ctx().request_repaint();
+            }
+        } else if !permanent {
+            // The outgoing drawer must not capture focus from a new dialog.
+            ui.painter().rect_filled(bounds, 0, backdrop);
+            ui.painter().rect_filled(area, 0, c.panel);
+            sliding_sidebar(ui, app, area, reveal, false, &c);
         }
     }
     popup::show(ui.ctx(), app, &c);
     picker::show(ui.ctx(), app, &c);
+    // A pane activates on press, but egui drops editor focus on release.
+    // Restore it only for a single click, never for a text selection or menu.
+    if ui.input(|i| i.pointer.primary_released())
+        && let Some(id) = app.workspace_ui.focus_on_click.take()
+        && app.state.auto_focus_target() == Some(id)
+        && !app.blocked()
+        && !egui::Popup::is_any_open(ui.ctx())
+        && ui.input(|i| {
+            let primary = egui::PointerButton::Primary;
+            i.pointer.primary_clicked()
+                && !i.pointer.button_double_clicked(primary)
+                && !i.pointer.button_triple_clicked(primary)
+                && !i.modifiers.shift
+        })
+    {
+        app.focus = Some(id);
+        ui.ctx().request_repaint();
+    }
 }
 
-fn unfold(ui: &Ui, app: &mut App, area: Rect, c: &Palette) {
-    let inset = window_controls(ui) + if area.width() <= 440. { 8. } else { 16. };
+fn unfold(ui: &mut Ui, app: &mut App, area: Rect, reveal: f32, c: &Palette) {
+    if reveal <= 0.5 {
+        return;
+    }
+    let mut control = ui.new_child(UiBuilder::new().id_salt("unfold"));
+    control.multiply_opacity(2. * reveal - 1.);
+    let inset = window_controls(ui) * reveal + pane_inset(area);
     if tool(
-        ui,
+        &control,
         rect(
             area.left() + inset,
             area.top() + (BAR - sp::HIT) / 2.,
@@ -513,6 +636,7 @@ fn unfold(ui: &Ui, app: &mut App, area: Rect, c: &Palette) {
     .clicked()
     {
         app.workspace_ui.toggle_rail(&mut app.state.collapsed);
+        ui.ctx().request_repaint();
     }
 }
 
@@ -521,7 +645,7 @@ fn split(
     app: &mut App,
     node: &Layout,
     area: Rect,
-    unfold: bool,
+    unfold: f32,
     multi: bool,
     c: &Palette,
 ) {
@@ -531,29 +655,11 @@ fn split(
             let mut child = within(ui, area, ("pane", id));
             pane(&mut child, app, *id, area, unfold, multi, c);
         }
-        Layout::Split {
-            id,
-            axis,
-            ratio,
-            a,
-            b,
-        } => {
+        Layout::Split { id, axis, a, b, .. } => {
             let x = *axis == Axis::X;
-            let length = if x { area.width() } else { area.height() } - GAP;
-            let min = minimum(a, *axis, false);
-            let max = (length - minimum(b, *axis, false)).max(min);
-            let cut = (length * ratio).round().clamp(min, max);
-            let mut first = area;
-            let mut second = area;
-            if x {
-                first.max.x = area.left() + cut;
-                second.min.x = first.right() + GAP;
-            } else {
-                first.max.y = area.top() + cut;
-                second.min.y = first.bottom() + GAP;
-            }
+            let (first, second) = split_rects(node, area);
             split(ui, app, a, first, unfold, multi, c);
-            split(ui, app, b, second, false, multi, c);
+            split(ui, app, b, second, 0., multi, c);
             let handle = if x {
                 rect(first.right(), area.top(), GAP, area.height())
             } else {
@@ -571,6 +677,13 @@ fn split(
                     CursorIcon::ResizeVertical
                 });
             let resizing = app.workspace_ui.resize == Some(*id);
+            let length = if x { area.width() } else { area.height() } - GAP;
+            let cut = if x { first.width() } else { first.height() };
+            let resize_ratio = |distance: f32| {
+                let min = minimum(a, *axis);
+                let max = (length - minimum(b, *axis)).max(min);
+                (max > min).then(|| distance.clamp(min, max) / length)
+            };
             if resizing {
                 let key = ui.input_mut(|i| {
                     [
@@ -586,18 +699,20 @@ fn split(
                 });
                 if let Some(key) = key {
                     if key == Key::Enter {
-                        app.set_ratio(*id, 0.5);
+                        app.set_ratio(*id, None);
                     }
                     if matches!(key, Key::Enter | Key::Escape) {
                         app.workspace_ui.resize = None;
-                        app.focus = app.state.active;
+                        app.focus = app.state.auto_focus_target();
                     } else {
                         let step = if matches!(key, Key::ArrowLeft | Key::ArrowUp) {
                             -16.
                         } else {
                             16.
                         };
-                        app.set_ratio(*id, (cut + step).clamp(min, max) / length);
+                        if let Some(ratio) = resize_ratio(cut + step) {
+                            app.set_ratio(*id, Some(ratio));
+                        }
                     }
                 }
             }
@@ -607,7 +722,7 @@ fn split(
                     .rect_filled(line, 1, c.accent.gamma_multiply(0.6));
             }
             if drag.double_clicked() {
-                app.set_ratio(*id, 0.5);
+                app.set_ratio(*id, None);
             } else if drag.dragged()
                 && let Some(pos) = drag.interact_pointer_pos()
             {
@@ -616,13 +731,64 @@ fn split(
                 } else {
                     pos.y - area.top()
                 };
-                app.set_ratio(*id, (d - GAP / 2.).clamp(min, max) / length);
+                if let Some(ratio) = resize_ratio(d - GAP / 2.) {
+                    app.set_ratio(*id, Some(ratio));
+                }
             }
         }
     }
 }
 
-fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, hidden: bool, multi: bool, c: &Palette) {
+fn pane_inset(area: Rect) -> f32 {
+    if area.width() <= 440. {
+        sp::CONTROL_GAP
+    } else {
+        sp::ITEM_GAP
+    }
+}
+
+fn view_button(ui: &Ui, app: &mut App, id: u64, button: Rect, cli: bool, c: &Palette) {
+    let title = if cli {
+        tr(app, "切换为对话", "Show chat")
+    } else {
+        tr(app, "切换为终端", "Show terminal")
+    };
+    let response = hit(ui, button, ("toggle-view", id));
+    describe(ui, &response, title);
+    let hover = crate::visual::hover(&response);
+    ui.painter()
+        .rect_filled(button, 8, c.hover.gamma_multiply(hover));
+    // Keep one stable hit target and change the glyph at the midpoint.
+    let progress =
+        ui.ctx()
+            .animate_bool_with_time_and_easing(response.id.with("mode"), cli, 0.16, |t| {
+                t * t * (3. - 2. * t)
+            });
+    let offset = if progress < 0.5 {
+        -progress
+    } else {
+        1. - progress
+    };
+    icon(
+        ui.painter(),
+        button.center() + vec2(0., offset * sp::CONTROL_GAP),
+        if progress < 0.5 {
+            "terminal"
+        } else {
+            "message-square"
+        },
+        18.,
+        c.muted
+            .lerp_to_gamma(c.ink, hover)
+            .gamma_multiply(1. - offset.abs() * 1.6),
+    );
+    if response.on_hover_text(title).clicked() {
+        app.toggle_view(id);
+        ui.ctx().request_repaint();
+    }
+}
+
+fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, reveal: f32, multi: bool, c: &Palette) {
     let Some(p) = app.state.panes.get(&id) else {
         return;
     };
@@ -631,108 +797,119 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, hidden: bool, multi: bo
     let online = app.online(host);
     let active = app.state.active == Some(id);
     let compact = area.width() <= 440.;
-    let controls = if hidden { window_controls(ui) } else { 0. };
-    let left = area.left() + controls + if compact { 8. } else { 16. };
+    let inset = pane_inset(area);
+    let x = area.left() + inset + (window_controls(ui) + sp::HIT + sp::CONTROL_GAP) * reveal;
     let top = area.top();
     let mid = top + BAR / 2.;
     let mut body = area;
     body.min.y += BAR;
     let painter = ui.painter();
-    painter.rect_filled(area, 0, c.canvas);
-    let focused = active && multi;
-    let line = if focused {
-        c.accent.gamma_multiply(0.6)
+    let radius = if multi { sp::PANE_RADIUS as u8 } else { 0 };
+    painter.rect_filled(area, radius, c.canvas);
+    let emphasis = if multi {
+        let emphasis = ui.ctx().animate_bool_with_time_and_easing(
+            Id::new(("pane-emphasis", id)),
+            active,
+            ui.style().animation_time,
+            |t| t * t * (3. - 2. * t),
+        );
+        let foreground = ui.input(|i| i.focused) && !app.workspace_ui.sidebar_open();
+        let strength = emphasis * if foreground { 1. } else { 0.4 };
+        let border = c.line.lerp_to_gamma(c.accent, 0.40 * strength);
+        painter.rect_stroke(
+            area,
+            radius,
+            (1. + 0.5 * strength, border),
+            StrokeKind::Inside,
+        );
+        emphasis
     } else {
-        c.line
+        1.
     };
-    let thickness = if focused { 2. } else { 1. };
-    painter.rect_filled(
-        rect(area.left(), body.top() - thickness, area.width(), thickness),
-        0,
-        line,
-    );
-    if hidden {
-        unfold(ui, app, area, c);
-    }
-    let mut right = area.right() - if compact { 8. } else { 16. };
-    let mut action = |glyph: &str, hint: &str, size: f32| {
-        let button = rect(right - sp::HIT, mid - sp::HIT / 2., sp::HIT, sp::HIT);
-        right -= if compact { 32. } else { 36. };
-        (button, tool(ui, button, glyph, hint, size, c).clicked())
-    };
-    // In a narrow split, Close is also available from the pane menu.
-    let close =
-        area.width() - controls >= 276. && action("x", tr(app, "关闭窗格", "Close pane"), 16.).1;
+    let title_color = c.muted.lerp_to_gamma(c.ink, emphasis);
+    let context_color = if multi { title_color } else { c.muted };
+    unfold(ui, app, area, reveal, c);
+    let painter = ui.painter();
+    let mut right = area.right() - inset;
+    let stride = sp::HIT + sp::DETAIL_GAP;
+    let can_switch = kind != Kind::Terminal && online;
     let zoomed = app.state.zoom == Some(id);
-    if app.workspace_ui.stacked && action("list-tree", tr(app, "切换窗格", "Switch pane"), 18.).1
+    // Always retain the pane menu and view toggle. In very narrow splits the
+    // pane menu also offers zoom, split and close.
+    let min_name = 2. * sp::CONTROL_GAP + sp::TREE_ICON + sp::DETAIL_GAP + sp::MENU_TRAILING;
+    let slots = ((right - x - min_name - sp::CONTROL_GAP) / stride).floor() as usize;
+    let required = usize::from(can_switch) + usize::from(app.workspace_ui.stacked);
+    let show_split = online && slots > required;
+    let show_zoom = (multi || zoomed) && slots > required + usize::from(show_split);
+    let show_close = slots > required + usize::from(show_split) + usize::from(show_zoom);
+    let mut next_button = || {
+        let button = rect(right - sp::HIT, mid - sp::HIT / 2., sp::HIT, sp::HIT);
+        right -= stride;
+        button
+    };
+    let close = show_close
+        && tool(
+            ui,
+            next_button(),
+            "x",
+            tr(app, "关闭窗格", "Close pane"),
+            16.,
+            c,
+        )
+        .clicked();
+    if app.workspace_ui.stacked
+        && tool(
+            ui,
+            next_button(),
+            "list-tree",
+            tr(app, "切换窗格", "Switch pane"),
+            18.,
+            c,
+        )
+        .clicked()
     {
         app.workspace_ui.picker = Some(picker::Picker::panes(id));
     }
-    let zoom = (multi || zoomed)
+    let zoom = show_zoom
         && if zoomed {
-            action("shrink", tr(app, "还原窗格", "Restore pane"), 16.).1
+            tool(
+                ui,
+                next_button(),
+                "shrink",
+                tr(app, "还原窗格", "Restore pane"),
+                16.,
+                c,
+            )
+            .clicked()
         } else {
-            action("expand", tr(app, "放大窗格", "Zoom pane"), 16.).1
+            tool(
+                ui,
+                next_button(),
+                "expand",
+                tr(app, "放大窗格", "Zoom pane"),
+                16.,
+                c,
+            )
+            .clicked()
         };
-    if online {
-        let (anchor, clicked) = action("columns-2", tr(app, "分屏", "Split pane"), 18.);
-        if clicked {
+    if show_split {
+        let anchor = next_button();
+        app.workspace_ui.split_buttons.insert(id, anchor);
+        if tool(
+            ui,
+            anchor,
+            "columns-2",
+            tr(app, "分屏", "Split pane"),
+            18.,
+            c,
+        )
+        .clicked()
+        {
             popup::open(app, anchor, popup::Target::Split(id));
         }
     }
-    let x = left + if hidden { 40. } else { 0. };
-    if kind != Kind::Terminal && online {
-        let room = right - x - 56. - 2. * sp::CONTROL_GAP;
-        if room >= 2. * sp::ROW {
-            let full = if app.state.settings.zh() { 72. } else { 88. };
-            let labels = area.width() >= 540. && room >= 2. * full;
-            let width = if labels { full } else { sp::ROW };
-            right -= 2. * (width + sp::CONTROL_GAP);
-            let rail = rect(right + sp::CONTROL_GAP, mid - sp::ROW / 2., 2. * width, sp::ROW);
-            let inner = rail.shrink(sp::DETAIL_GAP);
-            let step = inner.width() / 2.;
-            let progress = ui.ctx().animate_bool_with_time_and_easing(
-                Id::new(("pane-view-slide", id)), cli, 0.19, |t| t * t * (3. - 2. * t)
-            );
-            painter.rect_filled(rail, sp::ROW / 2., c.panel);
-            let thumb = rect(inner.left() + step * progress, inner.top(), step, inner.height());
-            painter.rect(thumb, inner.height() / 2., c.surface, (1., c.line), StrokeKind::Inside);
-            for (terminal, glyph, title) in [
-                (false, "message-square", tr(app, "对话", "Chat")),
-                (true, "terminal", tr(app, "终端", "Terminal")),
-            ] {
-                let offset = if terminal { 1. } else { 0. };
-                let tab = rect(rail.left() + width * offset, rail.top(), width, rail.height());
-                let center = inner.left_center() + vec2(step * (offset + 0.5), 0.);
-                let r = hit(ui, tab, ("pane-view", id, terminal));
-                r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), cli == terminal, title));
-                let weight = 1. - (progress - offset).abs();
-                let color = c.muted.lerp_to_gamma(c.ink, weight.max(crate::visual::hover(&r) * 0.7));
-                if labels {
-                    let text = painter.layout_no_wrap(title.to_owned(), FontId::proportional(13.), color);
-                    let start = center - vec2((text.size().x + 16. + sp::DETAIL_GAP) * 0.5, 0.);
-                    icon(painter, start + vec2(8., 0.), glyph, 16., color);
-                    painter.galley(start + vec2(16. + sp::DETAIL_GAP, -text.size().y * 0.5), text, color);
-                } else {
-                    icon(painter, center, glyph, 16., color);
-                }
-                if r.clicked() && cli != terminal {
-                    app.toggle_view(id);
-                    ui.ctx().request_repaint();
-                }
-            }
-        } else {
-            let (glyph, hint) = if cli {
-                ("message-square", tr(app, "切换为对话", "Show chat"))
-            } else {
-                ("terminal", tr(app, "切换为终端", "Show terminal"))
-            };
-            let button = rect(right - sp::HIT, mid - sp::HIT / 2., sp::HIT, sp::HIT);
-            right -= sp::HIT;
-            if tool(ui, button, glyph, hint, 18., c).clicked() {
-                app.toggle_view(id);
-            }
-        }
+    if can_switch {
+        view_button(ui, app, id, next_button(), cli, c);
     }
     let name = if kind == Kind::Terminal || generic {
         title.as_str()
@@ -759,24 +936,42 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, hidden: bool, multi: bo
             .size()
             .x
     };
-    let title_size = if cfg!(target_os = "macos") && name.is_ascii() {
-        15.
+    let title_size = 14.;
+    let text_width = measure(name, title_size).max(if subtitle {
+        measure(host_name, 12.)
     } else {
-        14.
+        0.
+    });
+    let text_width = (text_width / sp::DETAIL_GAP).ceil() * sp::DETAIL_GAP;
+    let padding = if compact {
+        sp::CONTROL_GAP
+    } else {
+        sp::ROW_INSET
     };
-    let text_width = measure(name, title_size)
-        .max(if subtitle {
-            measure(host_name, 12.)
-        } else {
-            0.
-        })
-        .ceil();
-    let cap = if !compact && host != 0 { 100. } else { 0. };
-    let w = (text_width + sp::TREE_ICON + sp::MENU_TRAILING + 4. * sp::CONTROL_GAP)
-        .min((right - x - cap).max(56.));
-    let height = if subtitle { 44. } else { 36. };
+    let fixed = 2. * padding + sp::TREE_ICON + 2. * sp::CONTROL_GAP + sp::MENU_TRAILING;
+    let room = (right - x - sp::CONTROL_GAP).max(0.);
+    let symbols_only = room < fixed + sp::GROUP_GAP;
+    let cap = if !compact && !context.is_empty() {
+        (room * 0.35).min(120.)
+    } else {
+        0.
+    };
+    let w = if symbols_only {
+        min_name.min(room)
+    } else {
+        (fixed + text_width)
+            .min((room - cap).max(fixed + sp::GROUP_GAP))
+            .min(room)
+    };
+    let height = if subtitle && !symbols_only {
+        44.
+    } else {
+        sp::ROW
+    };
     let button = rect(x, mid - height / 2., w, height);
-    drag_title(ui, rect(button.right(), top, right - button.right(), BAR));
+    if right > button.right() {
+        drag_title(ui, rect(button.right(), top, right - button.right(), BAR));
+    }
     let hint = [name, &context]
         .into_iter()
         .filter(|s| !s.is_empty())
@@ -784,48 +979,75 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, hidden: bool, multi: bo
         .join(" · ");
     let response = hit(ui, button, "pane-options");
     describe(ui, &response, &hint);
-    painter.rect_filled(button, 8, crate::visual::tint(&response, c.hover));
-    agent(painter, pos2(x + 18., mid), kind.icon(), 20., active);
-    let start = x + sp::CONTROL_GAP + sp::TREE_ICON + sp::CONTROL_GAP;
-    let available = button.right() - start - sp::MENU_TRAILING - 2. * sp::CONTROL_GAP;
-    let (_, mut clipped) = draw_label(
-        painter,
-        rect(
-            start,
-            mid - if subtitle { 18. } else { 10. },
-            available,
-            20.,
-        ),
-        name,
-        title_size,
-        c.ink,
+    let hovered = crate::visual::hover(&response);
+    let open = app
+        .workspace_ui
+        .menu
+        .as_ref()
+        .is_some_and(|menu| menu.target == popup::Target::Pane(id));
+    let hot = if open { 1. } else { hovered };
+    let pad = if symbols_only {
+        sp::CONTROL_GAP
+    } else {
+        padding
+    };
+    let content = painter.with_clip_rect(button.intersect(ui.clip_rect()));
+    agent(
+        &content,
+        button.left_center() + vec2(pad + sp::TREE_ICON / 2., 0.),
+        kind.icon(),
+        sp::TREE_ICON,
+        active,
     );
-    if subtitle {
-        clipped |= draw_label(
-            painter,
-            rect(start, mid + 1., available, 16.),
-            host_name,
-            12.,
-            c.muted,
-        ).1;
+    let start = button.left() + pad + sp::TREE_ICON + sp::CONTROL_GAP;
+    let available = w - fixed;
+    let mut clipped = symbols_only;
+    if !symbols_only {
+        clipped = draw_label(
+            &content,
+            rect(
+                start,
+                mid - if subtitle { 18. } else { 10. },
+                available,
+                20.,
+            ),
+            name,
+            title_size,
+            title_color,
+        )
+        .1;
+        if subtitle {
+            clipped |= draw_label(
+                &content,
+                rect(start, mid + 2., available, 16.),
+                host_name,
+                12.,
+                context_color,
+            )
+            .1;
+        }
     }
     icon(
-        painter,
-        pos2(
-            button.right() - sp::CONTROL_GAP - sp::MENU_TRAILING / 2.,
-            mid,
-        ),
-        "chevron-down",
+        &content,
+        button.right_center() - vec2(pad + sp::MENU_TRAILING / 2., 0.),
+        if open { "chevron-up" } else { "chevron-down" },
         sp::MENU_TRAILING,
-        c.muted,
+        c.muted.lerp_to_gamma(c.ink, hot),
     );
-    if !compact && !context.is_empty() && right - button.right() > 36. {
-        let x = button.right() + 4.;
-        painter.rect_filled(rect(x, mid - 10., 1., 20.), 0, c.line);
-        let slot = rect(x + sp::ITEM_GAP, mid - 10., right - x - sp::GROUP_GAP, 20.);
-        if draw_label(painter, slot, &context, 13., c.muted).1 {
-            ui.interact(slot, ui.make_persistent_id(("pane-subtitle", id)), Sense::hover()).on_hover_text(&context);
+    let subtitle_left = button.right() + sp::DETAIL_GAP;
+    let subtitle_width = right - subtitle_left - sp::CONTROL_GAP;
+    if !context.is_empty() && !compact && subtitle_width >= sp::GROUP_GAP {
+        let slot = rect(subtitle_left, mid - 10., subtitle_width, 20.);
+        if draw_label(painter, slot, &context, 14., context_color).1 {
+            ui.interact(
+                slot,
+                ui.make_persistent_id(("pane-subtitle", id)),
+                Sense::hover(),
+            )
+            .on_hover_text(&context);
         }
+    } else if !generic && kind != Kind::Terminal {
+        clipped = true;
     }
     if response.clicked() {
         popup::open(app, button, popup::Target::Pane(id));
@@ -839,20 +1061,56 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, hidden: bool, multi: bo
     if zoom {
         app.toggle_zoom(id);
     }
+    // Handle the press before the PTY sees it. Alt + right click is reserved
+    // for native terminal mouse reporting, including its matching release.
+    let native = cli || kind == Kind::Terminal;
     if ui.is_enabled()
+        && !app.workspace_ui.drawer
+        && !app.workspace_ui.modal_open()
+        && !egui::Popup::is_any_open(ui.ctx())
+        && ui.rect_contains_pointer(area)
+        && let Some(point) = ui.input(|i| {
+            i.events.iter().find_map(|event| match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers,
+                } if area.contains(*pos) && !(native && body.contains(*pos) && modifiers.alt) => {
+                    Some(*pos)
+                }
+                _ => None,
+            })
+        })
+    {
+        app.workspace_ui.close_tree();
+        if !app.blocked() {
+            app.activate(id);
+            popup::open(app, popup::Anchor::Pointer(point), popup::Target::Pane(id));
+            ui.ctx().request_repaint();
+        }
+    }
+    // A short click can press and release in one frame. Do not dismiss
+    // the drawer just opened by this very click.
+    if ui.is_enabled()
+        && !app.workspace_ui.drawer
         && ui.rect_contains_pointer(area)
         && ui.input(|i| i.pointer.primary_pressed())
     {
         if !active {
             app.activate(id);
+            ui.ctx().request_repaint();
         } else {
             mark_read(app, id);
         }
         app.workspace_ui.close_tree();
+        if !native && online && app.focus == Some(id) {
+            app.workspace_ui.focus_on_click = Some(id);
+        }
     }
     let mut content = within(ui, body, "body");
     if online {
-        crate::conversation::show(&mut content, app, id);
+        crate::conversation::show(&mut content, app, id, multi);
     } else {
         icon(
             content.painter(),
@@ -901,6 +1159,7 @@ mod tests {
                 host,
                 address: format!("t{id}"),
                 created_ms,
+                codex_thread: None,
                 cwd: "/work".into(),
                 title: "shell".into(),
                 kind: Kind::Terminal,
@@ -909,7 +1168,7 @@ mod tests {
                 read: false,
                 renamed: false,
                 draft: String::new(),
-            mirror: Default::default(),
+                mirror: Default::default(),
                 recipient: None,
                 shell: true,
             };

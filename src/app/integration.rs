@@ -149,7 +149,9 @@ fn desktop_lifecycle() {
         })
     });
     app.close(original);
-    until(&mut app, &ctx, |a| a.close_pending == Some(original));
+    until(&mut app, &ctx, |a| {
+        a.close_pending == Some((original, false))
+    });
     app.close_pending = None;
     app.close_terminal(original, false);
     until(&mut app, &ctx, |a| !a.state.panes.contains_key(&original));

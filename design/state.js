@@ -4,8 +4,7 @@ const $ = (s) => document.querySelector(s),
 const app = $('#app'),
   overlay = $('#overlay'),
   root = document.documentElement;
-const phone = matchMedia('(max-width:760px)'),
-  narrow = matchMedia('(max-width:960px)');
+const phone = matchMedia('(max-width:760px)');
 const dark = matchMedia('(prefers-color-scheme:dark)');
 const escapeHTML = (v) =>
   String(v ?? '').replace(
@@ -25,6 +24,7 @@ const newId = () => String(++serial);
 let serial = 100;
 const systemKeys = {
   focusSwitch: '⌘E',
+  focusEditor: '⌘L',
   paneLeft: '⌥⌘←',
   paneRight: '⌥⌘→',
   paneUp: '⌥⌘↑',
@@ -39,7 +39,6 @@ const systemKeys = {
   pi: '',
   terminal: '',
   focusTree: '',
-  focusEditor: '',
   nextPane: '',
   space: '⌘N',
   new: '⌘T',
@@ -62,6 +61,7 @@ const defaults = {
   cursor: 'block',
   confirm: true,
   restore: true,
+  autoFocusInput: true,
   enter: 'Enter',
   start: 'gui',
   shortcuts: { ...systemKeys },
@@ -87,7 +87,8 @@ const pref = {
   shortcuts: { ...systemKeys },
 };
 // 旧版记录过的按键（包括主动清空的绑定）优先于新增默认值。
-const existing = storedPreferences?.shortcuts || {};
+const existing = { ...storedPreferences?.shortcuts };
+if (storedPreferences?.autoFocusInput === undefined && existing.focusEditor === '') delete existing.focusEditor;
 // 兼容原先的新建按键，不再为同一个搜索框显示第二项设置。
 const createPrefix = () => {
   const key = existing.commands ?? '⌘J';
@@ -107,7 +108,8 @@ const en = () =>
   pref.language === 'en' || (pref.language === 'auto' && !navigator.language.startsWith('zh'));
 const t = (zh, eng) => (en() ? eng : zh);
 const keyName = () => ({
-  focusSwitch: t('侧栏与输入框切换焦点', 'Switch sidebar and input focus'),
+  focusSwitch: t('在侧栏和主区域间切换焦点', 'Switch focus between sidebar and content'),
+  focusEditor: t('聚焦输入框', 'Focus message input'),
   paneLeft: t('聚焦左侧窗格', 'Focus pane to the left'),
   paneRight: t('聚焦右侧窗格', 'Focus pane to the right'),
   paneUp: t('聚焦上方窗格', 'Focus pane above'),
@@ -121,8 +123,7 @@ const keyName = () => ({
   claude: t('新建 Claude Code 对话', 'New Claude Code chat'),
   pi: t('新建 Pi 对话', 'New Pi chat'),
   terminal: t('新建终端', 'New terminal'),
-  focusTree: t('聚焦目录树', 'Focus folders'),
-  focusEditor: t('回到输入框', 'Focus input'),
+  focusTree: t('聚焦侧栏', 'Focus sidebar'),
   nextPane: t('下一个窗格', 'Next pane'),
   space: t('新建工作空间', 'New workspace'),
   new: t('新建标签页', 'New tab'),
@@ -150,7 +151,7 @@ const models = {
   claude: ['Sonnet', 'Opus', 'Haiku'],
   pi: ['GPT-5.4', 'Claude Sonnet', 'Gemini Flash'],
 };
-const levels = () => [t('低', 'Low'), t('中', 'Medium'), t('高', 'High'), t('超高', 'Extra high')];
+const levels = () => [t('低', 'Low'), t('中等', 'Medium'), t('高', 'High'), t('很高', 'Extra high')];
 const localName = (h) => (h.id === 'local' ? t('本机', 'Local') : h.name);
 let hosts = [
   { id: 'local', name: '本机', address: 'localhost', online: true, agent: 'codex' },
@@ -272,12 +273,16 @@ function examples() {
   makePane(other, 'claude', '服务日志', 'log', 'gui');
   other.tabs = [leaf('log')];
   other.last = 'log';
+  const now = Date.now();
+  for (const p of Object.values(panes)) {
+    p.messages.forEach((m, i) => { m.timestamp = now - (p.messages.length - i) * 60000; });
+  }
 }
 examples();
 const snapshotKey = settingsKey + '.workspace';
 const saved = demo ? null : read(snapshotKey);
 if (pref.restore && saved) {
-  ({ hosts, spaces, panes, active, serial, devices, collapsed } = saved);
+  ({ hosts, spaces, panes, active, serial, devices } = saved);
   for (const p of Object.values(panes)) {
     // 兼容旧工作区，未结束的模拟回复无法在刷新后继续。
     if (!p.status) {
@@ -305,7 +310,7 @@ function persist() {
   if (demo) return;
   save(settingsKey, pref);
   save(snapshotKey, pref.restore ? {
-    hosts, spaces, panes, active, serial, devices, collapsed,
+    hosts, spaces, panes, active, serial, devices,
     hiddenHosts: [...hiddenHosts], hiddenSpaces: [...hiddenSpaces], expandedLists: [...expandedLists],
   } : null);
 }
@@ -386,7 +391,7 @@ function beginNew(s, kind) {
   const id = appendTab(s, kind);
   if (from?.space === s.id) panes[id].path = from.path;
   activate(id);
-  render(id);
+  renderSelected(id);
 }
 
 // 只在设计稿的长列表场景中添加会话，不写入用户工作区。

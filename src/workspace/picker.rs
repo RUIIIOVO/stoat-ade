@@ -5,12 +5,13 @@ use std::collections::HashMap;
 pub(super) struct Picker {
     query: String,
     commands: bool,
+    compact: bool,
     source: Option<u64>,
     host: Option<u64>,
     cursor: usize,
     first: bool,
     context: Option<sidebar::Row>,
-    menu: Option<(u64, Rect)>,
+    menu: Option<(u64, popup::Anchor)>,
     tab: Option<u64>,
 }
 
@@ -40,7 +41,7 @@ fn action_icon(id: &str) -> &'static str {
         "space" => "folder-plus",
         "new" => "square-pen",
         "settings" => "settings",
-        "shortcuts" => "keyboard",
+        "shortcuts" | "focusEditor" => "keyboard",
         "right" | "split" => "columns-2",
         "resize" => "sliders",
         "down" => "rows",
@@ -105,6 +106,7 @@ impl Picker {
         Self {
             query: String::new(),
             commands,
+            compact: commands,
             source,
             host: None,
             cursor: 0,
@@ -383,7 +385,12 @@ impl Picker {
                 if self.source.is_none()
                     && (response.secondary_clicked() || (over && response.clicked()))
                 {
-                    self.menu = Some((id, button));
+                    let anchor = if response.secondary_clicked() {
+                        response.interact_pointer_pos().map(popup::Anchor::Pointer)
+                    } else {
+                        None
+                    };
+                    self.menu = Some((id, anchor.unwrap_or(button.into())));
                     return false;
                 }
                 let hover = crate::visual::fade(ui.ctx(), response.id.with("more"), over);
@@ -454,9 +461,21 @@ impl Picker {
         }
         let mut cancel = false;
         let mut choice = None;
-        let available = ctx.content_rect();
-        let w = (available.width() - 48.).min(480.);
-        let h = (available.height() - 176.).clamp(120., 440.);
+        // The mode may change as the user types. Keep the window and the input
+        // anchored to their opening size, even when there are no matches.
+        let available = ctx.content_rect().shrink(sp::GUTTER);
+        let chrome = sp::BAR + sp::ROW + 2. * sp::MENU_INSET;
+        let preferred = if self.compact {
+            vec2(
+                480.,
+                chrome + sp::HIT + 4. * sp::MENU_ROW + 2. * sp::CONTROL_GAP,
+            )
+        } else {
+            vec2(sp::PICKER_WIDTH, sp::PICKER_HEIGHT)
+        };
+        let size = preferred.min(available.size());
+        let w = size.x;
+        let h = (size.y - chrome).max(sp::MENU_ROW);
         let modal = egui::Modal::new(Id::new("workspace-picker"))
             .frame(
                 crate::visual::popup_frame(&ctx.style(), sp::MENU_INSET)
@@ -466,6 +485,7 @@ impl Picker {
             .backdrop_color(Color32::from_black_alpha(48))
             .show(ctx, |ui| {
                 ui.set_width(w - 2. * sp::MENU_INSET);
+                ui.set_height(sp::BAR + h + sp::ROW);
                 ui.spacing_mut().item_spacing.y = 0.;
                 let source = self.source.is_some();
                 let hint = if self.tab.is_some() {
@@ -482,7 +502,7 @@ impl Picker {
                     )
                 };
                 let (header, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 52.), Sense::hover());
+                    ui.allocate_exact_size(vec2(ui.available_width(), sp::BAR), Sense::hover());
                 let y = header.center().y - 4.;
                 icon(
                     ui.painter(),
@@ -555,14 +575,15 @@ impl Picker {
                     choice = Some(item.choice);
                 }
                 ui.painter().rect_filled(
-                    rect(header.left() - 8., header.bottom() - 1., w, 1.),
+                    rect(header.left() - sp::MENU_INSET, header.bottom() - 1., w, 1.),
                     0,
                     c.line,
                 );
                 let mut area = ScrollArea::vertical()
                     .id_salt("matches")
+                    .min_scrolled_height(h)
                     .max_height(h)
-                    .auto_shrink([false, true]);
+                    .auto_shrink([false, false]);
                 if reset {
                     area = area.vertical_scroll_offset(0.);
                 }
@@ -614,8 +635,10 @@ impl Picker {
                         }
                     }
                     if rows.is_empty() {
-                        let (area, _) =
-                            ui.allocate_exact_size(vec2(ui.available_width(), 80.), Sense::hover());
+                        let (area, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), h - 2. * sp::CONTROL_GAP),
+                            Sense::hover(),
+                        );
                         ui.painter().text(
                             area.center(),
                             Align2::CENTER_CENTER,
@@ -627,9 +650,12 @@ impl Picker {
                     ui.add_space(sp::CONTROL_GAP);
                 });
                 let (footer, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::hover());
-                ui.painter()
-                    .rect_filled(rect(footer.left() - 8., footer.top(), w, 1.), 0, c.line);
+                    ui.allocate_exact_size(vec2(ui.available_width(), sp::ROW), Sense::hover());
+                ui.painter().rect_filled(
+                    rect(footer.left() - sp::MENU_INSET, footer.top(), w, 1.),
+                    0,
+                    c.line,
+                );
                 let count = if app.state.settings.zh() {
                     format!("{n} 项")
                 } else {
@@ -651,11 +677,11 @@ impl Picker {
                 );
             });
         if cancel || modal.should_close() {
-            app.focus = app.state.active;
+            app.focus = app.state.auto_focus_target();
             return true;
         }
-        if let Some((id, button)) = self.menu {
-            popup::open(app, button, popup::Target::Pane(id));
+        if let Some((id, anchor)) = self.menu {
+            popup::open(app, anchor, popup::Target::Pane(id));
             return true;
         }
         let Some(choice) = choice else {
@@ -682,7 +708,19 @@ impl Picker {
                     && let Some((_, area)) =
                         app.workspace_ui.pane_rects.iter().find(|(v, _)| *v == id)
                 {
-                    let anchor = rect(area.right() - 116., area.top() + 10., 32., 32.);
+                    let anchor = app
+                        .workspace_ui
+                        .split_buttons
+                        .get(&id)
+                        .copied()
+                        .unwrap_or_else(|| {
+                            rect(
+                                area.right() - sp::HIT - sp::ITEM_GAP,
+                                area.top() + BAR / 2. - sp::HIT / 2.,
+                                sp::HIT,
+                                sp::HIT,
+                            )
+                        });
                     popup::open(app, anchor, popup::Target::Split(id));
                 }
             }

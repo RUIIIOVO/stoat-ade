@@ -59,16 +59,10 @@ pub(super) fn left_box(row: Rect, width: f32) -> Rect {
 pub(super) fn hit(ui: &Ui, rect: Rect, id: impl Hash, label: &str) -> Response {
     let resp = ui.interact(rect, ui.make_persistent_id(id), Sense::click());
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
-    if resp.has_focus() {
-        ui.painter().rect_stroke(
-            rect.expand(2.),
-            10,
-            (2., palette(ui.ctx()).accent),
-            StrokeKind::Outside,
-        );
-        if resp.gained_focus() && !ui.clip_rect().contains_rect(rect) {
-            resp.scroll_to_me(None);
-        }
+    // Each control owns its focus fill. A second, expanded stroke would
+    // cross the row boundary and get clipped by the scrolling container.
+    if resp.gained_focus() && !ui.clip_rect().contains_rect(rect) {
+        resp.scroll_to_me(None);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -300,11 +294,13 @@ pub(super) fn button(ui: &Ui, rect: Rect, id: impl Hash, label: &str, primary: b
     resp
 }
 
+const OPTION_INSET: f32 = sp::DETAIL_GAP;
+
 pub(super) fn popup(ui: &Ui, resp: &Response, width: f32, body: impl FnOnce(&mut Ui)) {
     let p = palette(ui.ctx());
-    let frame = crate::visual::popup_frame(ui.style(), sp::MENU_INSET)
-        .corner_radius(16)
-        .fill(p.surface);
+    let frame = crate::visual::popup_frame(ui.style(), OPTION_INSET)
+        .corner_radius(12)
+        .fill(p.panel);
     let inner = width - frame.total_margin().sum().x;
     let align = if width > resp.rect.width() {
         egui::RectAlign::BOTTOM_END
@@ -335,7 +331,7 @@ fn selector_content(
     marker: Option<&str>,
 ) {
     let p = palette(ui.ctx());
-    let inset = sp::FIELD_INSET - if option { sp::MENU_INSET } else { 0. };
+    let inset = sp::FIELD_INSET - if option { OPTION_INSET } else { 0. };
     let mut x = area.left() + inset;
     if let Some(kind) = kind {
         agent(
@@ -375,35 +371,139 @@ fn selector_content(
             egui::pos2(end + sp::MENU_TRAILING / 2., area.center().y),
             glyph,
             sp::MENU_TRAILING,
-            if option { p.accent } else { p.muted },
+            if option { p.ink } else { p.muted },
         );
     }
 }
 
-fn agent_option(ui: &mut Ui, kind: Kind, title: &str, selected: bool, enabled: bool) -> bool {
+struct OptionRow<'a> {
+    title: &'a str,
+    kind: Option<Kind>,
+    selected: bool,
+    enabled: bool,
+}
+
+// The check is the saved value. One surface follows navigation, including
+// when the keyboard cursor is on a different row from the saved value.
+fn selector<'a>(
+    ui: &mut Ui,
+    area: Rect,
+    id: impl Hash,
+    title: &str,
+    kind: Option<Kind>,
+    options: impl Iterator<Item = OptionRow<'a>>,
+) -> Option<usize> {
     let p = palette(ui.ctx());
-    let row = row_rect(ui, sp::MENU_ROW);
-    let choice = enabled.then(|| hit(ui, row, ("agent-option", kind), title));
-    let hover = choice.as_ref().map_or(0., crate::visual::hover);
-    ui.painter().rect_filled(
-        row,
-        8,
-        if selected {
-            p.selected
+    let resp = hit(ui, area, id, title);
+    let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&resp));
+    field(
+        ui,
+        area,
+        if open {
+            0.
         } else {
-            p.hover.gamma_multiply(hover)
+            crate::visual::hover(&resp)
         },
     );
     selector_content(
         ui,
-        row,
-        Some(kind),
+        area,
+        kind,
         title,
-        enabled,
         true,
-        selected.then_some("check"),
+        false,
+        Some(if open { "chevron-up" } else { "chevron-down" }),
     );
-    choice.is_some_and(|r| r.clicked())
+
+    let screen = ui.ctx().content_rect().shrink(sp::CONTROL_GAP);
+    let room = (screen.bottom() - area.bottom()).max(area.top() - screen.top())
+        - 2. * OPTION_INSET
+        - sp::MENU_GAP;
+    let row_height = area.height().clamp(sp::HIT, sp::MENU_ROW);
+    let max_height = row_height * (room / row_height).floor().clamp(1., 8.);
+    let mut chosen = None;
+    popup(ui, &resp, area.width(), |ui| {
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::floating();
+        egui::ScrollArea::vertical()
+            .id_salt(resp.id.with("choices"))
+            .max_height(max_height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let highlight = ui.painter().add(egui::Shape::Noop);
+                let mut rows = Vec::new();
+                let mut current = None;
+                let mut hovered = None;
+                let mut focused = None;
+                for (index, option) in options.enumerate() {
+                    let row = row_rect(ui, row_height);
+                    if option.enabled {
+                        let choice = hit(ui, row, (resp.id, index), option.title);
+                        if option.selected {
+                            current = Some(rows.len());
+                        }
+                        if choice.hovered() {
+                            hovered = Some(rows.len());
+                        }
+                        if choice.has_focus() {
+                            focused = Some(rows.len());
+                        }
+                        rows.push((choice.id, row));
+                        if choice.clicked() {
+                            chosen = Some(index);
+                            ui.close();
+                        }
+                    }
+                    selector_content(
+                        ui,
+                        row,
+                        option.kind,
+                        option.title,
+                        option.enabled,
+                        true,
+                        option.selected.then_some("check"),
+                    );
+                }
+                if rows.is_empty() || chosen.is_some() {
+                    return;
+                }
+                // Start on the checked row. Keep arrows inside the popup and
+                // skip unavailable agents, even when the list opens upwards.
+                let mut cursor = focused.or(current).unwrap_or(0);
+                let count = rows.len();
+                let mut moved = !open;
+                if open {
+                    ui.input_mut(|i| {
+                        if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                            cursor = (cursor + 1) % count;
+                            moved = true;
+                        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                            cursor = (cursor + count - 1) % count;
+                            moved = true;
+                        } else if i.pointer.delta() != egui::Vec2::ZERO
+                            && let Some(row) = hovered
+                        {
+                            cursor = row;
+                            moved = true;
+                        }
+                    });
+                }
+                let (id, row) = rows[cursor];
+                if moved {
+                    ui.memory_mut(|m| {
+                        m.move_focus(egui::FocusDirection::None);
+                        m.request_focus(id);
+                    });
+                    if !ui.clip_rect().contains_rect(row) {
+                        ui.scroll_to_rect(row, None);
+                    }
+                }
+                crate::visual::selection_background(ui, highlight, id, row, p.surface);
+            });
+    });
+    if chosen.is_some() {
+        resp.request_focus();
+    }
+    chosen
 }
 
 /// The same selector is used in the workspace form and host preferences.
@@ -422,47 +522,19 @@ pub(crate) fn agent_selector(
             kind.name()
         }
     };
-    let resp = hit(ui, area, id, title(selected));
-    let p = palette(ui.ctx());
-    let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&resp));
-    ui.painter()
-        .rect_filled(area, 8, p.panel.blend(crate::visual::tint(&resp, p.hover)));
-    ui.painter().rect_stroke(
-        area,
-        8,
-        (
-            1.,
-            if open || resp.has_focus() {
-                p.accent
-            } else {
-                p.outline
-            },
-        ),
-        StrokeKind::Inside,
-    );
-    selector_content(
-        ui,
-        area,
-        Some(selected),
-        title(selected),
-        true,
-        false,
-        Some(if open { "chevron-up" } else { "chevron-down" }),
-    );
-    let mut chosen = None;
-    popup(ui, &resp, area.width(), |ui| {
-        for kind in [Kind::Codex, Kind::Claude, Kind::Pi, Kind::Terminal] {
-            if kind == Kind::Terminal && terminal.is_none() {
-                continue;
-            }
-            let enabled = kind == Kind::Terminal || agents.contains(&kind);
-            if agent_option(ui, kind, title(kind), kind == selected, enabled) {
-                chosen = Some(kind);
-                ui.close();
-            }
-        }
+    let kinds = [Kind::Codex, Kind::Claude, Kind::Pi, Kind::Terminal];
+    let kinds = if terminal.is_some() {
+        &kinds[..]
+    } else {
+        &kinds[..3]
+    };
+    let choices = kinds.iter().copied().map(|kind| OptionRow {
+        title: title(kind),
+        kind: Some(kind),
+        selected: kind == selected,
+        enabled: kind == Kind::Terminal || agents.contains(&kind),
     });
-    chosen
+    selector(ui, area, id, title(selected), Some(selected), choices).map(|i| kinds[i])
 }
 
 pub(crate) fn choose<T: Copy + PartialEq>(
@@ -472,56 +544,19 @@ pub(crate) fn choose<T: Copy + PartialEq>(
     selected: &mut T,
     choices: &[(T, &str)],
 ) {
-    let p = palette(ui.ctx());
     let title = choices
         .iter()
         .find(|(key, _)| *key == *selected)
         .map_or("—", |(_, label)| *label);
-    let resp = hit(ui, rect, id, title);
-    field(ui, rect, crate::visual::hover(&resp));
-    let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&resp));
-    selector_content(
-        ui,
-        rect,
-        None,
+    let rows = choices.iter().map(|&(key, title)| OptionRow {
         title,
-        true,
-        false,
-        Some(if open { "chevron-up" } else { "chevron-down" }),
-    );
-    let screen = ui.ctx().content_rect();
-    let room = (screen.bottom() - rect.bottom()).max(rect.top() - screen.top())
-        - 2. * sp::MENU_INSET
-        - sp::MENU_GAP;
-    let max_height = sp::MENU_ROW * (room / sp::MENU_ROW).floor().clamp(1., 8.);
-    popup(ui, &resp, rect.width(), |ui| {
-        ui.spacing_mut().scroll = egui::style::ScrollStyle::floating();
-        egui::ScrollArea::vertical()
-            .id_salt(resp.id.with("choices"))
-            .max_height(max_height)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                for (index, &(key, label)) in choices.iter().enumerate() {
-                    let r = row_rect(ui, sp::MENU_ROW);
-                    let choice = hit(ui, r, (resp.id, index), label);
-                    let active = *selected == key;
-                    ui.painter().rect_filled(
-                        r,
-                        8,
-                        if active {
-                            p.selected
-                        } else {
-                            crate::visual::tint(&choice, p.hover)
-                        },
-                    );
-                    selector_content(ui, r, None, label, true, true, active.then_some("check"));
-                    if choice.clicked() {
-                        *selected = key;
-                        ui.close();
-                    }
-                }
-            });
+        kind: None,
+        selected: key == *selected,
+        enabled: true,
     });
+    if let Some(i) = selector(ui, rect, id, title, None, rows) {
+        *selected = choices[i].0;
+    }
 }
 
 pub(super) fn toggle(ui: &mut Ui, row: Rect, id: &str, label: &str, value: &mut bool) {

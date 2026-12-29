@@ -29,6 +29,7 @@ pub struct App {
     pub workspace_ui: WorkspaceUi,
     pub conversation_ui: ConversationUi,
     pub configuring: HashSet<u64>,
+    preserving: HashMap<u64, String>,
     pub focus: Option<u64>,
     storage: Storage,
     next_save: Instant,
@@ -41,7 +42,7 @@ pub struct App {
     sizes: HashMap<u64, (u16, u16)>,
     last_focus: Option<u64>,
     visible: Vec<u64>,
-    close_pending: Option<u64>,
+    close_pending: Option<(u64, bool)>,
     recovering: bool,
     notification: Option<(String, Instant)>,
     offline: Option<String>,
@@ -59,11 +60,12 @@ impl App {
             state.active = None;
             state.zoom = None;
         }
-        let focus = state.active;
+        let focus = state.auto_focus_target();
         Self {
             state,
             storage,
             configuring: HashSet::new(),
+            preserving: HashMap::new(),
             focus,
             settings_open: false,
             settings_ui: SettingsUi::default(),
@@ -112,7 +114,8 @@ impl App {
                 self.state.zoom = None;
             }
             self.state.active = Some(id);
-            self.focus = Some(id);
+            self.workspace_ui.close_tree();
+            self.focus = self.state.auto_focus_target();
         }
     }
     pub fn toggle_zoom(&mut self, id: u64) {
@@ -179,7 +182,7 @@ impl App {
             s.name_locked = true;
         }
     }
-    pub fn set_ratio(&mut self, id: u64, value: f32) {
+    pub fn set_ratio(&mut self, id: u64, value: Option<f32>) {
         for space in &mut self.state.spaces {
             if space.tabs.iter_mut().any(|l| l.set_ratio(id, value)) {
                 break;
@@ -191,6 +194,7 @@ impl App {
             address: p.address.clone(),
             created_ms: p.created_ms,
             shell: p.shell,
+            codex_thread: p.codex_thread.clone(),
             kind: p.kind,
             remote: machine(p.host)
                 .and_then(|name| self.host(p.host).map(|h| (name, ssh_target(h)))),
@@ -201,7 +205,7 @@ impl App {
             return;
         };
         if !p.draft.trim().is_empty() {
-            self.close_pending = Some(id);
+            self.close_pending = Some((id, false));
         } else {
             // Check the live process at close time, not a cached UI status.
             self.close_terminal(id, self.state.settings.confirm);
@@ -224,7 +228,7 @@ impl App {
     }
     pub fn close_settings(&mut self) {
         self.settings_open = false;
-        self.focus = self.state.active;
+        self.focus = self.state.auto_focus_target();
     }
     pub fn open_space(&mut self, host: u64) {
         self.close_settings();
@@ -371,7 +375,11 @@ impl App {
         };
         let recipient = p.recipient.take();
         p.mirror.pending = false;
-        let expected_editor = if recipient.is_none() { p.mirror.original.clone() } else { None };
+        let expected_editor = if recipient.is_none() {
+            p.mirror.original.clone()
+        } else {
+            None
+        };
         let target = recipient.unwrap_or(id);
         let Some(p) = self
             .state
@@ -654,11 +662,11 @@ impl App {
                     });
             }
         }
-        if let Some(id) = self.close_pending
-            && let Some(decision) = close::dialog(ctx, self, id)
+        if let Some((id, native_draft)) = self.close_pending
+            && let Some(decision) = close::dialog(ctx, self, id, native_draft)
         {
             self.close_pending = None;
-            self.focus = self.state.active;
+            self.focus = self.state.auto_focus_target();
             if decision {
                 self.close_terminal(id, false);
             }
@@ -711,6 +719,17 @@ impl App {
         self.state.settings.apply_theme(ctx);
         visual::apply(ctx);
         self.pump(ctx);
+        if !self.blocked()
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.input(|i| {
+                i.focused
+                    && i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::WindowFocused(true)))
+            })
+        {
+            self.focus = self.state.auto_focus_target();
+        }
         self.phone.sync(&self.state, &self.available);
         if !self.workspace_ui.modal_open()
             && !conversation::paste_pending(&self.conversation_ui)
@@ -741,7 +760,9 @@ impl App {
     }
 }
 impl eframe::App for App {
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        crate::macos::update(ctx, _frame);
         self.frame(ctx);
     }
     fn on_exit(&mut self) {

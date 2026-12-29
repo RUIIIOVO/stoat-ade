@@ -9,9 +9,62 @@ pub(super) enum Target {
     Pane(u64),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Anchor {
+    Control(Rect),
+    Pointer(Pos2),
+}
+
+impl From<Rect> for Anchor {
+    fn from(rect: Rect) -> Self {
+        Self::Control(rect)
+    }
+}
+
+impl Anchor {
+    fn origin(self, screen: Rect, size: egui::Vec2, right_align: bool) -> Pos2 {
+        let bounds = screen.shrink(sp::CONTROL_GAP);
+        let gap = sp::MENU_GAP;
+        let (x, y) = match self {
+            Self::Pointer(point) => {
+                // Keep the pointer outside the menu, flipping each axis independently.
+                let x = if point.x + gap + size.x <= bounds.right() {
+                    point.x + gap
+                } else {
+                    point.x - gap - size.x
+                };
+                let y = if point.y + gap + size.y <= bounds.bottom() {
+                    point.y + gap
+                } else {
+                    point.y - gap - size.y
+                };
+                (x, y)
+            }
+            Self::Control(rect) => {
+                let x = if right_align || rect.right() > screen.center().x {
+                    rect.right() - size.x
+                } else {
+                    rect.left()
+                };
+                let below = rect.bottom() + gap;
+                let y = if below + size.y <= bounds.bottom() {
+                    below
+                } else {
+                    rect.top() - gap - size.y
+                };
+                (x, y)
+            }
+        };
+        pos2(x, y)
+            .max(bounds.min)
+            .min((bounds.max - size).max(bounds.min))
+    }
+}
+
 pub(super) struct Menu {
     pub(super) target: Target,
-    anchor: Rect,
+    anchor: Anchor,
+    selection: Option<String>,
     index: usize,
     axis: Axis,
     keyboard: bool,
@@ -54,7 +107,7 @@ fn inherited_path(app: &App, host: u64) -> String {
         .unwrap_or_else(|| "~".to_owned())
 }
 
-pub(super) fn open(app: &mut App, anchor: Rect, target: Target) {
+pub(super) fn open(app: &mut App, anchor: impl Into<Anchor>, target: Target) {
     if let Target::Pane(id) = target {
         mark_read(app, id);
     }
@@ -78,7 +131,8 @@ pub(super) fn open(app: &mut App, anchor: Rect, target: Target) {
     };
     app.workspace_ui.menu = Some(Menu {
         target,
-        anchor,
+        anchor: anchor.into(),
+        selection: None,
         index: KINDS
             .iter()
             .position(|kind| Some(*kind) == preferred)
@@ -164,13 +218,51 @@ pub(super) fn number(ctx: &Context) -> Option<usize> {
     })
 }
 
+#[derive(Clone, Copy)]
 enum Action {
+    CopySelection,
     Close(u64),
     Rename,
     View(u64),
     New(u64),
     Tab(u64, Kind),
     Divide(u64, Kind),
+    QuickSplit(u64, Axis, Kind),
+    Reconnect(u64),
+    Zoom(u64),
+}
+
+impl Action {
+    fn shortcut(self) -> Option<&'static str> {
+        match self {
+            Self::View(_) => Some("view"),
+            Self::QuickSplit(_, Axis::X, _) => Some("right"),
+            Self::QuickSplit(_, Axis::Y, _) => Some("down"),
+            Self::Zoom(_) => Some("zoom"),
+            Self::Close(_) => Some("close"),
+            _ => None,
+        }
+    }
+
+    fn divider(self, index: usize) -> bool {
+        match self {
+            Self::Tab(..) | Self::Divide(..) => index == 3,
+            Self::QuickSplit(_, Axis::X, _) | Self::Close(_) => true,
+            _ => false,
+        }
+    }
+}
+
+impl WorkspaceUi {
+    // The pane menu opens on press, before the transcript handles that frame.
+    pub(crate) fn offer_copy(&mut self, id: u64, text: String) {
+        if let Some(menu) = &mut self.menu
+            && menu.target == Target::Pane(id)
+            && matches!(menu.anchor, Anchor::Pointer(_))
+        {
+            menu.selection = Some(text);
+        }
+    }
 }
 
 impl Menu {
@@ -182,7 +274,15 @@ impl Menu {
                     return vec![];
                 };
                 let mut out = Vec::new();
-                if p.kind != Kind::Terminal {
+                if self.selection.is_some() {
+                    out.push((
+                        "copy",
+                        tr(app, "复制所选文字", "Copy selection"),
+                        Action::CopySelection,
+                    ));
+                }
+                out.push(("pencil", tr(app, "重命名", "Rename"), Action::Rename));
+                if app.online(p.host) && p.kind != Kind::Terminal {
                     out.push(if p.cli {
                         (
                             "message-square",
@@ -197,8 +297,36 @@ impl Menu {
                         )
                     });
                 }
-                out.push(("pencil", tr(app, "重命名", "Rename"), Action::Rename));
-                out.push(("x", tr(app, "关闭窗格", "Close pane"), Action::Close(id)));
+                if app.online(p.host) {
+                    out.push((
+                        "columns-2",
+                        tr(app, "向右分屏", "Split right"),
+                        Action::QuickSplit(id, Axis::X, p.kind),
+                    ));
+                    out.push((
+                        "rows",
+                        tr(app, "向下分屏", "Split down"),
+                        Action::QuickSplit(id, Axis::Y, p.kind),
+                    ));
+                }
+                if app.state.zoom == Some(id) {
+                    out.push((
+                        "shrink",
+                        tr(app, "还原窗格", "Restore pane"),
+                        Action::Zoom(id),
+                    ));
+                } else if matches!(app.state.layout(id), Some(Layout::Split { .. })) {
+                    out.push(("expand", tr(app, "放大窗格", "Zoom pane"), Action::Zoom(id)));
+                }
+                if app.online(p.host) {
+                    out.push(("x", tr(app, "关闭窗格", "Close pane"), Action::Close(id)));
+                } else {
+                    out.push((
+                        "rotate-ccw",
+                        tr(app, "重新连接", "Reconnect"),
+                        Action::Reconnect(p.host),
+                    ));
+                }
                 out
             }
             Target::Folder(id) => vec![
@@ -228,12 +356,21 @@ impl Menu {
             return true;
         }
         let n = items.len();
+        self.index = self.index.min(n - 1);
         let split = matches!(self.target, Target::Split(_));
         let new = matches!(self.target, Target::New(_));
-        let mut selected = None;
-        if new {
-            selected = number(ctx);
-        }
+        let pane = matches!(self.target, Target::Pane(_));
+        let mut selected = if new {
+            number(ctx)
+        } else if pane {
+            app.state.settings.action(ctx).and_then(|key| {
+                items
+                    .iter()
+                    .position(|(_, _, action)| action.shortcut() == Some(key))
+            })
+        } else {
+            None
+        };
         if let Target::New(id) = self.target
             && app.state.settings.action(ctx) == Some("new")
         {
@@ -270,33 +407,28 @@ impl Menu {
             }
         });
         let screen = ctx.content_rect();
-        let w = if split { 256. } else { 236. };
-        let h = 2. * sp::MENU_INSET
-            + n as f32 * sp::MENU_ROW
-            + if new || split { sp::CONTROL_GAP } else { 0. };
-        let x = if matches!(self.target, Target::New(_) | Target::Folder(_))
-            || self.anchor.right() > screen.center().x
-        {
-            self.anchor.right() - w
+        let row_height = if pane { sp::HIT } else { sp::MENU_ROW };
+        let w = if split || (pane && !app.state.settings.zh()) {
+            256.
         } else {
-            self.anchor.left()
+            236.
         };
-        let y = if self.anchor.bottom() + sp::MENU_GAP + h < screen.bottom() {
-            self.anchor.bottom() + sp::MENU_GAP
-        } else {
-            self.anchor.top() - h - sp::MENU_GAP
-        };
-        let origin = pos2(
-            x.clamp(
-                screen.left() + 12.,
-                (screen.right() - w - 12.).max(screen.left() + 12.),
-            ),
-            y.max(screen.top() + 8.),
+        let gaps = items
+            .iter()
+            .enumerate()
+            .filter(|(i, (_, _, item))| item.divider(*i))
+            .count();
+        let h = 2. * sp::MENU_INSET + n as f32 * row_height + gaps as f32 * sp::CONTROL_GAP;
+        let origin = self.anchor.origin(
+            screen,
+            vec2(w, h),
+            new || matches!(self.target, Target::Folder(_)),
         );
         let mut preview = None;
         let area = egui::Area::new(Id::new("workspace-menu"))
             .order(egui::Order::Foreground)
             .fixed_pos(origin)
+            .constrain(false)
             .movable(false)
             .default_size(vec2(w, h));
         let modal = egui::Modal::new(Id::new("workspace-menu"))
@@ -312,50 +444,85 @@ impl Menu {
                 ui.set_min_size(vec2(w - 2. * sp::MENU_INSET, h - 2. * sp::MENU_INSET));
                 let mut y = start.y;
                 for (index, (glyph, title, item)) in items.iter().enumerate() {
-                    if (new || split) && index == 3 {
+                    if item.divider(index) {
                         ui.painter().rect_filled(
-                            rect(start.x + 8., y + 4., w - 32., 1.),
+                            rect(
+                                start.x + sp::CONTROL_GAP,
+                                y + sp::DETAIL_GAP,
+                                w - 4. * sp::CONTROL_GAP,
+                                1.,
+                            ),
                             0,
                             c.line,
                         );
-                        y += 8.;
+                        y += sp::CONTROL_GAP;
                     }
-                    let row = rect(start.x, y, w - 2. * sp::MENU_INSET, sp::MENU_ROW);
-                    let response = hit(ui, row, ("item", index));
+                    let row = rect(start.x, y, w - 2. * sp::MENU_INSET, row_height);
+                    let response = hit(ui, row, ("item", index, glyph));
+                    describe(ui, &response, title);
                     if response.hovered() && ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
                         self.index = index;
                         self.keyboard = false;
                     }
                     let highlighted = (response.hovered() && !self.keyboard)
                         || (self.keyboard && index == self.index);
+                    if highlighted && let Action::QuickSplit(id, axis, _) = *item {
+                        preview = Some((id, axis));
+                    }
                     let p = ui.painter();
+                    let destructive = matches!(item, Action::Close(_));
+                    let tint = if destructive {
+                        c.negative.gamma_multiply(0.12)
+                    } else {
+                        c.hover
+                    };
                     p.rect_filled(
                         row,
                         8,
-                        c.panel
-                            .gamma_multiply(crate::visual::fade(ctx, response.id, highlighted)),
+                        tint.gamma_multiply(crate::visual::fade(ctx, response.id, highlighted)),
                     );
                     let center = row.left_center() + vec2(sp::ROW_INSET + sp::TREE_ICON / 2., 0.);
                     if new || split {
                         agent(p, center, glyph, 20., true);
                     } else {
-                        icon(p, center, glyph, 18., c.muted);
+                        icon(
+                            p,
+                            center,
+                            glyph,
+                            16.,
+                            if destructive { c.negative } else { c.muted },
+                        );
                     }
+                    let mut end = row.right() - sp::ROW_INSET;
+                    if let Some(binding) = item.shortcut() {
+                        let key = app.state.settings.key(binding);
+                        if !key.is_empty() {
+                            let hint = p.text(
+                                pos2(end, row.center().y),
+                                Align2::RIGHT_CENTER,
+                                key,
+                                FontId::proportional(12.),
+                                c.muted,
+                            );
+                            end = hint.left() - sp::ITEM_GAP;
+                        }
+                    }
+                    let left = row.left() + sp::ROW_INSET + sp::TREE_ICON + sp::CONTROL_GAP;
                     label(
                         p,
                         rect(
-                            row.left() + sp::ROW_INSET + sp::TREE_ICON + sp::ITEM_GAP,
+                            left,
                             y,
-                            row.width() - if split { 124. } else { 60. },
-                            36.,
+                            if split {
+                                row.width() - 124.
+                            } else {
+                                end - left
+                            },
+                            row_height,
                         ),
                         title,
                         14.,
-                        if matches!(item, Action::Close(_)) {
-                            c.negative
-                        } else {
-                            c.ink
-                        },
+                        if destructive { c.negative } else { c.ink },
                     );
                     if new && highlighted {
                         p.text(
@@ -391,8 +558,8 @@ impl Menu {
                                 c.selected
                                     .gamma_multiply(crate::visual::fade(ctx, r.id, focus)),
                             );
-                            if focus {
-                                preview = Some(axis);
+                            if focus && let Target::Split(id) = self.target {
+                                preview = Some((id, axis));
                             }
                             icon(
                                 p,
@@ -410,26 +577,37 @@ impl Menu {
                     if response.clicked() {
                         selected = Some(index);
                     }
-                    y += sp::MENU_ROW;
+                    y += row_height;
                 }
             });
-        if let Some(axis) = preview
-            && let Target::Split(id) = self.target
-            && let Some((_, bounds)) = app.workspace_ui.pane_rects.iter().find(|(v, _)| *v == id)
+        if let Some((id, axis)) = preview
+            && let Some(area) = split_preview(app, id, axis)
+            && area.width().min(area.height()) > GAP
         {
-            let mut area = *bounds;
-            match axis {
-                Axis::X => area.min.x = area.center().x + 4.,
-                Axis::Y => area.min.y = area.center().y + 4.,
-            }
             let p = ctx.layer_painter(egui::LayerId::background());
             let area = area.shrink(4.);
             p.rect_filled(area, 12, c.accent.gamma_multiply(0.1));
             p.rect_stroke(area, 12, Stroke::new(1.0_f32, c.accent), StrokeKind::Inside);
         }
+        if modal.backdrop_response.secondary_clicked() {
+            if let Some(point) = modal.backdrop_response.interact_pointer_pos()
+                && !app.workspace_ui.drawer
+                && let Some(&(id, _)) = app
+                    .workspace_ui
+                    .pane_rects
+                    .iter()
+                    .find(|(_, bounds)| bounds.contains(point))
+            {
+                app.workspace_ui.close_tree();
+                app.activate(id);
+                open(app, Anchor::Pointer(point), Target::Pane(id));
+            }
+            ctx.request_repaint();
+            return true;
+        }
         if modal.should_close() {
             if !app.workspace_ui.sidebar_open() {
-                app.focus = app.state.active;
+                app.focus = app.state.auto_focus_target();
             }
             return true;
         }
@@ -437,9 +615,26 @@ impl Menu {
             return false;
         };
         match *action {
+            Action::CopySelection => {
+                if let Some(text) = self.selection.take() {
+                    ctx.copy_text(text);
+                }
+            }
             Action::Close(id) => app.close(id),
+            Action::Reconnect(host) => app.reconnect(host),
             Action::Rename => rename(app, self.target),
-            Action::View(id) => app.toggle_view(id),
+            Action::View(id) => {
+                app.workspace_ui.close_tree();
+                app.toggle_view(id);
+            }
+            Action::Zoom(id) => {
+                app.workspace_ui.close_tree();
+                app.toggle_zoom(id);
+            }
+            Action::QuickSplit(id, axis, kind) => {
+                app.workspace_ui.close_tree();
+                app.split(id, axis, kind);
+            }
             Action::Tab(id, kind) => create(app, id, kind),
             Action::New(id) => open(app, self.anchor, Target::New(id)),
             Action::Divide(id, kind) => app.split(id, self.axis, kind),
@@ -642,7 +837,7 @@ impl Dialog {
                 self.form(ui, app, c, false)
             });
         if modal.should_close() {
-            app.focus = app.state.active;
+            app.focus = app.state.auto_focus_target();
             return true;
         }
         let submit = modal.inner;
@@ -665,7 +860,7 @@ impl Dialog {
             }
         }
         app.workspace_ui.close_tree();
-        app.focus = app.state.active;
+        app.focus = app.state.auto_focus_target();
     }
 }
 

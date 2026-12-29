@@ -66,9 +66,9 @@ pub(crate) fn history() -> History {
             entries
                 .into_iter()
                 .map(|entry| match entry {
-                    conversation::Entry::User(s) => Entry::User(s),
+                    conversation::Entry::User(s) => Entry::User(s.text),
                     conversation::Entry::Thinking(s) => Entry::Thinking(s),
-                    conversation::Entry::Reply(s) => Entry::Reply(s),
+                    conversation::Entry::Reply(s) => Entry::Reply(s.text),
                     conversation::Entry::Tool { command, output } => {
                         Entry::Tool { command, output }
                     }

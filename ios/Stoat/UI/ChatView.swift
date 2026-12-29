@@ -174,18 +174,23 @@ struct ChatView: View {
                 store.call("draft", ["text": text])
             }
         })
-        return VStack(alignment: .leading, spacing: Spacing.controlGap) {
+        return VStack(alignment: .leading, spacing: Spacing.composerRowGap - Spacing.detailGap) {
             if recipientMode {
                 contact(compact: compact)
             }
             DraftEditor(text: draft, editing: $editing, fontSize: CGFloat(state.prefs.chatSize),
                         hint: placeholder, maxLines: compact ? 2 : 5, sendOnEnter: state.prefs.sendOnEnter,
                         onSend: send)
-                .frame(minHeight: 32).padding(.horizontal, Spacing.controlGap)
-            HStack(spacing: Spacing.detailGap) {
+                .frame(minHeight: Spacing.composerLine + 2 * Spacing.detailGap)
+                .padding(.horizontal, Spacing.composerTextInset - Spacing.composerInset)
+            HStack(spacing: Spacing.composerToolGap) {
                 ActionIcon("plus", state.t("发送给智能体", "Send to agent"), "session.recipient") {
                     sheet = .recipient(session.id)
-                }.padding(.leading, -Spacing.detailGap)
+                }
+                .background {
+                    RoundedRectangle(cornerRadius: Spacing.composerControlRadius).fill(Ink.muted.opacity(0.08))
+                        .frame(width: Spacing.sendFace, height: Spacing.sendFace)
+                }
                 if !recipientMode, let choices = state.choices, !choices.models.isEmpty {
                     ModelControls(choices: choices, session: session)
                         .disabled(isRunning || state.busy || session.status == "waiting")
@@ -204,8 +209,8 @@ struct ChatView: View {
                     }
                 } label: {
                     ZStack {
-                        Circle().fill(isRunning ? Ink.text : (canSend ? Ink.accent : Ink.muted.opacity(0.14)))
-                            .frame(width: 36, height: 36)
+                        RoundedRectangle(cornerRadius: Spacing.composerControlRadius).fill(isRunning ? Ink.text : (canSend ? Ink.accent : Ink.muted.opacity(0.14)))
+                            .frame(width: Spacing.sendFace, height: Spacing.sendFace)
                         StoatIcon(isRunning ? "stop" : "arrow-up", size: isRunning ? 16 : 20)
                             .foregroundStyle(isRunning || canSend ? Ink.canvas : Ink.muted)
                     }.frame(width: Spacing.hit, height: Spacing.hit).contentShape(Rectangle())
@@ -215,9 +220,10 @@ struct ChatView: View {
                 .accessibilityIdentifier(isRunning ? "session.interrupt" : "session.send")
             }
         }
-        .padding(.top, Spacing.itemGap).padding(.bottom, Spacing.controlGap).padding(.horizontal, Spacing.controlGap)
-        .background(Ink.surface, in: .rect(cornerRadius: 20))
-        .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(
+        .padding(.top, recipientMode ? Spacing.composerInset : Spacing.itemGap)
+        .padding([.horizontal, .bottom], Spacing.composerInset)
+        .background(Ink.surface, in: .rect(cornerRadius: Spacing.composerRadius))
+        .overlay { RoundedRectangle(cornerRadius: Spacing.composerRadius).strokeBorder(
             editing ? Ink.accent.opacity(0.6) : Ink.outline,
             lineWidth: 1
         ) }
@@ -234,7 +240,7 @@ struct ChatView: View {
                         Text(recipient.map(state.friendlyTitle) ?? state.t("收件人已离线", "Recipient unavailable"))
                             .stoatFont(14, .medium).lineLimit(1).truncationMode(.middle)
                         if let recipient,!compact {
-                            Text(state.context(recipient)).stoatFont(12).foregroundStyle(Ink.muted).lineLimit(1)
+                            Text(state.context(recipient)).stoatFont(12).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.middle)
                         }
                     }
                     StoatIcon("chevron-down", size: 14)
@@ -245,7 +251,7 @@ struct ChatView: View {
             }
         }
         .padding(.vertical, compact ? 0 : Spacing.detailGap)
-        .background(Ink.selected, in: .rect(cornerRadius: 8))
+        .background(Ink.selected, in: .rect(cornerRadius: Spacing.composerControlRadius))
     }
 }
 
@@ -274,7 +280,7 @@ private struct ModelControls: View {
         case "none", "off": state.t("关闭", "Off")
         case "minimal": state.t("最低", "Minimal")
         case "low": state.t("低", "Low")
-        case "medium": state.t("中", "Medium")
+        case "medium": state.t("中等", "Medium")
         case "high": state.t("高", "High")
         case "xhigh": state.t("很高", "Extra high")
         case "ultra": state.t("超高", "Ultra")
@@ -285,45 +291,86 @@ private struct ModelControls: View {
         }
     }
 
-    private func label(_ value: String) -> some View {
+    var body: some View {
         HStack(spacing: Spacing.detailGap) {
-            Text(value).stoatFont(13, .medium).lineLimit(1).truncationMode(.middle)
-            StoatIcon("chevron-down", size: 12)
+            ComposerPicker(title: state.t("模型", "Model"), selection: choices.model,
+                           options: choices.models.map { ($0.id, $0.label) }) { id in
+                if let model = choices.models.first(where: { $0.id == id }) {
+                    apply(model, model.compatibleEffort(choices.effort))
+                }
+            }
+            .accessibilityIdentifier("session.model")
+            if let model = choices.selected, !model.efforts.isEmpty {
+                Rectangle().fill(Ink.line).frame(width: 1, height: Spacing.blockGap)
+                ComposerPicker(title: state.t("推理强度", "Reasoning effort"), selection: choices.effort,
+                               options: model.efforts.map { ($0, effortLabel($0)) }) { apply(model, $0) }
+                    .accessibilityIdentifier("session.effort")
+                    .layoutPriority(1)
+            }
         }
-        .padding(.horizontal, Spacing.detailGap).frame(minHeight: Spacing.hit).contentShape(Rectangle())
-        .foregroundStyle(Ink.muted)
     }
+}
+
+private struct ComposerPicker: View {
+    let title: String
+    let selection: String
+    let options: [(id: String, label: String)]
+    let choose: (String) -> Void
+    @State private var expanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var enabled
 
     var body: some View {
-        let modelTitle = state.t("模型", "Model")
-        let effortTitle = state.t("推理强度", "Reasoning effort")
-        HStack(spacing: Spacing.detailGap) {
-            Menu {
-                Picker(modelTitle, selection: Binding(get: { choices.model }, set: { id in
-                    if let model = choices.models.first(where: { $0.id == id }) {
-                        apply(model, model.compatibleEffort(choices.effort))
-                    }
-                })) {
-                    ForEach(choices.models) { model in Text(model.label).tag(model.id) }
-                }
-            } label: {
-                label(choices.selected?.label ?? modelTitle)
+        let label = options.first { $0.id == selection }?.label ?? title
+        Button { expanded.toggle() } label: {
+            HStack(spacing: Spacing.detailGap) {
+                Text(label).stoatFont(13, .medium).lineLimit(1).truncationMode(.middle)
+                    .foregroundStyle(expanded ? Ink.accent : Ink.text)
+                StoatIcon("chevron-down", size: 12)
+                    .foregroundStyle(expanded ? Ink.accent : Ink.muted)
+                    .rotationEffect(.degrees(expanded ? 180 : 0))
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: expanded)
             }
-            .accessibilityLabel(modelTitle).accessibilityValue(choices.selected?.label ?? "")
-            .accessibilityIdentifier("session.model")
-
-            if let model = choices.selected, !model.efforts.isEmpty {
-                Menu {
-                    Picker(effortTitle, selection: Binding(get: { choices.effort }, set: { apply(model, $0) })) {
-                        ForEach(model.efforts, id: \.self) { effort in Text(effortLabel(effort)).tag(effort) }
-                    }
-                } label: { label(effortLabel(choices.effort)) }
-                .accessibilityLabel(effortTitle).accessibilityValue(effortLabel(choices.effort))
-                .accessibilityIdentifier("session.effort")
-                .layoutPriority(1)
-            }
+            .padding(.horizontal, Spacing.detailGap)
+            .frame(minHeight: Spacing.sendFace)
+            .background(expanded ? Ink.selected : Color.clear, in: .rect(cornerRadius: Spacing.composerControlRadius))
+            .frame(minHeight: Spacing.hit).contentShape(Rectangle())
         }
-        .menuStyle(.button).buttonStyle(.plain)
+        .buttonStyle(.plain)
+        .accessibilityLabel(title).accessibilityValue(label)
+        .onChange(of: enabled) { if !enabled { expanded = false } }
+        .popover(isPresented: $expanded, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(title).stoatFont(12).foregroundStyle(Ink.muted)
+                    .padding(.horizontal, Spacing.itemGap).frame(height: Spacing.sectionGap)
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(options, id: \.id) { option in
+                            Button {
+                                expanded = false
+                                if option.id != selection { choose(option.id) }
+                            } label: {
+                                HStack(spacing: Spacing.controlGap) {
+                                    Text(option.label).stoatFont(14).multilineTextAlignment(.leading)
+                                    Spacer(minLength: 0)
+                                    if option.id == selection { StoatIcon("check", size: 16) }
+                                }
+                                .foregroundStyle(option.id == selection ? Ink.accent : Ink.text)
+                                .padding(.horizontal, Spacing.itemGap).frame(minHeight: Spacing.hit)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(option.id == selection ? .isSelected : [])
+                        }
+                    }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(maxHeight: CGFloat(min(options.count, 7)) * Spacing.hit)
+            }
+            .frame(width: 232)
+            .padding(Spacing.menuInset)
+            .presentationCompactAdaptation(.popover)
+        }
     }
 }
 
@@ -442,7 +489,7 @@ private struct DraftEditor: UIViewRepresentable {
         view.backgroundColor = .clear
         view.textColor = UIColor(Ink.text)
         view.textContainer.lineFragmentPadding = 0
-        view.textContainerInset = UIEdgeInsets(top: 6, left: 0, bottom: 6, right: 0)
+        view.textContainerInset = UIEdgeInsets(top: Spacing.detailGap, left: 0, bottom: Spacing.detailGap, right: 0)
         view.placeholder.textColor = UIColor(Ink.muted)
         view.placeholder.isUserInteractionEnabled = false
         view.placeholder.isAccessibilityElement = false
@@ -459,6 +506,7 @@ private struct DraftEditor: UIViewRepresentable {
         }
         if field.markedTextRange == nil, field.text != text {
             field.text = text
+            field.selectedTextRange = field.textRange(from: field.endOfDocument, to: field.endOfDocument)
         }
         field.placeholder.text = hint
         field.placeholder.isHidden = !field.text.isEmpty
@@ -472,7 +520,8 @@ private struct DraftEditor: UIViewRepresentable {
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: Editor, context _: Context) -> CGSize? {
         guard let width = proposal.width, width > 0 else { return nil }
         let height = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
-        let maxHeight = ceil((uiView.font?.lineHeight ?? 20) * CGFloat(maxLines)) + 12
-        return CGSize(width: width, height: min(max(32, ceil(height)), maxHeight))
+        let inset = uiView.textContainerInset.top + uiView.textContainerInset.bottom
+        let maxHeight = ceil((uiView.font?.lineHeight ?? Spacing.composerLine) * CGFloat(maxLines)) + inset
+        return CGSize(width: width, height: min(max(Spacing.composerLine + inset, ceil(height)), maxHeight))
     }
 }

@@ -151,8 +151,7 @@ kbd {
 }
 .iconBtn:where(:not(.rowAction)):hover:not(:disabled),
 .iconBtn:where(:not(.rowAction))[aria-expanded='true'],
-.model:hover,
-.paneName:hover {
+.model:hover {
   background: color-mix(in srgb, var(--muted) 10%, transparent);
   color: var(--ink);
 }
@@ -207,8 +206,18 @@ footer,
   flex: none;
 }
 .brand {
-  padding-inline: var(--control-gap) var(--tree-hit-inset);
+  padding-inline: var(--row-inset) var(--tree-hit-inset);
   gap: var(--control-gap);
+}
+.brand .mark {
+  width: var(--action-face);
+  height: var(--action-face);
+}
+@media (display-mode: window-controls-overlay) {
+  .sidebar .brand {
+    margin-top: env(titlebar-area-height, var(--s8));
+    height: var(--row);
+  }
 }
 .mark {
   flex: none;
@@ -385,9 +394,29 @@ button:is(:hover, :focus-visible) .keyHint {
 .treeRow .treeLabel:focus-visible {
   outline: none;
 }
-.split .pane[data-active=true] > .paneBar,
-.pane:has(.commandField input:focus-visible) > .paneBar {
-  box-shadow: inset 0 -2px color-mix(in srgb, var(--accent) 60%, transparent);
+.split .pane[data-active=false] .paneName {
+  color: var(--muted);
+}
+.split .pane[data-active=true] :is(.paneContext, .compactHost) {
+  color: var(--ink);
+}
+[data-theme=dark] ::selection {
+  background: color-mix(in srgb, var(--accent) 30%, var(--canvas));
+}
+.split .pane::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--line);
+  transition: box-shadow var(--speed) ease-out;
+}
+.split .pane[data-active=true]::after {
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) var(--focus-edge, 40%), var(--line));
+}
+.desk:has(.sidebar :focus-visible) .split .pane {
+  --focus-edge: 16%;
 }
 .sessionDot,
 .sessionSpinner {
@@ -493,6 +522,7 @@ button:is(:hover, :focus-visible) .keyHint {
   flex-direction: column;
 }
 .layout {
+  position: relative;
   flex: 1;
   min-height: 0;
   overflow: auto;
@@ -506,7 +536,7 @@ button:is(:hover, :focus-visible) .keyHint {
   min-height: 0;
   position: relative;
   gap: var(--pane-gap);
-  --cut: clamp(var(--minA), calc(var(--ratio) - var(--pane-gap) / 2), calc(100% - var(--minB) - var(--pane-gap)));
+  --cut: clamp(var(--minA), calc(var(--ratio) - var(--offset)), calc(100% - var(--minB) - var(--pane-gap)));
 }
 .split.x {
   grid-template-columns: var(--cut) minmax(0, 1fr);
@@ -565,15 +595,16 @@ button:is(:hover, :focus-visible) .keyHint {
   position: relative;
 }
 .paneBar {
-  padding-inline: calc(var(--gutter) - var(--control-gap));
+  padding-inline: var(--item-gap);
   gap: var(--detail-gap);
   user-select: none;
-  box-shadow: inset 0 -1px var(--line);
 }
 .paneName {
-  height: 36px;
-  padding-inline: var(--s2);
+  height: var(--row);
+  padding-inline: var(--row-inset);
+  border-radius: 0;
   gap: var(--control-gap);
+  transition: color var(--speed) ease;
   font-weight: 550;
   flex: 0 1 auto;
   min-width: 0;
@@ -585,14 +616,15 @@ button:is(:hover, :focus-visible) .keyHint {
   margin: 0;
 }
 .paneContext {
-  font-size: var(--secondary);
+  font-size: var(--ui);
   color: var(--muted);
-  margin-right: var(--item-gap);
-  padding-left: var(--item-gap);
-  box-shadow: inset 1px 0 var(--line);
+  transition: color var(--speed) ease;
 }
-.paneName[aria-expanded='true'] {
-  background: var(--hover);
+.paneName:is(:hover, :focus-visible, [aria-expanded=true]) .small {
+  color: var(--ink);
+}
+.paneName[aria-expanded=true] .small {
+  transform: rotate(180deg);
 }
 .paneName .small {
   color: var(--muted);
@@ -662,19 +694,52 @@ button:is(:hover, :focus-visible) .keyHint {
 .reply {
   margin-bottom: var(--turn-gap);
 }
-.reply .copy {
+.messageActions {
   position: absolute;
-  top: calc(100% + var(--s1));
-  left: calc(-1 * var(--s2));
+  display: flex;
+  gap: var(--detail-gap);
+  align-items: center;
+  color: var(--muted);
+  font-size: var(--caption);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  user-select: none;
   opacity: 0;
+  transition: opacity var(--speed);
+}
+.msg .copy {
+  position: relative;
+  width: 28px;
   height: 28px;
 }
-.reply .copy .ic {
+.reply .messageActions {
+  top: calc(100% + var(--s1));
+  left: 0;
+}
+.user .messageActions {
+  top: calc(100% + var(--s1));
+  right: 0;
+}
+.messageActions::before {
+  position: absolute;
+  content: '';
+  inset: calc(-1 * var(--s1));
+}
+.msg .copy .ic {
   width: 16px;
   height: 16px;
 }
-.reply:is(:hover, :focus-within) .copy {
+.msg:is(:hover, :focus-within) .messageActions, .messageActions:has(.copied) {
   opacity: 1;
+}
+.msg .copy.copied {
+  color: var(--positive);
+}
+@media (min-width: 761px) {
+  .user {
+    margin-bottom: var(--turn-gap);
+    max-width: 82%;
+  }
 }
 .trace {
   font-size: var(--caption);
@@ -808,27 +873,29 @@ button:is(:hover, :focus-visible) .keyHint {
   background: var(--surface);
   box-shadow: inset 0 0 0 1px var(--outline), var(--shadow);
   transition: box-shadow var(--speed);
-  border-radius: calc(var(--s3) + var(--radius));
-  padding: var(--s3);
+  border-radius: var(--composer-radius);
+  padding: var(--item-gap) var(--composer-inset) var(--composer-inset);
   display: flex;
   flex-direction: column;
-  gap: var(--control-gap);
+  gap: calc(var(--composer-row-gap) - var(--detail-gap));
   min-height: var(--composer);
-  justify-content: space-between;
+  cursor: text;
+  container-type: inline-size;
 }
-.composer:focus-within {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent),
-    0 0 0 3px color-mix(in srgb, var(--accent) 7%, transparent), var(--shadow);
+.composer.addressed { padding-top: var(--composer-inset); }
+.layout > .pane .composer:focus-within {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, var(--outline)), var(--shadow);
 }
 .composer textarea {
   resize: none;
   width: 100%;
-  padding: var(--s1);
+  padding: var(--detail-gap) calc(var(--composer-text-inset) - var(--composer-inset));
   display: block;
-  font: 400 var(--chat) / 24px var(--sans);
+  font: 400 var(--chat) / max(var(--composer-line), 1.5em) var(--sans);
   field-sizing: content;
-  min-height: 32px;
-  max-height: min(144px, 25vh);
+  min-height: calc(var(--composer-line) + 2 * var(--detail-gap));
+  max-height: min(calc(var(--composer-limit) + 2 * var(--detail-gap)), 25vh);
+  overscroll-behavior: contain;
   caret-color: var(--accent);
 }
 ::placeholder {
@@ -836,32 +903,90 @@ button:is(:hover, :focus-visible) .keyHint {
   opacity: 1;
 }
 .composeBar {
-  gap: var(--detail-gap);
+  gap: var(--composer-tool-gap);
 }
-.composeBar > .iconBtn:first-child {
-  margin-left: calc(-1 * var(--detail-gap));
-  border-radius: 50%;
+.composeBar > .iconBtn:first-child,
+.composeBar .send,
+.composeBar .send:hover:not(:disabled) {
+  position: relative;
+  isolation: isolate;
+  border-radius: var(--composer-control-radius);
+  background: none;
 }
+.composeBar > .iconBtn:first-child::before,
+.composeBar .send::before {
+  content: '';
+  position: absolute;
+  inset: calc((var(--hit) - var(--send-face)) / 2);
+  z-index: -1;
+  border-radius: inherit;
+  background: var(--send-color, var(--hover));
+  transition: background-color var(--speed);
+}
+.composeBar > .iconBtn:first-child:hover::before { background: var(--line); }
+.composeBar > .iconBtn:first-child[aria-expanded=true]::before { background: var(--selected); }
+.composeBar > .iconBtn:first-child[aria-expanded=true] { color: var(--accent); }
 .composeBar :is(.i-plus, .i-arrow-up) {
   width: var(--s5);
   height: var(--s5);
 }
+.composeOptions {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--control-gap);
+}
 .composeBar .model {
+  position: relative;
+  border-radius: var(--composer-control-radius);
   min-height: var(--hit);
   flex: 0 1 auto;
   gap: var(--detail-gap);
-  padding: var(--s1);
-  color: var(--muted);
+  padding-inline: var(--control-gap);
+  color: var(--ink);
   font-size: var(--secondary);
   font-weight: 500;
+  transition: color var(--speed), background-color var(--speed);
 }
-.composeBar .model:is(:hover, [aria-expanded="true"]) {
-  color: var(--ink);
-  background: var(--hover);
+.composeOptions .model:last-child {
+  flex-shrink: 0;
+  max-width: 50%;
 }
-.composeBar .model .small {
+.composeOptions .model:last-child::before {
+  content: '';
+  position: absolute;
+  width: var(--rule);
+  height: var(--block-gap);
+  background: var(--line);
+  left: calc(-1 * var(--detail-gap));
+}
+.effortMeter {
+  flex: none;
+  width: var(--s4);
+  height: var(--s4);
+}
+.composeBar .effortMeter {
+  margin-right: var(--detail-gap);
   color: var(--muted);
 }
+@container (max-width: 224px) {
+  .composeBar { gap: var(--detail-gap); }
+}
+@container (max-width: 324px) {
+  .composeOptions .effortMeter { display: none; }
+  .composeBar .model { padding-inline: var(--detail-gap); }
+}
+.composeBar .model:hover { background: var(--hover); }
+.composeBar .model .small {
+  color: var(--muted);
+  transition: transform var(--speed) ease-out;
+}
+.composeBar .model[aria-expanded=true] {
+  color: var(--accent);
+  background: var(--selected);
+}
+.composeBar .model[aria-expanded=true] :is(.small, .effortMeter) { color: inherit; }
+.composeBar .model[aria-expanded=true] .small { transform: rotate(180deg); }
 /* Kubai 的上箭头略低于几何中心，平衡箭头和竖线的视觉重量。 */
 #i-arrow-up path {
   stroke-width: var(--arrow-weight, 2);
@@ -874,20 +999,7 @@ button:is(:hover, :focus-visible) .keyHint {
   --arrow-weight: 2.4;
   --stop-fill: currentColor;
   --send-color: var(--accent);
-  isolation: isolate;
-  position: relative;
-  border-radius: 50%;
   color: var(--canvas);
-  background: none;
-}
-.composeBar .send::before {
-  content: '';
-  position: absolute;
-  inset: calc((var(--hit) - var(--send-face)) / 2);
-  z-index: -1;
-  border-radius: 50%;
-  background: var(--send-color);
-  transition: background-color var(--speed);
 }
 .composeBar .send:not(:disabled):hover {
   --send-color: color-mix(in srgb, var(--accent) 88%, var(--ink));
@@ -923,7 +1035,8 @@ button:is(:hover, :focus-visible) .keyHint {
 .recipient {
   display: flex;
   background: var(--selected);
-  border-radius: var(--radius);
+  border-radius: var(--composer-control-radius);
+  overflow: hidden;
   color: var(--accent);
   max-width: 100%;
   width: fit-content;
@@ -937,6 +1050,7 @@ button:is(:hover, :focus-visible) .keyHint {
 }
 .recipientText {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
   text-align: left;
   gap: var(--detail-gap);
@@ -1112,8 +1226,12 @@ button:is(:hover, :focus-visible) .keyHint {
     gap: 0;
   }
   .paneName {
+    padding-inline: var(--control-gap);
     gap: var(--detail-gap);
   }
+}
+@container (max-width: 280px) {
+  .paneBar .barActions :is([data-act^="zoom:"], [data-act^="close:"]) { display: none; }
 }
 .overlayRail .sidebar {
   position: absolute;
@@ -1159,20 +1277,13 @@ button:is(:hover, :focus-visible) .keyHint {
     padding: var(--s2) var(--s3);
   }
 
-  .composer {
-    padding: var(--s3) var(--s2) var(--s2);
-    gap: var(--control-gap);
-  }
-  .composer textarea {
-    padding-inline: var(--s2);
-  }
   .inputArea {
     padding-bottom: max(env(safe-area-inset-bottom), var(--pad));
   }
   .pane.shell {
     background: var(--canvas);
   }
-  .reply .copy {
+  .messageActions {
     display: none;
   }
 }

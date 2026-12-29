@@ -13,6 +13,8 @@ pub enum Layout {
         id: u64,
         axis: Axis,
         ratio: f32,
+        #[serde(default)]
+        manual: bool,
         a: Box<Layout>,
         b: Box<Layout>,
     },
@@ -39,6 +41,19 @@ impl Layout {
             Self::Split { a, b, .. } => a.contains(id) || b.contains(id),
         }
     }
+    pub fn replace_pane(&mut self, target: u64, replacement: u64) -> bool {
+        match self {
+            Self::Pane(id) if *id == target => {
+                *id = replacement;
+                true
+            }
+            Self::Pane(_) => false,
+            Self::Split { a, b, .. } => {
+                a.replace_pane(target, replacement) || b.replace_pane(target, replacement)
+            }
+        }
+    }
+
     pub fn split(&mut self, target: u64, new: u64, branch: u64, axis: Axis) -> bool {
         match self {
             Self::Pane(id) if *id == target => {
@@ -46,6 +61,7 @@ impl Layout {
                     id: branch,
                     axis,
                     ratio: 0.5,
+                    manual: false,
                     a: Box::new(Self::Pane(target)),
                     b: Box::new(Self::Pane(new)),
                 };
@@ -57,13 +73,54 @@ impl Layout {
             }
         }
     }
-    pub fn set_ratio(&mut self, branch: u64, value: f32) -> bool {
+    /// Parallel splits add tracks. Rows sharing a column require only the
+    /// wider row's column count (and vice versa for vertical allocation).
+    pub fn tracks(&self, dimension: Axis) -> usize {
+        match self {
+            Self::Pane(_) => 1,
+            Self::Split { axis, a, b, .. } => {
+                let first = a.tracks(dimension);
+                let last = b.tracks(dimension);
+                if *axis == dimension {
+                    first + last
+                } else {
+                    first.max(last)
+                }
+            }
+        }
+    }
+
+    pub fn manual_ratio(&self) -> Option<f32> {
+        match self {
+            // Old workspaces used 0.5 for every untouched divider.
+            Self::Split { ratio, manual, .. } if *manual || *ratio != 0.5 => Some(*ratio),
+            _ => None,
+        }
+    }
+
+    pub fn fraction(&self) -> f32 {
+        let Self::Split { axis, a, b, .. } = self else {
+            return 1.;
+        };
+        self.manual_ratio().unwrap_or_else(|| {
+            let left = a.tracks(*axis);
+            left as f32 / (left + b.tracks(*axis)) as f32
+        })
+    }
+
+    pub fn set_ratio(&mut self, branch: u64, value: Option<f32>) -> bool {
         if let Self::Split {
-            id, ratio, a, b, ..
+            id,
+            ratio,
+            manual,
+            a,
+            b,
+            ..
         } = self
         {
             if *id == branch {
-                *ratio = value.clamp(0.03, 0.97);
+                *manual = value.is_some();
+                *ratio = value.unwrap_or(0.5).clamp(0.03, 0.97);
                 return true;
             }
             return a.set_ratio(branch, value) || b.set_ratio(branch, value);
@@ -78,6 +135,7 @@ impl Layout {
                 id: branch,
                 axis,
                 ratio,
+                manual,
                 a,
                 b,
             } => match (a.remove(id), b.remove(id)) {
@@ -85,6 +143,7 @@ impl Layout {
                     id: branch,
                     axis,
                     ratio,
+                    manual,
                     a: Box::new(a),
                     b: Box::new(b),
                 }),
@@ -95,13 +154,11 @@ impl Layout {
     fn bounds(&self, p: [f32; 4], out: &mut Vec<(u64, [f32; 4])>) {
         match self {
             Self::Pane(id) => out.push((*id, p)),
-            Self::Split {
-                axis, ratio, a, b, ..
-            } => {
+            Self::Split { axis, a, b, .. } => {
                 let i = usize::from(*axis == Axis::Y);
                 let mut first = p;
                 let mut last = p;
-                first[i + 2] = p[i] + (p[i + 2] - p[i]) * ratio;
+                first[i + 2] = p[i] + (p[i + 2] - p[i]) * self.fraction();
                 last[i] = first[i + 2];
                 a.bounds(first, out);
                 b.bounds(last, out);
@@ -143,7 +200,7 @@ mod tests {
         assert!(root.split(1, 2, 3, Axis::X));
         assert!(root.split(2, 4, 5, Axis::Y));
         assert!(root.split(1, 6, 7, Axis::Y));
-        root.set_ratio(5, 0.8);
+        root.set_ratio(5, Some(0.8));
         assert_eq!(root.neighbor(4, Axis::X, false), Some(6));
         assert_eq!(root.neighbor(4, Axis::Y, false), Some(2));
         assert_eq!(root.neighbor(4, Axis::Y, true), None);

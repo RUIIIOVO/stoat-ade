@@ -542,7 +542,9 @@ impl Session {
                 let waiting = stoat_herdr::interactive_prompt(&screen);
                 let native_draft = if include_draft {
                     t.editor(&screen).and_then(|editor| editor.draft)
-                } else {None};
+                } else {
+                    None
+                };
                 return Ok(Response::Conversation {
                     entries: (self.history)(&t, incremental),
                     choices: models::choices_from(&client, &t, &screen),
@@ -577,7 +579,12 @@ impl Session {
                 {
                     return Err("invalid: unsupported message text".into());
                 }
-                client.send_message(&t, &text, !t.labels.contains_key("stoat-agent"), expected_editor.as_deref())?;
+                client.send_message(
+                    &t,
+                    &text,
+                    !t.labels.contains_key("stoat-agent"),
+                    expected_editor.as_deref(),
+                )?;
             }
             Request::Keys { pane: id, keys } => {
                 let t = target(&snapshot, &id)?;

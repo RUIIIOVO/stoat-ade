@@ -62,19 +62,22 @@ function showMenu(rect, items, cls = '', point = null) {
   if (!phone.matches) {
     const w = panel.offsetWidth,
       h = panel.offsetHeight;
+    const gap = spacePx(panel.matches('.choiceMenu') ? '--menu-gap' : '--overlay-gap'), edge = spacePx('--edge-gap');
+    const near = (position, extent, limit) =>
+      position + extent + gap <= limit - edge ? position + gap : position - gap - extent;
     const x = point
-      ? point.x
-      : cls === 'newTabMenu' || rect.right > innerWidth - w || rect.left > innerWidth / 2
+      ? near(point.x, w, innerWidth)
+      : (panel.matches('.choiceMenu') ? rect.left + w > innerWidth :
+          cls === 'newTabMenu' || rect.right > innerWidth - w || rect.left > innerWidth / 2)
         ? rect.right - w
         : rect.left;
-    const gap = spacePx('--overlay-gap'), edge = spacePx('--edge-gap');
     const below = innerHeight - edge - rect.bottom - gap;
     const above = rect.top - edge - gap;
     const flip = below < h && above > below;
     const available = point ? innerHeight - 2 * edge : Math.max(above, below);
     const height = Math.min(available, h);
     if (h > height) panel.style.maxHeight = height + 'px';
-    const y = point ? point.y : flip ? rect.top - height - gap : rect.bottom + gap;
+    const y = point ? near(point.y, height, innerHeight) : flip ? rect.top - height - gap : rect.bottom + gap;
     panel.style.left = Math.min(innerWidth - w - edge, Math.max(edge, x)) + 'px';
     panel.style.top = Math.min(innerHeight - height - edge, Math.max(edge, y)) + 'px';
   }
@@ -134,7 +137,7 @@ function closePane(id) {
   const run = () => {
     removePane(id);
     if (last !== id && panes[last]) spaceOf(last).last = last;
-    render(active);
+    renderSelected(active);
   };
   const unfinished = p.status === 'running' || p.status === 'waiting';
   if ((unfinished && pref.confirm) || p.draft || p.command || p.files.length) {
@@ -186,32 +189,58 @@ function splitMenu(el, id) {
   );
 }
 function sessionOptions(id) {
-  const p = panes[id],
-    online = hostOf(id).online;
-  return (
-    (p.kind !== 'terminal' && online
-      ? option(
-          'view:' + id,
-          p.mode === 'gui' ? 'terminal' : 'message-square',
-          p.mode === 'gui' ? t('切换到终端', 'Terminal view') : t('切换到对话', 'Chat view'),
-          pref.shortcuts.view,
-        )
-      : '') +
-    option('rename:' + id, 'pencil', t('重命名', 'Rename')) +
-    option('close:' + id, 'x', t('关闭窗格', 'Close pane'), pref.shortcuts.close)
-  );
+  const pane = panes[id];
+  const items = [option('rename:' + id, 'pencil', t('重命名', 'Rename'))];
+  if (!hostOf(id).online) {
+    items.push(option('connect:' + spaceOf(id).host, 'wifi', t('重新连接', 'Reconnect')));
+    return items.join('');
+  }
+  if (pane.kind !== 'terminal') {
+    const chat = pane.mode === 'gui';
+    items.push(option('view:' + id, chat ? 'terminal' : 'message-square',
+      chat ? t('切换为终端', 'Show terminal') : t('切换为对话', 'Show chat'), pref.shortcuts.view));
+  }
+  items.push(option('split:' + id + ':x:' + pane.kind, 'columns-2', t('向右分屏', 'Split right'), pref.shortcuts.right));
+  items.push(option('split:' + id + ':y:' + pane.kind, 'rows', t('向下分屏', 'Split down'), pref.shortcuts.down));
+  if (!phone.matches && leaves(tabOf(id)).length > 1) {
+    const full = zoom === id;
+    items.push(option('zoom:' + id, full ? 'shrink' : 'expand',
+      full ? t('还原窗格', 'Restore pane') : t('放大窗格', 'Zoom pane'), pref.shortcuts.zoom));
+  }
+  items.push(option('close:' + id, 'x', t('关闭窗格', 'Close pane'), pref.shortcuts.close));
+  return items.join('');
 }
-function paneMenu(el, id) {
-  const s = spaceOf(id);
-  const reconnect = hostOf(id).online ? '' : option('connect:' + s.host, 'wifi', t('重新连接', 'Reconnect'));
-  menu(el, reconnect + sessionOptions(id));
+function paneMenu(el, id, point = null) {
+  menu(el, sessionOptions(id), '', point);
 }
 function preview(el) {
   $('.preview')?.remove();
   if (phone.matches || !el) return;
   const [act, id, axis] = el.dataset.act.split(':');
-  if (act === 'split')
-    $('[data-pane="' + id + '"]')?.insertAdjacentHTML('beforeend', `<div class="preview ${axis}"></div>`);
+  if (act !== 'split') return;
+  const layout = $('.layout'), gap = spacePx('--pane-gap');
+  const node = replace(tabOf(id), id, { axis, ratio: 0.5, a: leaf(id), b: leaf('preview') });
+  const box = { left: 0, top: 0, width: Math.max(layout.clientWidth, minimum(node, 'x')),
+    height: Math.max(layout.clientHeight, minimum(node, 'y')) };
+  let n = node;
+  while (!n.id) {
+    const size = n.axis === 'x' ? 'width' : 'height';
+    const start = n.axis === 'x' ? 'left' : 'top';
+    const cut = Math.max(minimum(n.a, n.axis), Math.min(box[size] - gap - minimum(n.b, n.axis),
+      box[size] * splitFraction(n) - splitOffset(n)));
+    if (leaves(n.a).includes('preview')) {
+      box[size] = cut;
+      n = n.a;
+    } else {
+      box[start] += cut + gap;
+      box[size] -= cut + gap;
+      n = n.b;
+    }
+  }
+  const mark = document.createElement('div');
+  mark.className = 'preview';
+  for (const [key, value] of Object.entries(box)) mark.style[key] = value + 'px';
+  layout.append(mark);
 }
 function diff(p, i, j) {
   const f = p.messages[i].files[j];
@@ -234,7 +263,7 @@ function simulate(p, answer, outcome = 'done') {
   delete p.pending;
   p.sample = false;
   const index = p.messages.length;
-  const reply = { role: 'reply', body: '' };
+  const reply = { role: 'reply', timestamp: Date.now(), body: '' };
   p.messages.push(reply);
   streams.set(p, reply);
   redraw(p);
@@ -292,13 +321,13 @@ function send(p) {
   if (peer) peer.label = peerLabel(peer.peer);
   const files = p.files.filter((f) => !f.peer).map((f) => f.label);
   if (!p.messages.length && !p.renamed && body) p.title = Array.from(body).slice(0, 26).join('');
-  p.messages.push({ role: 'user', body, attached: p.files.map((f) => f.label).join(' · ') });
+  p.messages.push({ role: 'user', timestamp: Date.now(), body, attached: p.files.map((f) => f.label).join(' · ') });
   p.draft = '';
   p.files = [];
   if (peer) {
     const other = panes[peer.peer];
     other.receivedAt = Date.now();
-    other.messages.push({ role: 'user', body, attached: [peerLabel(p.id), ...files].join(' · ') });
+    other.messages.push({ role: 'user', timestamp: Date.now(), body, attached: [peerLabel(p.id), ...files].join(' · ') });
     if (other.status !== 'running' && !other.pending) other.status = 'waiting';
     simulate(p, t('已发送到 ', 'Sent to ') + peer.label);
     return;
@@ -396,26 +425,38 @@ function runCommand(p) {
 }
 
 function toggleRail() {
-  const old = $('.sidebar [data-act="toggle"]') || $('.unfold');
-  const start = old?.getBoundingClientRect();
+  const oldRail = $('.desk > .sidebar:not([inert])');
+  const start = oldRail?.getBoundingClientRect();
+  const stageLeft = $('.stage')?.getBoundingClientRect().left;
   if (isOverlayRail()) drawer = !drawer;
   else collapsed = !collapsed;
   render();
   const button = $('.sidebar [data-act="toggle"]') || $('.unfold');
   button?.focus({ preventScroll: true });
   if (drawer) $('.session.selected')?.scrollIntoView({ block: 'nearest' });
-  if (!start || !button || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
 
-  const motion = { duration: 180, easing: 'cubic-bezier(.2,.75,.25,1)' };
-  if (!phone.matches) {
-    const dx = start.x - button.getBoundingClientRect().x;
-    button.animate([{ transform: 'translateX(' + dx + 'px)' }, { transform: 'none' }], motion);
+  const motion = { duration: 220, easing: 'cubic-bezier(.4,0,.2,1)' };
+  const stage = $('.stage');
+  if (stage && stageLeft != null) {
+    const delta = stageLeft - stage.getBoundingClientRect().left;
+    if (delta) stage.animate([{ marginLeft: delta + 'px' }, { marginLeft: '0px' }], motion);
   }
   const rail = $('.sidebar');
-  if (!rail) return;
-  const nodes = phone.matches ? [rail] : rail.querySelectorAll('.brand > :not(button), .quickActions, .tree, footer');
-  for (const node of nodes) node.animate([{ opacity: 0, transform: 'translateX(-8px)' },
-    { opacity: 1, transform: 'none' }], motion);
+  const hidden = { opacity: 0, transform: 'translateX(-100%)' };
+  const visible = { opacity: 1, transform: 'translateX(0)' };
+  if (rail) {
+    rail.animate([hidden, visible], motion);
+  } else if (oldRail) {
+    oldRail.inert = true;
+    Object.assign(oldRail.style, {
+      position: 'fixed', top: start.top + 'px', left: start.left + 'px',
+      width: start.width + 'px', height: start.height + 'px', zIndex: 7,
+      background: 'var(--panel)', pointerEvents: 'none'
+    });
+    $('.desk').append(oldRail);
+    oldRail.animate([visible, hidden], motion).onfinish = () => oldRail.remove();
+  }
 }
 
 function act(el) {
@@ -501,8 +542,9 @@ function act(el) {
       );
       break;
     case 'zoom':
+      activate(id, true);
       zoom = zoom === id ? '' : id;
-      render(id);
+      renderSelected(id);
       break;
     case 'close':
       closePane(id);
@@ -517,7 +559,7 @@ function act(el) {
       markResultRead(id);
       p.mode = p.mode === 'gui' ? 'cli' : 'gui';
       activate(id, id === zoom);
-      render(id);
+      renderSelected(id);
       break;
     case 'diff':
       diff(p, value, extra);
@@ -525,13 +567,23 @@ function act(el) {
     case 'copy':
       navigator.clipboard
         .writeText(p.messages[value].body)
-        .then(() => notice(t('已复制', 'Copied')))
+        .then(() => {
+          el.classList.add('copied');
+          el.innerHTML = icon('check');
+          clearTimeout(el.copyTimer);
+          el.copyTimer = setTimeout(() => {
+            el.classList.remove('copied');
+            el.innerHTML = icon('copy');
+          }, 1200);
+        })
         .catch(() => notice(t('请选择文字复制', 'Select text to copy')));
       break;
     case 'model':
       menu(
         el,
-        models[p.kind].map((m, i) => option('setModel:' + id + ':' + i, null, m, p.model === m)).join(''),
+        `<div class="choiceTitle">${t('模型', 'Model')}</div>` +
+          models[p.kind].map((m, i) => option('setModel:' + id + ':' + i, null, m, p.model === m)).join(''),
+        'choiceMenu',
       );
       break;
     case 'setModel':
@@ -541,9 +593,10 @@ function act(el) {
     case 'level':
       menu(
         el,
-        levels()
-          .map((m, i) => option('setLevel:' + id + ':' + i, null, m, i === p.level))
-          .join(''),
+        `<div class="choiceTitle">${t('推理强度', 'Reasoning')}</div>` +
+          levels().map((m, i) => op('setLevel:' + id + ':' + i,
+            effortMeter(i) + text(m) + (i === p.level ? `<span class="tail">${icon('check', 'small')}</span>` : ''), 'opt')).join(''),
+        'choiceMenu effortMenu',
       );
       break;
     case 'setLevel':
@@ -574,7 +627,7 @@ function act(el) {
       p.status = 'idle';
       streams.delete(p);
       p.sample = false;
-      p.messages.push({ role: 'reply', body: t('已停止', 'Stopped') });
+      p.messages.push({ role: 'reply', timestamp: Date.now(), body: t('已停止', 'Stopped') });
       redraw(p);
       break;
     case 'allow':
@@ -599,7 +652,7 @@ function attachFile(id) {
 function splitPane(id, axis, kind) {
   if (!hostOf(id).online) return;
   insertSplit(id, axis, kind);
-  render(active);
+  renderSelected(active);
   $('[data-active=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 function dispatch(action) {
@@ -643,7 +696,7 @@ function dispatch(action) {
   if (!hostOf(id).online && !['next', 'prev', 'close', 'zoom'].includes(action)) return;
   if (action === 'zoom' && currentIDs().length > 1 && !phone.matches) {
     zoom = zoom ? '' : id;
-    render(id);
+    renderSelected(id);
   }
   if (action === 'close') closePane(id);
   if (action === 'next' || action === 'prev') {
@@ -653,7 +706,7 @@ function dispatch(action) {
   }
   if (action === 'view' && p.kind !== 'terminal') {
     p.mode = p.mode === 'gui' ? 'cli' : 'gui';
-    render(id);
+    renderSelected(id);
   }
   if (action === 'right' || action === 'down') splitPane(id, action === 'right' ? 'x' : 'y');
 }
@@ -702,7 +755,7 @@ document.addEventListener(
       }
       if (zoom) {
         zoom = '';
-        render(active);
+        renderSelected(active);
         return;
       }
       if (panes[active]?.status === 'running') {
@@ -761,6 +814,11 @@ document.addEventListener(
       changeKey(record, key);
       return;
     }
+    const action = Object.keys(pref.shortcuts).find((k) => key && pref.shortcuts[k] === key);
+    if (settingsKeys(ev, action)) {
+      ev.preventDefault();
+      return;
+    }
     if (ev.target.id === 'findKey' && ['Enter', 'ArrowDown'].includes(ev.key)) {
       ev.preventDefault();
       $('#bindings .keys')?.focus();
@@ -771,15 +829,6 @@ document.addEventListener(
       const keys = $$('#bindings .keys');
       const next = keys.indexOf(ev.target) + (ev.key === 'ArrowUp' ? -1 : 1);
       (next < 0 ? $('#findKey') : keys[next])?.focus();
-      return;
-    }
-    if (settings && ev.target.matches('.settingLink') && ['ArrowUp','ArrowDown','ArrowRight'].includes(ev.key)) {
-      ev.preventDefault();
-      const links = $$('.settingLink'), n = links.indexOf(ev.target);
-      if (ev.key === 'ArrowRight') {
-        ev.target.click();
-        $('.settingsBody :is(.setting button,select,input,.swatch):not(:disabled)')?.focus();
-      } else links[(n + (ev.key === 'ArrowUp' ? -1 : 1) + links.length) % links.length].focus();
       return;
     }
     if (ev.repeat && ev.key === 'Enter' && ev.target.matches('button')) {
@@ -793,7 +842,6 @@ document.addEventListener(
       if (!ev.repeat) sessionPicker(document.activeElement, null, true);
       return;
     }
-    const action = Object.keys(pref.shortcuts).find((k) => key && pref.shortcuts[k] === key);
     if (action && (!settings || action === 'settings')) {
       ev.preventDefault();
       if (!ev.repeat || Object.hasOwn(focusDirections, action)) dispatch(action);
@@ -825,18 +873,15 @@ document.addEventListener(
     }
     if (ev.target.matches('.handle') && ev.key === 'Enter') {
       ev.preventDefault();
-      updateRatio(ev.target.parentElement, 0.5);
+      updateRatio(ev.target.parentElement, null);
       persist();
       return;
     }
     if (ev.target.matches('.handle') && ev.key.startsWith('Arrow')) {
       ev.preventDefault();
       const split = ev.target.parentElement;
-      updateRatio(
-        split,
-        parseFloat(split.style.getPropertyValue('--ratio')) / 100 +
-          (['ArrowUp', 'ArrowLeft'].includes(ev.key) ? -0.05 : 0.05),
-      );
+      const cut = split.classList.contains('x') ? ev.target.offsetLeft : ev.target.offsetTop;
+      updateRatio(split, cut + (['ArrowUp', 'ArrowLeft'].includes(ev.key) ? -16 : 16));
       persist();
     }
   },
@@ -850,6 +895,13 @@ document.addEventListener('click', (ev) => {
     return;
   }
   if (ev.target.matches('.layer')) {
+    if (!phone.matches && $('.choiceMenu')) {
+      const next = $$('.composeOptions .model').find((control) => {
+        const r = control.getBoundingClientRect();
+        return r.left <= ev.clientX && ev.clientX < r.right && r.top <= ev.clientY && ev.clientY < r.bottom;
+      });
+      if (next && next !== previousTrigger) return act(next);
+    }
     dismiss(true);
     return;
   }
@@ -857,13 +909,23 @@ document.addEventListener('click', (ev) => {
   if (term && !getSelection().toString()) focusEditor(term.dataset.tty);
 });
 document.addEventListener('contextmenu', (ev) => {
-  const row = ev.target.closest('[data-node]'),
-    folder = ev.target.closest('[data-space]');
-  if (!folder) return;
+  const pane = ev.target.closest('[data-pane]');
+  const row = ev.target.closest('[data-node]');
+  const folder = ev.target.closest('[data-space]');
+  if (!folder && !pane) return;
+  if (pane && ev.target.closest('.thread') && getSelection().toString()) return;
+  if (pane && (ev.altKey || ev.target.closest('input,textarea,[contenteditable]'))) return;
   ev.preventDefault();
   const point = { x: ev.clientX, y: ev.clientY };
-  if (row) menu(row.querySelector('.rowAction'), sessionOptions(row.dataset.node), '', point);
-  else folderMenu(folder.querySelector('.treeLabel'), folder.dataset.space, point);
+  if (pane) {
+    const id = pane.dataset.pane;
+    focusOnly(id);
+    paneMenu(pane.querySelector('[data-act^="paneMenu:"]') || pane, id, point);
+  } else if (row) {
+    paneMenu(row.querySelector('.rowAction'), row.dataset.node, point);
+  } else {
+    folderMenu(folder.querySelector('.treeLabel'), folder.dataset.space, point);
+  }
 });
 document.addEventListener('input', (ev) => {
   const el = ev.target;
@@ -900,6 +962,11 @@ function hover(ev) {
   if (button?.dataset.act.startsWith('split:')) preview(button);
   const target = ev.target.closest('[data-tip]');
   if (!target || phone.matches || ev.pointerType === 'touch') return;
+  if (target.matches('.composeOptions .model')) {
+    const label = target.querySelector('.trim');
+    if (target.matches('[aria-expanded=true]') ||
+        (label.scrollWidth <= label.clientWidth && !target.querySelector('.effortMeter'))) return;
+  }
   if (target.matches('.session .treeLabel')) {
     const title = target.querySelector('.trim');
     if (title.scrollWidth <= title.clientWidth && target.dataset.tip === title.textContent) return;
@@ -935,20 +1002,42 @@ document.addEventListener('focusin', (ev) => {
   if (panel) focusOnly(panel.dataset.pane);
   if (ev.target.closest('.splitPicker')) preview(ev.target.closest('[data-act]'));
 });
-function updateRatio(el, ratio) {
+function updateRatio(el, cut) {
   const node = branchById(tabOf(active), el.dataset.branch);
   if (!node) return;
-  const length = node.axis === 'x' ? el.clientWidth : el.clientHeight;
-  const minA = minimum(node.a, node.axis) / length,
-    minB = minimum(node.b, node.axis) / length;
-  node.ratio = Math.min(1 - minB, Math.max(minA, ratio));
-  el.style.setProperty('--ratio', node.ratio * 100 + '%');
+  const length = (node.axis === 'x' ? el.clientWidth : el.clientHeight) - spacePx('--pane-gap');
+  const min = minimum(node.a, node.axis), max = length - minimum(node.b, node.axis);
+  if (cut !== null && min >= max) return;
+  node.manual = cut !== null;
+  node.ratio = node.manual ? Math.min(max, Math.max(min, cut)) / length : 0.5;
+  el.style.setProperty('--ratio', splitFraction(node) * 100 + '%');
+  el.style.setProperty('--offset', splitOffset(node) + 'px');
 }
+window.addEventListener('focus', () => {
+  if (!phone.matches && !settings && !drawer && !overlay.firstChild && active && shouldFocusInput(active)) {
+    focusEditor(active);
+  }
+});
+let focusOnClick;
+document.addEventListener('click', (ev) => {
+  const id = focusOnClick;
+  focusOnClick = null;
+  if (id && id === active && ev.detail === 1 && !ev.shiftKey && !overlay.firstChild &&
+      !getSelection().toString() && !ev.target.closest('button,input,textarea,summary,a')) {
+    focusEditor(id);
+  }
+});
 document.addEventListener('pointerdown', (ev) => {
   const panel = ev.target.closest('[data-pane]');
+  focusOnClick = ev.button === 0 && panel && panel.dataset.pane !== active &&
+    shouldFocusInput(panel.dataset.pane) ? panel.dataset.pane : null;
   if (panel) {
     if (panel.dataset.pane === active) markResultRead(active);
     else focusOnly(panel.dataset.pane);
+  }
+  if (ev.button === 0 && ev.target.matches('.composer, .composeBar, .composeOptions')) {
+    ev.preventDefault();
+    ev.target.closest('.composer').querySelector('textarea').focus({ preventScroll: true });
   }
   const handle = ev.target.closest('.handle');
   if (!handle) return;
@@ -960,12 +1049,8 @@ document.addEventListener('pointerdown', (ev) => {
 document.addEventListener('pointermove', (ev) => {
   if (!drag) return;
   const rect = drag.getBoundingClientRect();
-  updateRatio(
-    drag,
-    drag.classList.contains('x')
-      ? (ev.clientX - rect.left) / rect.width
-      : (ev.clientY - rect.top) / rect.height,
-  );
+  const distance = drag.classList.contains('x') ? ev.clientX - rect.left : ev.clientY - rect.top;
+  updateRatio(drag, distance - spacePx('--pane-gap') / 2);
 });
 function endDrag() {
   if (drag) {
@@ -977,24 +1062,19 @@ function endDrag() {
 document.addEventListener('pointerup', endDrag);
 document.addEventListener('pointercancel', endDrag);
 document.addEventListener('dblclick', (ev) => {
-  if (ev.target.matches('.handle')) updateRatio(ev.target.parentElement, 0.5);
+  if (ev.target.matches('.handle')) {
+    updateRatio(ev.target.parentElement, null);
+    persist();
+  }
 });
 window.addEventListener('resize', () => {
   hideTip();
   if ($('.popover')) dismiss();
-  const desk = $('.desk');
-  if (desk && desk.classList.contains('overlayRail') !== isOverlayRail()) {
-    drawer = false;
-    render();
-  }
+  $('.layout [data-active=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 });
 phone.onchange = () => {
   drawer = false;
   zoom = '';
-  render();
-};
-narrow.onchange = () => {
-  drawer = false;
   render();
 };
 dark.onchange = theme;
@@ -1004,7 +1084,7 @@ function scene() {
     id = args.get('scene');
   if (!id) {
     render();
-    if (!phone.matches && active) focusEditor(active);
+    if (!phone.matches && active && shouldFocusInput(active)) focusEditor(active);
     return;
   }
   if (args.get('theme')) pref.theme = args.get('theme');
@@ -1031,8 +1111,8 @@ function scene() {
     const p = makePane(s, 'pi', '同步项目依赖');
     p.status = 'error';
     p.messages = [
-      { role: 'user', body: '同步一下项目依赖。' },
-      { role: 'reply', body: '请求超时，未能同步依赖。请检查网络后重试。' },
+      { role: 'user', timestamp: Date.now(), body: '同步一下项目依赖。' },
+      { role: 'reply', timestamp: Date.now(), body: '请求超时，未能同步依赖。请检查网络后重试。' },
     ];
     s.tabs.push(leaf(p.id));
     activate(p.id);
@@ -1043,8 +1123,8 @@ function scene() {
     const p = makePane(s, 'pi', '整理命令行参数');
     p.status = 'done';
     p.messages = [
-      { role: 'user', body: '列出启动参数，按用途分组。' },
-      { role: 'reply', body: '已按工作目录、模型选择和会话恢复分组。每组都附了一个使用示例。' },
+      { role: 'user', timestamp: Date.now(), body: '列出启动参数，按用途分组。' },
+      { role: 'reply', timestamp: Date.now(), body: '已按工作目录、模型选择和会话恢复分组。每组都附了一个使用示例。' },
     ];
     s.tabs.push(leaf(p.id));
     activate(p.id);
@@ -1053,6 +1133,11 @@ function scene() {
   if (id === 'approval') activate('f');
   if (id === 'offline') activate('log');
   if (['drawer', 'new-tab', 'sidebar'].includes(id) && isOverlayRail()) drawer = true;
+  if (id === 'pane-focus') {
+    removePane('z');
+    insertSplit('a', 'x', 'codex');
+    activate('a');
+  }
   if (id === 'mixed') insertSplit('a', 'x', 'terminal');
   if (id === 'shell') activate('z');
   if (id === 'cli') panes.a.mode = 'cli';
@@ -1068,6 +1153,7 @@ function scene() {
   if (id === 'pair') settings = 'mobile';
   if (id === 'add-host') settings = 'hosts';
   render();
+  if (id === 'pane-focus') focusEditor(active);
   if (id === 'pair') accessDialog();
   if (id === 'add-host') hostDialog();
   if (id === 'new-space') spaceDialog('local');

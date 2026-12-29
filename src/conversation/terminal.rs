@@ -206,7 +206,12 @@ impl Terminal {
         );
         let cols = (body.width() / cell_size.x).floor().clamp(1., 1000.) as u16;
         let rows = (body.height() / cell_size.y).floor().clamp(1., 500.) as u16;
-        self.resize(app, id, cols, rows);
+        // Reflow the CLI once at the final width, not once per animation frame.
+        if !app.workspace_ui.rail_moving() {
+            self.resize(app, id, cols, rows);
+        }
+        let (rows, cols) = self.parser.screen().size();
+        let (rows, cols) = (rows.get(), cols.get());
         let allowed = !app.blocked() && ui.is_enabled();
         if allowed && (request || response.clicked() || response.drag_started()) {
             response.request_focus();

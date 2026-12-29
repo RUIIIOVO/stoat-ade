@@ -3,7 +3,11 @@
 use crate::Terminal;
 use chrono::{Local, TimeZone};
 use serde_json::Value;
-use std::{env, path::PathBuf};
+use std::{
+    env,
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
 pub(super) const CODEX_TITLE: &str = r#"tui.terminal_title=["thread-title","session-id"]"#;
@@ -41,6 +45,111 @@ pub(crate) fn identify_launch(
         _ => return,
     };
     labels["stoat-log"] = Value::String(id);
+}
+
+/// Metadata of an interactive /resume in an existing local Codex process.
+#[derive(Clone, Debug)]
+pub struct CodexResume {
+    pub id: String,
+    pub cwd: String,
+    pub previous: Option<String>,
+    path: PathBuf,
+}
+
+fn sessions_dir() -> Option<PathBuf> {
+    let root = env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|d| d.join(".codex")))?;
+    root.is_absolute().then(|| root.join("sessions"))
+}
+
+fn thread_millis(id: &str) -> Option<u64> {
+    let uuid = Uuid::parse_str(id).ok()?;
+    if uuid.get_version_num() != 7 || uuid.to_string() != id {
+        return None;
+    }
+    Some(u64::from_be_bytes(uuid.as_bytes()[..8].try_into().ok()?) >> 16)
+}
+
+// Only consider UUIDv7 rollout names in the date bucket encoded in the ID.
+// A shortened terminal title is a lookup key, never the final identity.
+fn rollout(root: &Path, prefix: &str) -> Option<(String, PathBuf)> {
+    if !(28..=36).contains(&prefix.len()) || !prefix.is_ascii() {
+        return None;
+    }
+    let padded = format!("{prefix:0<36}");
+    let millis = thread_millis(&padded)?;
+    let date = Local
+        .timestamp_millis_opt(millis as i64)
+        .single()?
+        .date_naive();
+    let mut found = None;
+    for day in [Some(date), date.pred_opt(), date.succ_opt()]
+        .into_iter()
+        .flatten()
+    {
+        let dir = root.join(day.format("%Y/%m/%d").to_string());
+        let Ok(files) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in files {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let Some(stem) = name
+                .to_str()
+                .and_then(|s| s.strip_prefix("rollout-"))
+                .and_then(|s| s.strip_suffix(".jsonl"))
+            else {
+                continue;
+            };
+            let Some(id) = stem.get(stem.len().saturating_sub(36)..) else {
+                continue;
+            };
+            if !id.starts_with(prefix) || thread_millis(id).is_none() {
+                continue;
+            }
+            if found.is_some() || !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            found = Some((id.to_owned(), entry.path()));
+        }
+    }
+    found
+}
+
+pub(super) fn recorded_thread(id: &str) -> Option<CodexResume> {
+    let (id, path) = rollout(&sessions_dir()?, id)?;
+    read_header(id, path)
+}
+
+fn read_header(id: String, path: PathBuf) -> Option<CodexResume> {
+    #[derive(serde::Deserialize)]
+    struct Header {
+        r#type: String,
+        payload: Metadata,
+    }
+    #[derive(serde::Deserialize)]
+    struct Metadata {
+        id: String,
+        cwd: String,
+    }
+    let mut first = Vec::new();
+    BufReader::new(std::fs::File::open(&path).ok()?)
+        .take(2 * 1024 * 1024)
+        .read_until(b'\n', &mut first)
+        .ok()?;
+    if first.last() != Some(&b'\n') {
+        return None;
+    }
+    let record: Header = serde_json::from_slice(&first).ok()?;
+    let cwd = record.payload.cwd;
+    (record.r#type == "session_meta" && record.payload.id == id && Path::new(&cwd).is_absolute())
+        .then_some(CodexResume {
+            id,
+            cwd,
+            path,
+            previous: None,
+        })
 }
 
 impl Terminal {
@@ -96,70 +205,75 @@ impl Terminal {
 
     pub(crate) fn extract_codex_id(&mut self) {
         if self.address.contains('/')
-            || !self.labels.contains_key("stoat-log")
+            || self
+                .labels
+                .get("stoat-log")
+                .is_none_or(|id| Uuid::parse_str(id).is_err())
             || self.argv.get(2).is_none_or(|s| s != CODEX_TITLE)
         {
             return;
         }
-        // Codex 0.180 truncates session-id at 32 columns. Before naming
-        // the thread, thread-title contains its full UUID. After a rename,
-        // accept only that same full ID and only with a matching suffix.
         let Some((name, short)) = self.title.rsplit_once(" | ") else {
             return;
         };
-        let prefix = short.trim_end_matches("...").trim_end_matches('…');
-        if prefix.len() < 28 {
+        let prefix = short
+            .strip_suffix("...")
+            .or_else(|| short.strip_suffix('…'))
+            .unwrap_or(short);
+        if !(28..=36).contains(&prefix.len()) || !prefix.is_ascii() {
             return;
         }
-        let (token, display) = if Uuid::parse_str(name).is_ok() {
-            (name, "")
+        let named = thread_millis(name).is_none() || !name.starts_with(prefix);
+        let saved = self.labels.get("stoat-thread").map(String::as_str);
+        let known = [Some(name), Some(prefix), saved]
+            .into_iter()
+            .flatten()
+            .find(|id| id.starts_with(prefix) && thread_millis(id).is_some());
+        self.thread = None;
+        self.codex_resume = None;
+        let explicit = self.argv.get(3).is_some_and(|arg| arg == "resume");
+        let resumed = |id: &str| {
+            thread_millis(id).is_some_and(|ms| ms + 1000 < self.created_ms)
+                && !(explicit && self.argv.get(4).is_some_and(|arg| arg == id))
+        };
+        // Named sessions can jump straight to a new truncated ID without
+        // publishing the full title first. Never reuse a mismatched old pin.
+        if let Some(id) = known.filter(|id| !resumed(id)) {
+            self.thread = Some(id.to_owned());
+        } else if let Some(mut history) = recorded_thread(known.unwrap_or(prefix)) {
+            self.thread = Some(history.id.clone());
+            if resumed(&history.id) {
+                history.previous = saved
+                    .filter(|id| *id != history.id && thread_millis(id).is_some())
+                    .map(str::to_owned);
+                self.codex_resume = Some(history);
+            }
+        }
+        self.title = if named {
+            name.to_owned()
         } else {
-            let Some(saved) = self.labels.get("stoat-thread") else {
-                self.title = name.to_owned();
-                return;
-            };
-            (saved.as_str(), name)
+            String::new()
         };
-        let Ok(id) = Uuid::parse_str(token) else {
-            return;
-        };
-        if id.get_version_num() != 7 || !token.starts_with(prefix) {
-            return;
-        }
-        self.thread = Some(id.to_string());
-        self.title = display.to_owned();
     }
 
     pub fn codex_log(&self) -> Option<PathBuf> {
+        if self.address.contains('/') {
+            return None;
+        }
         let id = self.thread.as_deref()?;
-        let uuid = Uuid::parse_str(id).ok()?;
-        // UUIDv7 supplies the directory date. Only the full thread ID identifies
-        // the file; never open nearby files or follow a terminal-supplied path.
-        let millis = u64::from_be_bytes(uuid.as_bytes()[0..8].try_into().ok()?) >> 16;
+        if let Some(history) = &self.codex_resume
+            && history.id == id
+        {
+            return Some(history.path.clone());
+        }
+        let millis = thread_millis(id)?;
         let resumed = self.argv.get(3).is_some_and(|s| s == "resume")
             && self.argv.get(4).is_some_and(|s| s == id)
             && self.labels.get("stoat-thread").is_some_and(|s| s == id);
-        if uuid.get_version_num() != 7 || (!resumed && millis + 1000 < self.created_ms) {
+        if !resumed && millis + 1000 < self.created_ms {
             return None;
         }
-        let date = Local.timestamp_millis_opt(millis as i64).single()?;
-        let root = env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::home_dir().map(|d| d.join(".codex")))?;
-        let dir = root
-            .join("sessions")
-            .join(date.format("%Y/%m/%d").to_string());
-        let suffix = format!("-{id}.jsonl");
-        std::fs::read_dir(dir)
-            .ok()?
-            .flatten()
-            .find(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(&suffix))
-            })
-            .map(|entry| entry.path())
+        rollout(&sessions_dir()?, id).map(|(_, path)| path)
     }
 }
 

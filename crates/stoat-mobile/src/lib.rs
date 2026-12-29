@@ -185,7 +185,7 @@ impl Mobile {
                         && let Some(p) = self.local.panes.get_mut(&id)
                     {
                         p.mirror.pending = false;
-                    p.draft = text;
+                        p.draft = text;
                         self.save();
                     }
                 } else {
@@ -637,7 +637,11 @@ impl Mobile {
                 now + Duration::from_millis(if p.status == "running" { 250 } else { 850 });
             let request = Request::Conversation {
                 pane,
-                include_draft: self.local.panes.get(&id).is_some_and(|p| p.mirror.pending && p.recipient.is_empty()),
+                include_draft: self
+                    .local
+                    .panes
+                    .get(&id)
+                    .is_some_and(|p| p.mirror.pending && p.recipient.is_empty()),
                 incremental: !self.data.entries.is_empty(),
             };
             self.read_pending = self.queue(Task::Read(id), request);
@@ -687,8 +691,9 @@ impl Mobile {
             let id = key(&p);
             if let Some(prior) = &p.previous
                 && let Some((old, _)) = self.panes.iter().find(|(_, v)| *v == prior)
-                && let Some(meta) = self.local.panes.remove(old)
+                && let Some(mut meta) = self.local.panes.remove(old)
             {
+                meta.mirror = Default::default();
                 self.local.panes.insert(id.clone(), meta);
                 if self.local.active == *old {
                     self.local.active = id.clone();
@@ -792,11 +797,15 @@ impl Mobile {
                 },
             ) if id == self.data.active && !self.data.terminal => {
                 if let Some(p) = self.local.panes.get_mut(&id)
-                    && p.mirror.pending && p.recipient.is_empty()
-                    && let Some(text) = native_draft {
+                    && p.mirror.pending
+                    && p.recipient.is_empty()
+                    && let Some(text) = native_draft
+                {
                     let changed = p.mirror.capture(&mut p.draft, text);
                     p.mirror.pending = false;
-                    if changed {self.save();}
+                    if changed {
+                        self.save();
+                    }
                 }
                 if self.data.choices != choices {
                     self.data.choices = choices;
@@ -881,7 +890,9 @@ impl Mobile {
                     && p.recipient == destination
                 {
                     p.draft.clear();
-                    if destination.is_empty() { p.mirror = Default::default(); }
+                    if destination.is_empty() {
+                        p.mirror = Default::default();
+                    }
                     p.recipient.clear();
                     self.save();
                 }
@@ -1088,6 +1099,7 @@ impl Mobile {
                     return;
                 }
                 if let Some(p) = self.local.panes.get_mut(&id) {
+                    p.mirror.pending = false;
                     p.recipient = recipient;
                     self.save();
                 }
@@ -1238,7 +1250,11 @@ impl Mobile {
                 };
                 let destination = current.recipient.clone();
                 current.mirror.pending = false;
-                let expected_editor = if destination.is_empty() { current.mirror.original.clone() } else { None };
+                let expected_editor = if destination.is_empty() {
+                    current.mirror.original.clone()
+                } else {
+                    None
+                };
                 current.draft = text.clone();
                 self.save();
                 let target = if destination.is_empty() {

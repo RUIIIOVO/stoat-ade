@@ -48,7 +48,8 @@
   --rail-footer: 64px;
   --overlay-gap: var(--s2);
   --edge-gap: var(--s3);
-  --picker-top: calc(4 * var(--s8));
+  --picker-width: 600px;
+  --picker-height: 576px;
   --field-gap: var(--s5);
   --rail-inset: var(--s3);
   --row-inset: var(--s3);
@@ -67,10 +68,21 @@
   --bar: 52px;
   --hit: 32px;
   --row: 36px;
+  --pane-min-width: 240px;
+  --pane-min-height: 272px;
   --pane-gap: var(--s2);
-  --pane-radius: 16px;
+  --pane-radius: var(--s4);
   --nav-selected: var(--surface);
-  --composer: 96px;
+  /* 输入框内的正文、工具组和嵌套控件分别对齐。 */
+  --composer-inset: var(--control-gap);
+  --composer-text-inset: var(--block-gap);
+  --composer-row-gap: var(--item-gap);
+  --composer-tool-gap: var(--control-gap);
+  --composer-radius: var(--s3);
+  --composer-control-radius: var(--s2);
+  --composer-line: var(--s6);
+  --composer-limit: 144px;
+  --composer: calc(var(--block-gap) + var(--composer-line) + var(--composer-row-gap) + var(--hit) + var(--composer-inset));
   --send-face: var(--s8);
   --settings-width: 688px;
   --settings-gap: var(--s6);
@@ -115,13 +127,11 @@
 @media (max-width:1160px) {
   :root { --rail: 244px; --gutter: var(--s6) }
 }
-@media (max-width:960px) {
-  :root { --rail: 320px }
-}
 @media (max-width:760px) {
   :root {
-    --tree-action: 44px; --bar: 56px; --hit: 44px; --row: 44px; --composer: 104px;
-    --send-face: var(--s9);
+    --rail: 320px;
+    --tree-action: 44px; --bar: 56px; --hit: 44px; --row: 44px;
+    --composer-radius: var(--s4); --send-face: var(--s9);
     --settings-inset: var(--s3); --settings-field: 128px; --settings-row: 60px;
     --agent-field: 168px; --form-height: var(--s11);
     --menu-row: var(--s12); --bubble-inset: var(--s3);

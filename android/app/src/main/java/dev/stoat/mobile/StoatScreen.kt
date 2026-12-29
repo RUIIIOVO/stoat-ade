@@ -1,12 +1,25 @@
 package dev.stoat.mobile
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.round
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -94,6 +107,17 @@ internal fun StoatScreen(w: Workspace, controller: MobileController, issue: Stri
                 if (selected != null && selected.second.isNotBlank()) Popup.NewTab else Popup.Create
         }
     }
+    val closePane: () -> Unit = {
+        val current = w.current
+        if (current != null && w.writable) {
+            if (w.draft.isNotBlank() || (w.prefs.confirm && current.status in setOf("waiting", "running"))) {
+                popup = Popup.Close
+            } else {
+                controller.pane(w, "close", "confirmed" to false)
+                popup = Popup.None
+            }
+        }
+    }
     BackHandler(page != Page.Home && popup == Popup.None, back)
     LaunchedEffect(w.active) { if (page == Page.Recipients && source != w.active) page = Page.Home }
     LaunchedEffect(w.connection) {
@@ -107,7 +131,7 @@ internal fun StoatScreen(w: Workspace, controller: MobileController, issue: Stri
     }
     BoxWithConstraints(
         Modifier.fillMaxSize()
-            .background(if (page == Page.Sessions) colors.panel else colors.canvas)
+            .background(colors.canvas)
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .imePadding()
     ) {
@@ -123,10 +147,31 @@ internal fun StoatScreen(w: Workspace, controller: MobileController, issue: Stri
                         }
                     !paired ->
                         Pairing(w, controller, { page = Page.Settings }, { page = Page.Scan })
-                    page == Page.Sessions -> Sessions(w, controller, { page = it }, create)
                     page == Page.Search || page == Page.Recipients ->
                         Picker(w, controller, page == Page.Recipients, back)
-                    else -> Home(w, controller, { page = it }, { popup = it }, { create(null) })
+                    else -> AnimatedContent(
+                        targetState = page == Page.Sessions,
+                        modifier = Modifier.fillMaxSize(),
+                        transitionSpec = {
+                            if (targetState) {
+                                slideInHorizontally(tween(220)) { -it } togetherWith fadeOut(tween(220))
+                            } else {
+                                (fadeIn(tween(220)) togetherWith slideOutHorizontally(tween(220)) { -it })
+                                    .apply { targetContentZIndex = -1f }
+                            }
+                        },
+                        label = "workspace sidebar",
+                    ) { drawer ->
+                        Column(Modifier.fillMaxSize().background(if (drawer) colors.panel else colors.canvas)) {
+                            if (drawer) {
+                                Sessions(w, controller, { page = it }, create)
+                            } else {
+                                PaneContext(w, controller, { popup = Popup.Rename }, closePane) {
+                                    Home(w, controller, { page = it }, { popup = it }, { create(null) })
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -140,12 +185,7 @@ internal fun StoatScreen(w: Workspace, controller: MobileController, issue: Stri
                 if (session != null) {
                     ActionRow(t("重命名", "Rename"), R.drawable.ic_pencil) { popup = Popup.Rename }
                     ActionRow(t("关闭窗格", "Close pane"), R.drawable.ic_x, destructive = true) {
-                        if (w.draft.isNotBlank() || (w.prefs.confirm && session.status in setOf("waiting", "running")))
-                            popup = Popup.Close
-                        else {
-                            controller.pane(w, "close", "confirmed" to false)
-                            close()
-                        }
+                        closePane()
                     }
                 }
             }
@@ -301,5 +341,72 @@ internal fun StoatScreen(w: Workspace, controller: MobileController, issue: Stri
                 }
             },
         )
+    }
+}
+
+// Only intercept the secondary mouse button. Touch still selects text and scrolls.
+@Composable
+private fun PaneContext(
+    w: Workspace,
+    controller: MobileController,
+    rename: () -> Unit,
+    closePane: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    var anchor by remember(w.active, w.writable) { mutableStateOf<IntOffset?>(null) }
+    val session = w.current
+    Box(Modifier.fillMaxSize().pointerInput(w.active, w.writable) {
+        if (!w.writable) return@pointerInput
+        awaitPointerEventScope {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) {
+                    anchor = event.changes.first().position.round()
+                    event.changes.forEach { it.consume() }
+                }
+            }
+        }
+    }) {
+        Column(Modifier.fillMaxSize()) { content() }
+        val point = anchor
+        if (session != null && point != null) {
+            Box(Modifier.offset { point }) {
+                DropdownMenu(expanded = true, onDismissRequest = { anchor = null }) {
+                    DropdownMenuItem(
+                        text = { Text(t("重命名", "Rename")) },
+                        leadingIcon = { Glyph(R.drawable.ic_pencil) },
+                        onClick = { anchor = null; rename() },
+                    )
+                    if (session.kind != "terminal") {
+                        DropdownMenuItem(
+                            text = { Text(if (w.terminal) t("切换为对话", "Show chat") else t("切换为终端", "Show terminal")) },
+                            leadingIcon = { Glyph(if (w.terminal) R.drawable.ic_message_square else R.drawable.ic_terminal) },
+                            onClick = {
+                                anchor = null
+                                controller.pane(w, "toggle_view")
+                            },
+                        )
+                    }
+                    HorizontalDivider(color = colors.line)
+                    for (axis in listOf("right", "down")) {
+                        val right = axis == "right"
+                        DropdownMenuItem(
+                            text = { Text(if (right) t("向右分屏", "Split right") else t("向下分屏", "Split down")) },
+                            leadingIcon = { Glyph(if (right) R.drawable.ic_columns_2 else R.drawable.ic_rows) },
+                            onClick = {
+                                anchor = null
+                                controller.pane(w, "split", "kind" to session.kind, "axis" to axis)
+                            },
+                        )
+                    }
+                    HorizontalDivider(color = colors.line)
+                    DropdownMenuItem(
+                        text = { Text(t("关闭窗格", "Close pane"), color = colors.error) },
+                        leadingIcon = { Glyph(R.drawable.ic_x, tint = colors.error) },
+                        onClick = { anchor = null; closePane() },
+                    )
+                }
+            }
+        }
     }
 }

@@ -54,6 +54,8 @@ pub struct Pane {
     pub host: u64,
     pub address: String,
     pub created_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_thread: Option<String>,
     pub cwd: String,
     pub title: String,
     pub kind: Kind,
@@ -92,6 +94,7 @@ pub struct State {
     pub panes: BTreeMap<u64, Pane>,
     pub active: Option<u64>,
     pub zoom: Option<u64>,
+    #[serde(skip)]
     pub collapsed: bool,
     pub unsent: std::collections::VecDeque<Unsent>,
     serial: u64,
@@ -111,6 +114,13 @@ pub fn home() -> String {
 }
 
 impl State {
+    pub fn auto_focus_target(&self) -> Option<u64> {
+        let id = self.active?;
+        let pane = self.panes.get(&id)?;
+        // Terminal input is independent of the chat composer preference.
+        (self.settings.auto_focus_input || pane.cli || pane.kind == Kind::Terminal).then_some(id)
+    }
+
     pub fn next_id(&mut self) -> u64 {
         self.serial += 1;
         self.serial
@@ -193,6 +203,7 @@ mod tests {
             kind: Kind::Terminal,
             address: format!("t{id}"),
             created_ms: id,
+            codex_thread: None,
             cwd: "/work".into(),
             title: "sh".into(),
             status: Status::Idle,

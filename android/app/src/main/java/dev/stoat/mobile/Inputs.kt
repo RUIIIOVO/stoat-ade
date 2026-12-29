@@ -1,5 +1,7 @@
 package dev.stoat.mobile
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -12,6 +14,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.compositeOver
@@ -37,9 +40,18 @@ internal fun ChatInput(
     val session = w.current ?: return
     var draft by
         remember(w.active) { mutableStateOf(TextFieldValue(w.draft, TextRange(w.draft.length))) }
+    var syncedText by remember(w.active) { mutableStateOf(w.draft) }
     var pending by remember(w.active) { mutableStateOf<String?>(null) }
     var focus by remember { mutableStateOf(false) }
     LaunchedEffect(w.draft, w.busy, w.active, w.error) {
+        // The terminal snapshot can arrive after this editor has appeared.
+        // Do not replace a local edit, including uncommitted IME input.
+        if (w.draft != syncedText && draft.text == syncedText &&
+            draft.composition == null && pending == null
+        ) {
+            draft = TextFieldValue(w.draft, TextRange(w.draft.length))
+        }
+        syncedText = w.draft
         if (!w.busy && pending != null) {
             if (w.draft.isEmpty() && draft.text == pending && w.error.isEmpty())
                 draft = TextFieldValue()
@@ -61,7 +73,7 @@ internal fun ChatInput(
             controller.pane(w, "send", "text" to draft.text)
         }
     }
-    val shape = RoundedCornerShape(20.dp)
+    val shape = RoundedCornerShape(Spacing.composerRadius)
     val compact = LocalWindowHeight.current < 320.dp
     Column(
         Modifier.fillMaxWidth()
@@ -70,16 +82,17 @@ internal fun ChatInput(
             .background(colors.surface, shape)
             .border(1.dp, if (focus) colors.accent.copy(.6f) else colors.outline, shape)
             .padding(
-                top = if (compact) Spacing.detailGap else Spacing.itemGap,
-                end = Spacing.controlGap,
-                bottom = if (compact) 0.dp else Spacing.controlGap,
+                top = if (compact) Spacing.detailGap else if (w.recipient.isEmpty()) Spacing.itemGap else Spacing.composerInset,
+                start = Spacing.composerInset,
+                end = Spacing.composerInset,
+                bottom = if (compact) 0.dp else Spacing.composerInset,
             )
     ) {
         if (w.recipient.isNotEmpty()) {
             Row(
                 Modifier.fillMaxWidth()
-                    .padding(start = Spacing.controlGap, bottom = Spacing.controlGap)
-                    .background(colors.selected, RoundedCornerShape(10.dp)),
+                    .padding(bottom = Spacing.composerRowGap - Spacing.detailGap)
+                    .background(colors.selected, RoundedCornerShape(Spacing.composerControlRadius)),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
@@ -105,7 +118,7 @@ internal fun ChatInput(
                                 fontSize = 12.sp,
                                 color = colors.muted,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                overflow = TextOverflow.MiddleEllipsis,
                             )
                     }
                     Glyph(R.drawable.ic_chevron_down, 14, colors.accent)
@@ -128,8 +141,11 @@ internal fun ChatInput(
                 if (text.composition == null) controller.draft(w.active, text.text)
             },
             Modifier.fillMaxWidth()
-                .padding(start = Spacing.blockGap, end = Spacing.controlGap)
-                .heightIn(min = 32.dp, max = if (compact) 48.dp else 128.dp)
+                .padding(horizontal = Spacing.composerTextInset - Spacing.composerInset)
+                .heightIn(
+                    min = Spacing.composerLine + Spacing.detailGap * 2,
+                    max = if (compact) Spacing.composerLine * 2 else Spacing.composerLine * 5 + Spacing.detailGap * 2,
+                )
                 .onFocusChanged { focus = it.isFocused }
                 .semantics { contentDescription = hint }
                 .onPreviewKeyEvent { event ->
@@ -159,9 +175,20 @@ internal fun ChatInput(
                 }
             },
         )
-        if (!compact) Spacer(Modifier.height(Spacing.controlGap))
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Tool(R.drawable.ic_plus, t("选择收件人", "Choose recipient"), onClick = add)
+        if (!compact) Spacer(Modifier.height(Spacing.composerRowGap - Spacing.detailGap))
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(Spacing.composerToolGap),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = add, modifier = Modifier.size(48.dp)) {
+                Box(
+                    Modifier.size(Spacing.sendFace).background(colors.muted.copy(alpha = .08f), RoundedCornerShape(Spacing.composerControlRadius)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Glyph(R.drawable.ic_plus, description = t("选择收件人", "Choose recipient"))
+                }
+            }
             Box(Modifier.weight(1f)) {
                 if (w.recipient.isEmpty()) key(w.active) {
                     ModelMenus(
@@ -172,7 +199,7 @@ internal fun ChatInput(
                     }
                 }
             }
-            SendButton(canSend || stop && w.writable, stop) {
+            SendButton(canSend || stop && w.writable, stop, RoundedCornerShape(Spacing.composerControlRadius)) {
                 if (stop) controller.pane(w, "interrupt") else send()
             }
         }
@@ -180,7 +207,7 @@ internal fun ChatInput(
 }
 
 @Composable
-internal fun SendButton(enabled: Boolean, stop: Boolean = false, send: () -> Unit) {
+internal fun SendButton(enabled: Boolean, stop: Boolean = false, shape: androidx.compose.ui.graphics.Shape = CircleShape, send: () -> Unit) {
     val bg =
         when {
             !enabled -> colors.muted.copy(alpha = .14f).compositeOver(colors.surface)
@@ -190,12 +217,12 @@ internal fun SendButton(enabled: Boolean, stop: Boolean = false, send: () -> Uni
     val desc = if (stop) t("停止", "Stop") else t("发送", "Send")
     Box(
         Modifier.size(48.dp)
-            .clip(CircleShape)
+            .clip(shape)
             .clickable(enabled = enabled, role = Role.Button, onClick = send)
             .semantics { contentDescription = desc },
         contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.size(36.dp).background(bg, CircleShape), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(Spacing.sendFace).background(bg, shape), contentAlignment = Alignment.Center) {
             Glyph(
                 if (stop) R.drawable.ic_stop else R.drawable.ic_arrow_up,
                 if (stop) 16 else 20,
@@ -213,13 +240,18 @@ internal fun ModelMenus(
 ) {
     if (choices.models.isEmpty()) return
     val selected = choices.models.firstOrNull { it.id == choices.model }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(Spacing.detailGap),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         ChoiceMenu(
             Modifier.weight(1.5f, false),
             t("模型", "Model"),
             choices.models.map { it.id to it.label },
             choices.model,
             enabled,
+            primary = true,
         ) { id ->
             val next = choices.models.first { it.id == id }
             configure(id, next.effortFor(choices.effort))
@@ -244,7 +276,7 @@ private fun effortLabel(value: String) =
         "none", "off" -> t("关闭", "Off")
         "minimal" -> t("最低", "Minimal")
         "low" -> t("低", "Low")
-        "medium" -> t("中", "Medium")
+        "medium" -> t("中等", "Medium")
         "high" -> t("高", "High")
         "xhigh" -> t("很高", "Extra high")
         "ultra" -> t("超高", "Ultra")
@@ -261,15 +293,18 @@ private fun ChoiceMenu(
     options: List<Pair<String, String>>,
     selected: String,
     enabled: Boolean,
+    primary: Boolean = false,
     choose: (String) -> Unit,
 ) {
     var expanded by remember(options, enabled, selected) { mutableStateOf(false) }
     val label = options.firstOrNull { it.first == selected }?.second ?: selected.ifBlank { title }
-    val tint = if (enabled) colors.muted else colors.subtle
+    val tint = if (expanded) colors.accent else if (enabled) colors.muted else colors.subtle
+    val rotation by animateFloatAsState(if (expanded) 180f else 0f, tween(120), label = "picker")
     Box(modifier) {
         Row(
             Modifier.heightIn(min = 48.dp)
-                .clip(RoundedCornerShape(8.dp))
+                .clip(RoundedCornerShape(Spacing.composerControlRadius))
+                .then(if (expanded) Modifier.background(colors.selected) else Modifier)
                 .semantics { contentDescription = title }
                 .clickable(enabled, role = Role.DropdownList) { expanded = true }
                 .padding(horizontal = Spacing.detailGap),
@@ -279,14 +314,14 @@ private fun ChoiceMenu(
                 label,
                 Modifier.weight(1f, fill = false),
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                overflow = if (primary) TextOverflow.MiddleEllipsis else TextOverflow.Ellipsis,
                 fontSize = 13.sp,
-                color = tint,
+                color = if (enabled && !expanded) colors.ink else tint,
             )
             Spacer(Modifier.width(Spacing.detailGap))
-            Glyph(R.drawable.ic_chevron_down, 14, tint)
+            Box(Modifier.rotate(rotation)) { Glyph(R.drawable.ic_chevron_down, 14, tint) }
         }
-        DropdownMenu(expanded, { expanded = false }) {
+        DropdownMenu(expanded, { expanded = false }, shape = RoundedCornerShape(Spacing.composerRadius)) {
             Text(
                 title,
                 Modifier.padding(horizontal = Spacing.blockGap, vertical = Spacing.detailGap),

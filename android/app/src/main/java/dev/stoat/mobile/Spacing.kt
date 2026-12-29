@@ -37,4 +37,13 @@ internal object Spacing {
     val hit = 44.dp
     val row = 44.dp
     val bar = 56.dp
+    val composerInset = 8.dp
+    val composerTextInset = 16.dp
+    val composerRowGap = 12.dp
+    val composerToolGap = 8.dp
+    val composerRadius = 16.dp
+    val composerControlRadius = 8.dp
+    val composerLine = 24.dp
+    val composerLimit = 144.dp
+    val sendFace = 36.dp
 }

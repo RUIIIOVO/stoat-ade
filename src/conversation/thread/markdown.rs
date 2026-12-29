@@ -1,6 +1,6 @@
 //! Render text and links in the same galley so mixed scripts, selections
 //! and wrapped links share the same line breaks.
-use super::{Palette, Settings, icon};
+use super::{Blocks, Palette, Settings, icon};
 use crate::spacing as sp;
 use egui::{
     Align, FontFamily, FontId, Frame, Label, Rect, ScrollArea, Sense, Stroke, TextFormat, Ui,
@@ -76,13 +76,12 @@ impl Paragraph {
         self.append(&text[start..], format, None, c);
     }
 
-    fn draw(mut self, ui: &mut Ui, prefs: &Settings, align: Align) {
+    fn draw(mut self, ui: &mut Ui, prefs: &Settings, align: Align, blocks: &mut Blocks) {
         self.job.wrap.max_width = ui.available_width().max(1.);
         let galley = ui.painter().layout_job(self.job);
         let offset = (ui.available_width() - galley.size().x).max(0.) * align.to_factor();
         let rect = Rect::from_min_size(ui.next_widget_position() + vec2(offset, 0.), galley.size());
-        let label = ui.place(rect, Label::new(galley.clone()).selectable(true));
-        ui.advance_cursor_after_rect(rect);
+        let label = blocks.place(ui, rect, rect.min, galley.clone());
         if self.links.is_empty() || !ui.is_rect_visible(rect) {
             return;
         }
@@ -102,7 +101,7 @@ impl Paragraph {
                         vec2(width, row.height()),
                     );
                     let response = ui
-                        .interact(area, label.id.with((start, range.start)), Sense::click())
+                        .interact(area, label.with((start, range.start)), Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     let amount = crate::visual::hover(&response);
                     if amount > 0. {
@@ -117,7 +116,14 @@ impl Paragraph {
                     }
                     match target {
                         Link::Web(url) => {
-                            if response.hovered() && !galley.text().chars().skip(range.start).take(range.len()).eq(url.chars()) {
+                            if response.hovered()
+                                && !galley
+                                    .text()
+                                    .chars()
+                                    .skip(range.start)
+                                    .take(range.len())
+                                    .eq(url.chars())
+                            {
                                 response.clone().on_hover_text(url);
                             }
                             if response.clicked() {
@@ -142,7 +148,15 @@ impl Paragraph {
     }
 }
 
-fn code(ui: &mut Ui, language: &str, text: &str, size: f32, prefs: &Settings, c: Palette) {
+fn code(
+    ui: &mut Ui,
+    language: &str,
+    text: &str,
+    size: f32,
+    prefs: &Settings,
+    c: Palette,
+    blocks: &mut Blocks,
+) {
     Frame::new()
         .fill(c.panel)
         .corner_radius(12)
@@ -184,7 +198,7 @@ fn code(ui: &mut Ui, language: &str, text: &str, size: f32, prefs: &Settings, c:
                 ui.available_width(),
             );
             job.sections[0].format.line_height = Some(size * 1.4);
-            ui.add(Label::new(job).selectable(true).wrap());
+            blocks.label(ui, Label::new(job).wrap());
         });
     ui.add_space(sp::ITEM_GAP);
 }
@@ -195,6 +209,7 @@ fn table(
     columns: &[Alignment],
     prefs: &Settings,
     c: Palette,
+    blocks: &mut Blocks,
 ) {
     let width = (ui.available_width() / columns.len().max(1) as f32).max(112.);
     ScrollArea::horizontal()
@@ -215,7 +230,7 @@ fn table(
                         Some(Alignment::Right) => Align::Max,
                         _ => Align::Min,
                     };
-                    cell.draw(&mut child, prefs, align);
+                    cell.draw(&mut child, prefs, align, blocks);
                     height = height.max(child.min_rect().height());
                 }
                 let rect = Rect::from_min_size(
@@ -233,7 +248,14 @@ fn table(
     ui.add_space(sp::ITEM_GAP);
 }
 
-pub(super) fn show(ui: &mut Ui, text: &str, size: f32, prefs: &Settings, c: Palette) {
+pub(super) fn show(
+    ui: &mut Ui,
+    text: &str,
+    size: f32,
+    prefs: &Settings,
+    c: Palette,
+    blocks: &mut Blocks,
+) {
     let mut paragraph = Paragraph::default();
     let mut heading = 0;
     let mut lists = Vec::<Option<u64>>::new();
@@ -299,7 +321,7 @@ pub(super) fn show(ui: &mut Ui, text: &str, size: f32, prefs: &Settings, c: Pale
             }
             Event::Start(Tag::List(start)) => {
                 if !paragraph.job.text.is_empty() {
-                    mem::take(&mut paragraph).draw(ui, prefs, Align::Min);
+                    mem::take(&mut paragraph).draw(ui, prefs, Align::Min, blocks);
                     ui.add_space(sp::DETAIL_GAP);
                 }
                 lists.push(start);
@@ -339,7 +361,7 @@ pub(super) fn show(ui: &mut Ui, text: &str, size: f32, prefs: &Settings, c: Pale
                         _ => {}
                     }
                 }
-                code(ui, &lang, &body, size, prefs, c);
+                code(ui, &lang, &body, size, prefs, c, blocks);
             }
             Event::Start(Tag::Table(align)) => columns = align,
             Event::Start(Tag::TableHead | Tag::TableRow) => {
@@ -352,7 +374,7 @@ pub(super) fn show(ui: &mut Ui, text: &str, size: f32, prefs: &Settings, c: Pale
                 }
             }
             Event::End(TagEnd::Table) => {
-                table(ui, mem::take(&mut rows), &columns, prefs, c);
+                table(ui, mem::take(&mut rows), &columns, prefs, c, blocks);
                 columns.clear();
                 header = false;
             }
@@ -374,7 +396,7 @@ pub(super) fn show(ui: &mut Ui, text: &str, size: f32, prefs: &Settings, c: Pale
                 TagEnd::Heading(_) | TagEnd::Paragraph | TagEnd::Item | TagEnd::HtmlBlock,
             ) => {
                 if !paragraph.job.text.is_empty() {
-                    mem::take(&mut paragraph).draw(ui, prefs, Align::Min);
+                    mem::take(&mut paragraph).draw(ui, prefs, Align::Min, blocks);
                     ui.add_space(if lists.is_empty() {
                         sp::ITEM_GAP
                     } else {
