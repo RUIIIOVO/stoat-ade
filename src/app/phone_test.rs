@@ -653,6 +653,9 @@ while True:
         m.call(json!({"op":"toggle_view","expected":first}));
     }
     m.until(&mut d, "terminal attached", |v| v["terminal_ready"] == true);
+    // A newly attached PTY can echo input before the fixture enters raw
+    // mode. Wait for its first complete editor, not just the attachment.
+    m.screen(&mut d, "? for shortcuts");
     m.call(json!({"op":"write","expected":first,"text":"hold-824"}));
     m.screen(&mut d, "hold-824");
     assert_eq!(m.view["draft"], "");
