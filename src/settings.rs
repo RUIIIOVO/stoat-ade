@@ -478,7 +478,14 @@ fn sidebar(ui: &mut Ui, app: &mut App, rect: Rect) -> (bool, bool) {
                     let amount = crate::visual::hover(&resp);
                     let weight = crate::visual::fade(ui.ctx(), resp.id.with("selected"), active);
                     if active {
-                        crate::visual::selection_background(ui, highlight, resp.id, row, p.surface);
+                        crate::visual::selection_background(
+                            ui,
+                            highlight,
+                            resp.id,
+                            row,
+                            p.surface,
+                            crate::visual::SelectionMotion::Slide,
+                        );
                     } else {
                         ui.painter()
                             .rect_filled(row, 8, p.hover.gamma_multiply(amount));

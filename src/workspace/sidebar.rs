@@ -440,6 +440,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, area: Rect, c: &Palette) {
                         Id::new(row),
                         clip,
                         c.surface.gamma_multiply(line.opacity),
+                        crate::visual::SelectionMotion::Slide,
                     );
                 }
                 if let Row::Folder(id) = row

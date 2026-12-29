@@ -511,7 +511,14 @@ fn selector<'a>(
                         ui.scroll_to_rect(row, None);
                     }
                 }
-                crate::visual::selection_background(ui, highlight, id, row, p.surface);
+                crate::visual::selection_background(
+                    ui,
+                    highlight,
+                    id,
+                    row,
+                    p.surface,
+                    crate::visual::SelectionMotion::Slide,
+                );
             });
     });
     if chosen.is_some() {

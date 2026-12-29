@@ -8,6 +8,39 @@ const CHOICES: [(Kind, Key); 4] = [
     (Kind::Terminal, Key::Num0),
 ];
 
+// Hover belongs to this pane, including when a different split has keyboard focus.
+#[derive(Clone, Copy, Default)]
+struct ChoicePointer {
+    preview: Option<Kind>,
+    keyboard_at: Option<Pos2>,
+}
+
+impl ChoicePointer {
+    fn moved(&mut self, ui: &Ui) -> Option<Pos2> {
+        let pos = ui.input(|i| {
+            if i.pointer.any_down()
+                || !i
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::PointerMoved(_)))
+            {
+                return None;
+            }
+            i.pointer.hover_pos()
+        })?;
+        // Measure from the last keystroke, not from the previous frame:
+        // intentional slow movement must also return control to the mouse.
+        if self
+            .keyboard_at
+            .is_some_and(|at| at.distance(pos) < sp::DETAIL_GAP)
+        {
+            return None;
+        }
+        self.keyboard_at = None;
+        Some(pos)
+    }
+}
+
 pub(super) fn empty(ui: &mut Ui, app: &mut App, stage: Rect, c: &Palette) {
     let Some(project) = app.state.current_project() else {
         popup::welcome(ui, app, stage, c);
@@ -252,17 +285,22 @@ pub(super) fn show(
     };
     let project = app.state.spaces[s].id;
     let host = app.state.spaces[s].host;
-    let active = app.state.active == Some(id);
     let busy = app.launching.contains(&id);
     if header(ui, app, id, area, leading, multi, c) {
         app.close(id);
         return;
     }
+    let active = app.state.active == Some(id);
     let projects: Vec<_> = app.state.projects().collect();
     let Some(index) = projects.iter().position(|s| s.id == project) else {
         return;
     };
-    let mut kind = app.state.selectors[&id];
+    let pointer_id = ui.make_persistent_id(("choice-pointer", id));
+    let mut pointer = ui
+        .data(|d| d.get_temp::<ChoicePointer>(pointer_id))
+        .unwrap_or_default();
+    let mut kind = pointer.preview.unwrap_or(app.state.selectors[&id]);
+    let mut keyboard_choice = None;
     let unavailable = |app: &App, k| {
         k != Kind::Terminal
             && app.online(host)
@@ -319,6 +357,8 @@ pub(super) fn show(
                 } else {
                     let i = CHOICES.iter().position(|&(k, _)| k == kind).unwrap();
                     kind = CHOICES[step(i, CHOICES.len())].0;
+                    keyboard_choice = Some(kind);
+                    pointer.preview = None;
                 }
                 reveal_row = true;
             }
@@ -338,6 +378,9 @@ pub(super) fn show(
             }
             _ => {}
         }
+    }
+    if reveal_row {
+        pointer.keyboard_at = ui.input(|i| i.pointer.hover_pos());
     }
     let width = (area.width() - 2. * sp::CHOICE_INSET).min(sp::CHOICE_WIDTH);
     let height = area.height() - BAR;
@@ -449,15 +492,23 @@ pub(super) fn show(
                 let name = kind_label(app, k);
                 let response = hit(ui, row, ("agent", k));
                 describe(ui, &response, name);
-                if response.hovered()
-                    && !reveal_row
-                    && !busy
-                    && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO)
-                {
-                    kind = k;
-                }
                 (k, shortcut, row, response)
             });
+            // Resolve one target from the fixed rows. Neither the moving
+            // highlight nor egui's hit slop in the gaps should select a row.
+            if !reveal_row
+                && !busy
+                && !app.blocked()
+                && !app.workspace_ui.session_pointer
+                && start.is_none()
+                && let Some(pos) = pointer.moved(ui)
+                && let Some((k, _, _, _)) = options
+                    .iter()
+                    .find(|(_, _, row, response)| response.hovered() && row.contains(pos))
+            {
+                pointer.preview = Some(*k);
+                kind = *k;
+            }
             for (k, shortcut, row, response) in options {
                 let name = kind_label(app, k);
                 let p = ui.painter();
@@ -469,6 +520,7 @@ pub(super) fn show(
                         Id::new((id, k)),
                         row,
                         if active { c.selected } else { c.soft },
+                        crate::visual::SelectionMotion::Follow,
                     );
                 }
                 let (lead, text, key) = columns(row);
@@ -525,6 +577,10 @@ pub(super) fn show(
                 }
             }
         });
+    if start.is_some() {
+        pointer = ChoicePointer::default();
+    }
+    ui.data_mut(|d| d.insert_temp(pointer_id, pointer));
     if retry {
         app.reconnect(host);
     }
@@ -538,7 +594,9 @@ pub(super) fn show(
             }
             app.workspace_ui.folder_cursor = None;
         } else {
-            app.state.selectors.insert(id, start.unwrap_or(kind));
+            if let Some(choice) = start.or(keyboard_choice) {
+                app.state.selectors.insert(id, choice);
+            }
             if let Some(k) = start {
                 if unavailable(app, k) {
                     app.notice(tr(

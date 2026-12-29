@@ -64,20 +64,43 @@ pub fn palette(ctx: &Context) -> Palette {
     }
 }
 
-/// Positions are relative to the scroll content, so scrolling never starts
-/// another animation. One background is shared by all rows in the rail.
+#[derive(Clone, Copy)]
+pub enum SelectionMotion {
+    Slide,
+    Follow,
+}
+
+/// Positions are relative to scroll content. Each list owns one background.
 #[derive(Clone, Copy)]
 struct SelectionSlide {
     selected: Id,
     from: f32,
     to: f32,
+    velocity: f32,
     started: f64,
     frame: u64,
 }
 impl SelectionSlide {
-    fn position(&self, now: f64) -> f32 {
-        let t = ((now - self.started) / 0.19).clamp(0., 1.) as f32;
-        self.to + (self.from - self.to) * (1. - t).powi(3)
+    // A critically damped step settles to within 1% in about 150 ms.
+    const RATE: f32 = 44.;
+
+    fn sample(&self, now: f64, motion: SelectionMotion) -> (f32, f32) {
+        let dt = (now - self.started).max(0.) as f32;
+        let offset = self.from - self.to;
+        match motion {
+            SelectionMotion::Slide => {
+                let t = (dt / 0.19).min(1.);
+                (self.to + offset * (1. - t).powi(3), 0.)
+            }
+            SelectionMotion::Follow => {
+                let decay = (-Self::RATE * dt).exp();
+                let step = (self.velocity + Self::RATE * offset) * dt;
+                (
+                    self.to + (offset + step) * decay,
+                    (self.velocity - Self::RATE * step) * decay,
+                )
+            }
+        }
     }
 }
 
@@ -87,6 +110,7 @@ pub fn selection_background(
     selected: Id,
     rect: Rect,
     color: Color32,
+    motion: SelectionMotion,
 ) {
     let key = ui.make_persistent_id("selection-slide");
     let now = ui.input(|i| i.time);
@@ -98,17 +122,21 @@ pub fn selection_background(
             selected,
             from: top,
             to: top,
+            velocity: 0.,
             started: now,
             frame,
         });
     if slide.frame + 1 < frame || ui.style().animation_time == 0. {
         slide.from = top;
+        slide.velocity = 0.;
         slide.selected = selected;
     } else if slide.selected != selected {
-        // Retarget from the interpolated position, even on rapid clicks.
-        let y = slide.position(now);
+        let (y, velocity) = slide.sample(now, motion);
         let travel = ui.clip_rect().height().max(0.);
         slide.from = y.clamp(top - travel, top + travel);
+        // Carry forward only velocity toward the new target, capped to avoid overshoot.
+        let limit = (top - slide.from) * SelectionSlide::RATE;
+        slide.velocity = velocity.clamp(limit.min(0.), limit.max(0.));
         slide.started = now;
         slide.selected = selected;
     } else {
@@ -117,7 +145,7 @@ pub fn selection_background(
     }
     slide.to = top;
     slide.frame = frame;
-    let offset = slide.position(now) - top;
+    let offset = slide.sample(now, motion).0 - top;
     ui.data_mut(|d| d.insert_temp(key, slide));
     if offset.abs() > 0.05 {
         ui.ctx().request_repaint();
