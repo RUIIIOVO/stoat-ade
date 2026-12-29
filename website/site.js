@@ -41,26 +41,32 @@ const scenes = {
 const buttons = document.querySelectorAll('.switcher button')
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)')
 let selection = 'workspace'
+let pending = null
 
 async function selectScene(name) {
+  if (pending?.name === name) return
   if (name === selection) {
+    pending = null
     caption.textContent = scenes[name][1]
     return
   }
-  selection = name
+  const request = { name }
+  pending = request
   const image = new Image(1440, 900)
   image.src = 'assets/' + name + '.webp'
   image.alt = scenes[name][0]
   try {
     await image.decode()
   } catch {
-    if (selection === name) {
-      selection = document.querySelector('.switcher [aria-pressed=true]').dataset.scene
+    if (pending === request) {
+      pending = null
       caption.textContent = '界面图片未能加载，请重新选择。'
     }
     return
   }
-  if (selection !== name) return
+  if (pending !== request) return
+  pending = null
+  selection = name
   buttons.forEach(button => button.setAttribute('aria-pressed', button.dataset.scene === name))
   preview.replaceChildren(image)
   caption.textContent = scenes[name][1]
