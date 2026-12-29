@@ -79,7 +79,10 @@ struct SessionDrawer: View {
         VStack(spacing: 0) {
             HStack(spacing: Spacing.controlGap) {
                 StoatIcon("stoat", size: 28).padding(.leading, Spacing.controlGap)
-                Text("Stoat").stoatFont(18, .semibold)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("Stoat").stoatFont(18, .semibold)
+                    Text(state.linkSummary).stoatFont(12).foregroundStyle(Ink.muted).lineLimit(1)
+                }
                 Spacer()
                 ActionIcon("x", state.t("关闭", "Close"), "drawer.close") { page = .content }
             }.frame(minHeight: Spacing.bar)

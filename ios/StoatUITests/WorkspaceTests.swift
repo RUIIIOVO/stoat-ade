@@ -19,6 +19,23 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertTrue(app.buttons["pair.manual"].waitForExistence(timeout: 4))
     }
 
+    func testPrivateRelayControlsAreExplicitAndCancelable() {
+        let advanced = app.buttons["relay.advanced"]
+        XCTAssertTrue(advanced.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["relay.edit"].exists)
+        advanced.tap()
+        XCTAssertTrue(app.buttons["relay.import"].waitForExistence(timeout: 4))
+        app.buttons["relay.edit"].tap()
+        let token = app.secureTextFields["Access token"]
+        XCTAssertTrue(token.waitForExistence(timeout: 4))
+        XCTAssertFalse(app.buttons["Apply"].isEnabled)
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(advanced.waitForExistence(timeout: 4))
+        advanced.tap()
+        XCTAssertFalse(app.buttons["relay.import"].exists)
+        XCTAssertTrue(app.buttons["pair.scan"].exists)
+    }
+
     func testBackgroundAndManualPairing() {
         XCTAssertTrue(app.buttons["pair.manual"].waitForExistence(timeout: 8))
         XCUIDevice.shared.press(.home)

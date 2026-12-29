@@ -95,7 +95,7 @@ internal fun Home(
     }
     w.delivery?.let { DeliveryBanner(w, it, controller) }
     when {
-        !w.connected || session?.online == false -> {
+        session?.online == false -> {
             Column(
                 Modifier.fillMaxSize().padding(horizontal = Spacing.sectionGap),
                 verticalArrangement = Arrangement.Center,
@@ -104,19 +104,12 @@ internal fun Home(
                 Glyph(R.drawable.ic_cloud_off, 36)
                 Spacer(Modifier.height(Spacing.blockGap))
                 Text(
-                    if (!w.connected) t("电脑已断开", "Computer disconnected")
-                    else t("远程主机离线", "Remote host offline"),
+                    t("远程主机离线", "Remote host offline"),
                     fontSize = 18.sp,
                 )
                 Spacer(Modifier.height(Spacing.itemGap))
-                if (!w.connected) {
-                    Button(onClick = { controller.dispatch("reconnect") }) {
-                        Text(t("重新连接", "Reconnect"))
-                    }
-                } else {
-                    TextButton(onClick = { go(Page.Sessions) }) {
-                        Text(t("选择在线会话", "Choose online session"))
-                    }
+                TextButton(onClick = { go(Page.Sessions) }) {
+                    Text(t("选择在线会话", "Choose online session"))
                 }
             }
         }

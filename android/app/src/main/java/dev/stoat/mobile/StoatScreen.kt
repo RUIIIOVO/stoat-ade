@@ -69,7 +69,6 @@ internal fun StoatScreen(w: Workspace, controller: MobileController, issue: Stri
                 Page.Sync,
                 Page.Agents,
             )
-    val paired = w.connection == "offline" || w.connected
     val back: () -> Unit = {
         page =
             when (page) {
@@ -132,9 +131,10 @@ internal fun StoatScreen(w: Workspace, controller: MobileController, issue: Stri
         }
     }
     LaunchedEffect(w.connected) {
-        if (!w.connected && popup == Popup.Close) {
+        if (!w.connected) {
             closePrompt = null
-            popup = Popup.None
+            if (popup != Popup.Forget) popup = Popup.None
+            if (!settings && page != Page.Scan) page = Page.Home
         }
     }
     BoxWithConstraints(
@@ -153,7 +153,7 @@ internal fun StoatScreen(w: Workspace, controller: MobileController, issue: Stri
                             page = Page.Home
                             controller.pair(code)
                         }
-                    !paired ->
+                    !w.connected ->
                         Pairing(w, controller, { page = Page.Settings }, { page = Page.Scan })
                     page == Page.Search || page == Page.Recipients ->
                         Picker(w, controller, page == Page.Recipients, back)
@@ -251,8 +251,8 @@ internal fun StoatScreen(w: Workspace, controller: MobileController, issue: Stri
             val title = if (forget) t("解除配对？", "Remove this pairing?") else t("关闭「$name」？", "Close “$name”?")
             val message = when {
                 forget -> t(
-                    "移除本机保存的配对凭证。电脑上的任务会继续运行。",
-                    "This removes the pairing from this device. Tasks on the computer will keep running.",
+                    "将删除本机配对凭据、草稿和待核对消息。电脑上的任务继续运行。若电脑未收到请求，请在电脑上另行撤销授权。",
+                    "This deletes local pairing credentials, drafts and unconfirmed messages. Computer tasks keep running. If your computer misses the request, revoke access there too.",
                 )
                 draft && task -> t("关闭会停止当前任务，未发送的草稿也会丢失。", "Closing will stop the task and discard your unsent draft.")
                 draft -> t("还有未发送的文字，关闭后将丢失。", "Closing will discard unsent text.")

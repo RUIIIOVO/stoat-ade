@@ -6,6 +6,8 @@ Run python3 -B scripts/test_relay_failover.py /path/to/iroh-relay with the offic
 import argparse
 import asyncio
 import contextlib
+import json
+import secrets
 import os
 from pathlib import Path
 import socket
@@ -43,7 +45,7 @@ async def proxy(reader, writer, upstream):
 
 
 @contextlib.asynccontextmanager
-async def serve(binary, folder, slow=False):
+async def serve(binary, folder, slow=False, tokens=None):
     backend = port()
     endpoint = f"https://{LOCAL}:{backend}/"
     async with contextlib.AsyncExitStack() as stack:
@@ -52,7 +54,7 @@ async def serve(binary, folder, slow=False):
                 lambda r, w: proxy(r, w, backend), LOCAL, 0)
             await stack.enter_async_context(frontend)
             endpoint = f"https://{LOCAL}:{frontend.sockets[0].getsockname()[1]}/"
-        settings = config(backend, []).decode().replace("@DIR@", ".")
+        settings = config(backend, tokens or []).decode().replace("@DIR@", ".")
         settings = settings.replace(f"https://{LOCAL}:{backend}/", endpoint)
         settings = settings.replace("access.shared_token = []\n", "")
         file = folder / f"{backend}.toml"
@@ -105,12 +107,38 @@ async def check(binary, folder):
                 await test.wait()
 
 
+async def check_renewal(binary, folder):
+    """Reproduce expiry, failed and successful rotation and desktop revocation."""
+    _, ca, _, key = certificates(folder)
+    (folder / "server.key").write_bytes(key)
+    tokens = [secrets.token_urlsafe(32) for _ in range(3)]
+    async with serve(binary, folder, tokens=tokens) as (endpoint, _):
+        env = dict(os.environ, STOAT_HERDR_BIN="/usr/bin/false", STOAT_LINK_LOOPBACK="1",
+                   STOAT_DATA_DIR=str(folder))
+        for name, token in zip(("DESKTOP", "MOBILE", "RENEWAL"), tokens):
+            path = folder / f"{name}.json"
+            path.write_text(json.dumps(dict(url=endpoint, token=token, ca_der=ca)), encoding="ascii")
+            env["STOAT_QA_" + name] = str(path)
+        check = await asyncio.create_subprocess_exec(
+            "cargo", "test", "--locked", "--offline", "-p", "stoat-mobile", "--lib",
+            "private_relay_renewal", "--", "--ignored", cwd=Path(__file__).resolve().parents[1], env=env)
+        try:
+            if await check.wait():
+                raise RuntimeError("Private relay renewal failed")
+        finally:
+            if check.returncode is None:
+                check.terminate()
+                await check.wait()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    binary = parser.parse_args().binary.resolve()
+    parser.add_argument("--renewal", action="store_true", help="test private relay credential renewal instead")
+    args = parser.parse_args()
+    binary = args.binary.resolve()
     if subprocess.check_output([binary, "--version"], text=True).strip() != f"iroh-relay {VERSION}":
         parser.error(f"Expected iroh-relay {VERSION}")
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="stoat-relays-") as temp:
-        asyncio.run(check(binary, Path(temp)))
+        asyncio.run((check_renewal if args.renewal else check)(binary, Path(temp)))

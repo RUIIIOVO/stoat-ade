@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 use tokio::time::timeout;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
@@ -71,6 +71,23 @@ impl Drop for Inner {
                 endpoint.close().await;
             });
         }
+    }
+}
+
+async fn relay_expiration(expires: Option<u64>) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let Some(at) = expires else {
+        return std::future::pending().await;
+    };
+    loop {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let remaining = Duration::from_secs(at).saturating_sub(now);
+        if remaining.is_zero() {
+            return;
+        }
+        tokio::time::sleep(remaining.min(Duration::from_secs(3600))).await;
     }
 }
 
@@ -161,6 +178,38 @@ impl Client {
             },
         )
     }
+    /// Read only the canonical private origin and local expiry, even when
+    /// the expired profile can no longer open a network connection.
+    pub fn private_relay(credentials: &str) -> Result<Option<(String, Option<u64>)>, String> {
+        let saved: Saved = decode(credentials)?;
+        saved.route.target()?;
+        match (&saved.route.custom, &saved.profile) {
+            (None, None) => Ok(None),
+            (Some(origin), Some(p)) if p.url == *origin => Ok(Some((origin.clone(), p.expires_at))),
+            _ => Err("invalid: private relay profile mismatch".into()),
+        }
+    }
+
+    /// Build an in-memory candidate only. Neither endpoint nor route can be
+    /// supplied by the JSON import. The caller must get an authenticated
+    /// welcome from the saved desktop before replacing its secured credential.
+    pub fn renew_private_relay(
+        credentials: &str,
+        config: &str,
+    ) -> Result<Zeroizing<String>, String> {
+        let mut saved: Saved = decode(credentials)?;
+        saved.route.target()?;
+        let profile = saved.profile.as_ref().ok_or("invalid: no private relay")?;
+        if saved.route.custom.as_ref() != Some(&profile.url) {
+            return Err("invalid: private relay profile mismatch".into());
+        }
+        saved.profile = Some(profile.replacement(config)?);
+        let candidate = Zeroizing::new(encode(&saved));
+        if candidate.len() > 16384 {
+            return Err("invalid: private relay profile too large".into());
+        }
+        Ok(candidate)
+    }
     pub fn restore(credentials: &str) -> Result<Self, String> {
         Self::resume(credentials, None)
     }
@@ -231,12 +280,25 @@ impl Client {
                     std::future::pending::<()>().await;
                 }
             };
+            let expires = profile.as_ref().and_then(|p| p.expires_at);
             let (conn, computer) = tokio::select! {
                 biased;
-                _=cancel=>{ endpoint.close().await;return Err("cancelled".into()); }
-                result=connect(&endpoint,&route,msg)=>result?,
+                _ = cancel => {
+                    endpoint.close().await;
+                    return Err("cancelled".into());
+                }
+                _ = relay_expiration(expires) => {
+                    endpoint.close().await;
+                    return Err("expired: private relay expired".into());
+                }
+                result = connect(&endpoint, &route, msg) => result?,
             };
-            Ok(Client(Arc::new(Inner {
+            if profile.as_ref().is_some_and(Profile::expired) {
+                conn.close(0u32.into(), b"expired");
+                endpoint.close().await;
+                return Err("expired: private relay expired".into());
+            }
+            let client = Client(Arc::new(Inner {
                 endpoint,
                 route,
                 computer,
@@ -244,7 +306,24 @@ impl Client {
                 connection: Mutex::new(Some(conn)),
                 requests: Mutex::new(()),
                 automatic,
-            })))
+            }));
+            if expires.is_some() {
+                // End idle connections without waiting for the next UI wake,
+                // and never keep credentials alive after a manual disconnect.
+                let closed = client.0.endpoint.closed();
+                let weak = Arc::downgrade(&client.0);
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = closed => {},
+                        _ = relay_expiration(expires) => {
+                            if let Some(inner) = weak.upgrade() {
+                                inner.endpoint.close().await;
+                            }
+                        }
+                    }
+                });
+            }
+            Ok(client)
         })
     }
     pub fn computer(&self) -> String {

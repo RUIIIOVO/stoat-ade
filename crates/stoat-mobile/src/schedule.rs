@@ -23,7 +23,7 @@ impl Mobile {
         }
         let elapsed = now.saturating_duration_since(self.request_at).as_millis();
         match self.data.connection.as_str() {
-            "offline" => return Some(0),
+            "offline" | "relay_expired" | "unavailable" => return Some(0),
             "pairing" | "connecting" => {
                 return Some(match elapsed {
                     0..=250 => 40,
@@ -102,7 +102,11 @@ impl Mobile {
             self.next_observation = now;
         } else if let Some(at) = self.reconnect_at.as_mut() {
             // Coalesce bursts without bypassing the relay's own permit limits.
-            *at = (*at).min(now + Duration::from_secs(1));
+            let next = (*at).min(now + Duration::from_secs(1));
+            if next != *at {
+                *at = next;
+                self.changed();
+            }
         }
     }
 }

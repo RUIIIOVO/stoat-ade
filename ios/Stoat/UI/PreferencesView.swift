@@ -50,8 +50,7 @@ struct PreferencesView: View {
             }
             Button(state.t("取消", "Cancel"), role: .cancel) {}
         } message: {
-            Text(state.t("这台设备将删除配对凭据。电脑上的会话会继续运行。",
-                         "This device will remove its pairing key. Sessions on the computer will continue running."))
+            Text(state.pairingRemovalWarning)
         }
     }
 
@@ -321,21 +320,29 @@ struct PreferencesView: View {
             section(state.t("我的电脑", "My computer")) {
                 HStack(spacing: Spacing.itemGap) {
                     StoatIcon("monitor", size: 20).foregroundStyle(Ink.muted)
-                    Text(state.computer.isEmpty ? "Stoat" : state.computer).stoatFont().lineLimit(2)
-                    Spacer(minLength: 0)
-                    Text(state.connected ? state.t("已连接", "Connected") : state.t("已断开", "Disconnected"))
-                        .stoatFont(13).foregroundStyle(Ink.muted)
+                    VStack(alignment: .leading, spacing: Spacing.detailGap) {
+                        Text(state.computer.isEmpty ? "Stoat" : state.computer).stoatFont().lineLimit(2)
+                        Text(state.linkSummary).stoatFont(13).foregroundStyle(Ink.muted)
+                            .accessibilityIdentifier("connection.path")
+                        if let notice = state.relayNotice {
+                            Text(notice).stoatFont(13).foregroundStyle(Ink.muted)
+                        }
+                    }.padding(.vertical, Spacing.controlGap)
                 }.frame(minHeight: Spacing.settingsRow)
                 Divider()
-                Button {
-                    store.call(state.connected ? "disconnect" : "reconnect")
-                    close()
-                } label: {
-                    ActionLabel(icon: state.connected ? "unplug" : "link", title: state.connected ?
-                        state.t("断开连接", "Disconnect") : state.t("重新连接", "Reconnect"))
-                        .frame(minHeight: Spacing.settingsRow)
-                }.buttonStyle(.plain)
-                    .accessibilityIdentifier(state.connected ? "connection.disconnect" : "connection.reconnect")
+                if state.retrying {
+                    RetryStatus(state: state, retry: { store.call("reconnect") }, stop: { store.call("disconnect") })
+                } else if state.connected || state.connection == "offline" {
+                    Button {
+                        store.call(state.connected ? "disconnect" : "reconnect")
+                        close()
+                    } label: {
+                        ActionLabel(icon: state.connected ? "unplug" : "link", title: state.connected ?
+                            state.t("断开连接", "Disconnect") : state.t("重新连接", "Reconnect"))
+                            .frame(minHeight: Spacing.settingsRow)
+                    }.buttonStyle(.plain)
+                        .accessibilityIdentifier(state.connected ? "connection.disconnect" : "connection.reconnect")
+                }
                 Divider()
                 Button { confirm = true } label: {
                     ActionLabel(icon: "trash", title: state.t("移除电脑", "Forget computer"), color: Ink.error)
@@ -345,6 +352,10 @@ struct PreferencesView: View {
         }
         if !state.relayUrl.isEmpty || ["unpaired", "revoked", "relay_confirmation"].contains(state.connection) {
             section(state.t("自定义中继", "Custom relay")) {
+                if !state.relayUrl.isEmpty && state.connected {
+                    Text(state.t("断开连接后可更新中继令牌，原配对会保留。", "Disconnect to update a relay token without removing the pairing."))
+                        .stoatFont(13).foregroundStyle(Ink.muted).padding(.top, Spacing.controlGap)
+                }
                 RelayControl().padding(.vertical, Spacing.controlGap)
             }
         }

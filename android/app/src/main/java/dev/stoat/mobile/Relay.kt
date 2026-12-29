@@ -11,6 +11,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
@@ -21,24 +22,27 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun RelayImport(w: Workspace, controller: MobileController) {
+    var renew by rememberSaveable { mutableStateOf(false) }
     val picker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            uri?.let(controller::importRelay)
+            if (uri != null) controller.importRelay(uri, renew)
         }
     val choose = {
+        renew = w.canRenew
         picker.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
     }
     var edit by remember { mutableStateOf(false) }
     if (edit) {
-        RelayEditor(w, onCancel = { edit = false }) { config ->
-            controller.dispatch("import_relay", "config" to config)
+        RelayEditor(w, renew, onCancel = { edit = false }) { config ->
+            controller.dispatch(if (renew) "renew_relay" else "import_relay", "config" to config)
             edit = false
         }
     }
     if (w.relayUrl.isEmpty()) {
-        TextButton(onClick = { edit = true }, enabled = !w.busy) {
+        TextButton(onClick = { renew = false; edit = true }, enabled = !w.busy) {
             Glyph(R.drawable.ic_server, 18)
             Spacer(Modifier.width(Spacing.controlGap))
             Text(t("填写中继设置", "Set up relay"))
@@ -57,8 +61,16 @@ internal fun RelayImport(w: Workspace, controller: MobileController) {
                 Text(t("自定义中继", "Custom relay"), fontSize = 12.sp, color = colors.muted)
                 Text(w.relayUrl, fontSize = 14.sp)
             }
-            Tool(R.drawable.ic_x, t("清除中继配置", "Clear relay settings"), !w.busy) {
-                controller.dispatch("clear_relay")
+            if (!w.paired) {
+                Tool(R.drawable.ic_x, t("清除中继配置", "Clear relay settings"), !w.busy) {
+                    controller.dispatch("clear_relay")
+                }
+            }
+        }
+        if (w.canRenew) {
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                TextButton(onClick = { renew = true; edit = true }) { Text(t("更新令牌", "Update token")) }
+                TextButton(onClick = choose) { Text(t("导入 JSON", "Import JSON")) }
             }
         }
     }
@@ -87,6 +99,8 @@ internal fun RelayConfirmation(w: Workspace, controller: MobileController) {
                         color = colors.muted,
                     )
                     Text(w.relayTarget, fontSize = 15.sp)
+                    Text(t("自定义中继不会回退到其他节点。", "Private relays do not fall back to other nodes."),
+                        fontSize = 13.sp, color = colors.muted)
                     Spacer(Modifier.height(Spacing.itemGap))
                     Text(
                         when {
@@ -112,8 +126,10 @@ internal fun RelayConfirmation(w: Workspace, controller: MobileController) {
                 } else {
                     Text(
                         t(
-                            "设备优先直连。中继只能转发加密数据，无法读取对话和文件内容，但可见 IP 地址和流量大小。",
-                            "Stoat Connect prefers direct connections. Relays see IP addresses and traffic volume but cannot read chats or files.",
+                            (if (w.officialRelay) "优先直连，必要时通过美国节点中转。" else "优先直连，必要时通过此版本配置的节点中转。") +
+                                "数据已端到端加密。中继可见设备公开标识、IP 地址和流量大小。",
+                            (if (w.officialRelay) "Direct when possible, otherwise via the US relay. " else "Direct when possible, otherwise via the configured relay. ") +
+                                "Traffic is end-to-end encrypted. Relays see public device IDs, IP addresses and traffic volume.",
                         )
                     )
                 }
@@ -132,8 +148,8 @@ internal fun RelayConfirmation(w: Workspace, controller: MobileController) {
 }
 
 @Composable
-private fun RelayEditor(w: Workspace, onCancel: () -> Unit, onApply: (String) -> Unit) {
-    var url by remember { mutableStateOf(w.relayTarget) }
+private fun RelayEditor(w: Workspace, updating: Boolean, onCancel: () -> Unit, onApply: (String) -> Unit) {
+    var url by remember { mutableStateOf(w.relayTarget.ifEmpty { w.relayUrl }) }
     var token by remember { mutableStateOf("") }
     var ca by remember { mutableStateOf("") }
     var expiry by remember { mutableStateOf("") }
@@ -147,6 +163,7 @@ private fun RelayEditor(w: Workspace, onCancel: () -> Unit, onApply: (String) ->
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Spacing.controlGap)) {
                 OutlinedTextField(
                     value = url,
+                    readOnly = updating,
                     onValueChange = { url = it.take(320) },
                     label = { Text(t("中继地址", "Relay URL")) },
                     placeholder = { Text("https://relay.example.com") },
@@ -190,7 +207,7 @@ private fun RelayEditor(w: Workspace, onCancel: () -> Unit, onApply: (String) ->
                     token = ""
                     onApply(profile.toString())
                 }
-            ) { Text(t("应用", "Apply")) }
+            ) { Text(if (updating) t("更新并连接", "Update and connect") else t("应用", "Apply")) }
         },
         dismissButton = { TextButton(onClick = onCancel) { Text(t("取消", "Cancel")) } },
     )

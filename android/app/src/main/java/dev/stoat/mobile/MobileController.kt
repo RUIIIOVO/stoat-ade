@@ -2,6 +2,9 @@ package dev.stoat.mobile
 
 import android.app.Application
 import android.content.ContentResolver
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -27,6 +30,62 @@ internal class MobileController(app: Application) : AndroidViewModel(app) {
     private var core = 0L
     private val visible = AtomicBoolean(false)
     private val current = MutableStateFlow(Workspace())
+    private val connectivity = app.getSystemService(ConnectivityManager::class.java)
+    // Registered and invoked on the serial bridge handler (API 26+). No probes.
+    private var watcher: ConnectivityManager.NetworkCallback? = null
+    private val changedNetwork = Runnable {
+        if (visible.get() && watcher != null) {
+            execute("network_change", "if_revision" to current.value.revision)
+        }
+    }
+
+    private fun watchNetwork() {
+        val w = current.value
+        if (!visible.get() || !(w.connected || w.retrying || w.connection == "connecting")) {
+            val old = watcher ?: return
+            watcher = null
+            io.removeCallbacks(changedNetwork)
+            runCatching { connectivity.unregisterNetworkCallback(old) }
+            return
+        }
+        if (watcher != null) return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            private var last: Network? = null
+            private var properties: LinkProperties? = null
+            private var initialized = false
+
+            private fun notifyChange() {
+                if (watcher !== this || !visible.get()) return
+                io.removeCallbacks(changedNetwork)
+                io.postDelayed(changedNetwork, 350)
+            }
+
+            override fun onAvailable(network: Network) {
+                if (network != last) {
+                    if (initialized || current.value.retrying) notifyChange()
+                    initialized = true
+                    last = network
+                    properties = null
+                }
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, value: LinkProperties) {
+                if (last != network) return
+                if (properties != null && properties != value) notifyChange()
+                properties = value
+            }
+
+            override fun onLost(network: Network) {
+                if (network != last) return
+                last = null
+                properties = null
+                notifyChange()
+            }
+        }
+        runCatching { connectivity.registerDefaultNetworkCallback(callback, io) }
+            .onSuccess { watcher = callback }
+    }
+
     val state = current.asStateFlow()
     private val localError = MutableStateFlow("")
     val issue = localError.asStateFlow()
@@ -73,6 +132,7 @@ internal class MobileController(app: Application) : AndroidViewModel(app) {
 
     private fun schedulePoll() {
         io.removeCallbacks(poll)
+        watchNetwork()
         if (visible.get()) current.value.nextDelay(linkWakeMs = linkWakeMs)?.let { io.postDelayed(poll, it) }
     }
 
@@ -144,6 +204,21 @@ internal class MobileController(app: Application) : AndroidViewModel(app) {
             linkWakeMs = if (response.has("link_wake_ms")) response.getLong("link_wake_ms") else null
             if (response.optBoolean("unchanged")) return
             response.optJSONObject("account_vault")?.let(::accountStorage)
+            if (response.has("relay_save")) {
+                // The original identity stays in force until the atomic
+                // replacement is known to be readable from the secure store.
+                val success = runCatching {
+                    val value = response.getString("secret")
+                    check(value.isNotBlank())
+                    vault.save(value)
+                }.isSuccess
+                if (success) {
+                    pendingSave = null
+                    if (localError.value == "save") localError.value = ""
+                }
+                execute("relay_saved", "id" to response.getLong("relay_save"), "success" to success)
+                return
+            }
             if (response.optBoolean("forget_secret")) {
                 pendingSave = null
                 try {
@@ -242,7 +317,7 @@ internal class MobileController(app: Application) : AndroidViewModel(app) {
 
     // Read only the user-selected document and only in memory. The shared
     // parser validates the relay URL, expiry, certificate and credentials.
-    fun importRelay(uri: Uri) {
+    fun importRelay(uri: Uri, renew: Boolean) {
         val resolver = getApplication<Application>().contentResolver
         viewModelScope.launch {
             val config =
@@ -267,7 +342,7 @@ internal class MobileController(app: Application) : AndroidViewModel(app) {
                     }
                 }
             if (config == null) localError.value = "relay"
-            else dispatch("import_relay", "config" to config)
+            else dispatch(if (renew) "renew_relay" else "import_relay", "config" to config)
         }
     }
 
