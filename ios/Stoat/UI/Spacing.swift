@@ -36,10 +36,11 @@ enum Spacing {
     static let row: CGFloat = 44
     static let bar: CGFloat = 56
     static let composerInset: CGFloat = 8
-    static let composerTextInset: CGFloat = 20
+    static let composerTextInset: CGFloat = 16
     static let composerRowGap: CGFloat = 12
     static let composerToolGap: CGFloat = 8
-    static let composerRadius: CGFloat = 28
+    static let composerRadius: CGFloat = 16
+    static let composerControlRadius: CGFloat = 8
     static let composerLine: CGFloat = 24
     static let composerLimit: CGFloat = 144
     static let sendFace: CGFloat = 36

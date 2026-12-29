@@ -33,6 +33,7 @@ pub struct App {
     pub workspace_ui: WorkspaceUi,
     pub conversation_ui: ConversationUi,
     pub configuring: HashSet<u64>,
+    preserving: HashMap<u64, String>,
     pub focus: Option<u64>,
     storage: Storage,
     next_save: Instant,
@@ -61,12 +62,13 @@ impl App {
             state.active = None;
             state.zoom = None;
         }
-        let focus = state.active;
+        let focus = state.auto_focus_target();
         let settings_ui = SettingsUi::for_workspace(&storage.workspace_path, &state.settings);
         Ok(Self {
             state,
             storage,
             configuring: HashSet::new(),
+            preserving: HashMap::new(),
             focus,
             settings_open: false,
             settings_ui,
@@ -115,7 +117,8 @@ impl App {
                 self.state.zoom = None;
             }
             self.state.active = Some(id);
-            self.focus = Some(id);
+            self.workspace_ui.close_tree();
+            self.focus = self.state.auto_focus_target();
         }
     }
     pub fn toggle_zoom(&mut self, id: u64) {
@@ -190,6 +193,7 @@ impl App {
             address: p.address.clone(),
             created_ms: p.created_ms,
             shell: p.shell,
+            codex_thread: p.codex_thread.clone(),
             kind: p.kind,
             remote: machine(p.host)
                 .and_then(|name| self.host(p.host).map(|h| (name, ssh_target(h)))),
@@ -243,7 +247,7 @@ impl App {
     }
     pub fn close_settings(&mut self) {
         self.settings_open = false;
-        self.focus = self.state.active;
+        self.focus = self.state.auto_focus_target();
     }
     pub fn open_space(&mut self, host: u64) {
         self.close_settings();
@@ -678,7 +682,7 @@ impl App {
             && let Some(decision) = close::dialog(ctx, self, pending)
             && let Some(pending) = self.close_pending.take()
         {
-            self.focus = self.state.active;
+            self.focus = self.state.auto_focus_target();
             if decision {
                 self.close_terminal(
                     pending.id,
@@ -748,6 +752,17 @@ impl App {
         self.state.settings.apply_theme(ctx);
         visual::apply(ctx);
         self.pump(ctx);
+        if !self.blocked()
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.input(|i| {
+                i.focused
+                    && i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::WindowFocused(true)))
+            })
+        {
+            self.focus = self.state.auto_focus_target();
+        }
         self.phone.sync(&self.state, |id| self.agents(id));
         if !self.workspace_ui.modal_open()
             && !conversation::paste_pending(&self.conversation_ui)

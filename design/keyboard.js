@@ -35,7 +35,7 @@ function createIn(s, kind) {
 function openSession(id) {
   markResultRead(id);
   activate(id);
-  render(id);
+  renderSelected(id);
   $('[data-active=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 // 草稿和终端各自记住选区。输入内容发生变化时使用新文本的末尾。
@@ -119,16 +119,17 @@ function settingsKeys(ev, action) {
 }
 
 function focusPane(id) {
-  if (!id || id === active) return focusCurrent();
+  if (!id || id === active) return id && shouldFocusInput(id) && focusCurrent();
   const enlarged = !!zoom;
   markResultRead(id);
   if (drawer || enlarged || phone.matches) {
     activate(id);
     if (enlarged && !phone.matches) zoom = id;
-    render(id);
+    renderSelected(id);
   } else {
     focusOnly(id);
-    focusEditor(id);
+    if (shouldFocusInput(id)) focusEditor(id);
+    else document.activeElement?.blur();
   }
   $('[data-active=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
@@ -143,11 +144,11 @@ function neighbor(direction) {
   function visit(n, left, top, right, bottom) {
     if (n.id) return rects.set(n.id, { left, top, right, bottom });
     if (n.axis === 'x') {
-      const x = left + (right - left) * n.ratio;
+      const x = left + (right - left) * splitFraction(n);
       visit(n.a, left, top, x, bottom);
       visit(n.b, x, top, right, bottom);
     } else {
-      const y = top + (bottom - top) * n.ratio;
+      const y = top + (bottom - top) * splitFraction(n);
       visit(n.a, left, top, right, y);
       visit(n.b, left, y, right, bottom);
     }

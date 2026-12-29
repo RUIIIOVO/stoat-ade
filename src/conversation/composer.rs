@@ -9,13 +9,40 @@ use egui::{
     ScrollArea, Sense, StrokeKind, TextEdit, Ui, UiBuilder, pos2, vec2,
 };
 
-fn job(text: &str, size: f32, width: f32, color: Color32) -> egui::text::LayoutJob {
-    let mut job =
-        egui::text::LayoutJob::simple(text.to_owned(), FontId::proportional(size), color, width);
-    for section in &mut job.sections {
-        section.format.line_height = Some((size * 1.5).max(sp::COMPOSER_LINE));
+const CONTROL_RADIUS: u8 = sp::COMPOSER_CONTROL_RADIUS as u8;
+const METER: f32 = 16.;
+
+fn menu_frame(ui: &Ui) -> egui::Frame {
+    crate::visual::popup_frame(ui.style(), sp::MENU_INSET)
+}
+
+// egui puts explicit line-height padding below the glyphs and stretches the
+// caret to that height. Keep the natural font box for editing and center it
+// inside each line, including the empty row after a trailing newline.
+fn draft_layout(
+    ui: &Ui,
+    text: &str,
+    size: f32,
+    width: f32,
+    color: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    use egui::emath::GuiRounding;
+    let mut layout = ui
+        .painter()
+        .layout(text.to_owned(), FontId::proportional(size), color, width);
+    let galley = std::sync::Arc::make_mut(&mut layout);
+    let scale = galley.pixels_per_point;
+    let line = (size * 1.5).max(sp::COMPOSER_LINE).round_to_pixels(scale);
+    let mut top = 0.;
+    galley.mesh_bounds = Rect::NOTHING;
+    for row in &mut galley.rows {
+        let height = line.max(row.height());
+        row.pos.y = top + ((height - row.height()) / 2.).round_to_pixels(scale);
+        galley.mesh_bounds |= row.visuals.mesh_bounds.translate(row.pos.to_vec2());
+        top += height;
     }
-    job
+    galley.rect.max.y = top;
+    layout
 }
 
 fn submit_key(ui: &Ui, composing: &mut bool, command: bool) -> bool {
@@ -62,7 +89,10 @@ fn editor(
 ) -> (bool, bool) {
     let key = Id::new(("draft", id));
     let can_focus = !app.blocked() && ui.is_enabled();
-    if can_focus && request {
+    if app.state.active != Some(id) {
+        // With auto-focus off a keyboard switch must still retire the old editor.
+        ui.memory_mut(|m| m.surrender_focus(key));
+    } else if can_focus && request {
         ui.memory_mut(|m| m.request_focus(key));
     }
     let prefs = &app.state.settings;
@@ -94,10 +124,11 @@ fn editor(
         format!("{}{}", prefs.t("发消息给 ", "Message "), pane.kind.name())
     };
     let mut field = ui.new_child(UiBuilder::new().id_salt(("field", id)).max_rect(rect));
-    field.set_clip_rect(rect.intersect(ui.clip_rect()));
+    // Leave the full caret visible at either end of a line.
+    let edge = ui.visuals().text_cursor.stroke.width / 2.;
+    field.set_clip_rect(rect.expand2(vec2(edge, 0.)).intersect(ui.clip_rect()));
     let mut layout = |ui: &Ui, buf: &dyn egui::TextBuffer, width: f32| {
-        ui.painter()
-            .layout_job(job(buf.as_str(), size, width, c.ink))
+        draft_layout(ui, buf.as_str(), size, width, c.ink)
     };
     let input = ScrollArea::vertical()
         .id_salt(("input", id))
@@ -107,7 +138,7 @@ fn editor(
         .auto_shrink([false, false])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .show(&mut field, |ui| {
-            let mut input = TextEdit::multiline(&mut pane.draft)
+            let edit = TextEdit::multiline(&mut pane.draft)
                 .id(key)
                 .margin(0)
                 .frame(false)
@@ -121,35 +152,49 @@ fn editor(
                     },
                     Key::Enter,
                 ))
-                .hint_text(job(&hint, size, rect.width(), c.muted))
+                .hint_text(draft_layout(ui, &hint, size, rect.width(), c.muted))
                 .min_size(vec2(rect.width(), sp::COMPOSER_LINE))
                 .desired_width(rect.width())
                 .desired_rows(1)
-                .layouter(&mut layout)
-                .show(ui);
-            if input.response.dragged_by(egui::PointerButton::Primary) {
-                // TextEdit maps an out-of-bounds pointer into offscreen rows.
-                // Keep the moving end on the visible row until scrolling reveals more.
-                if let Some(pos) = input.response.interact_pointer_pos()
-                    && !rect.y_range().contains(pos.y)
-                    && let Some(mut range) = input.cursor_range
-                {
-                    let point = pos2(pos.x, pos.y.clamp(rect.top(), rect.bottom()));
-                    range.primary = input.galley.cursor_from_pos(point - input.galley_pos);
-                    input.state.cursor.set_char_range(Some(range));
-                    input.state.clone().store(ui.ctx(), key);
-                }
-                ui.scroll_to_rect(rect, None);
-                super::scroll_selection(ui, rect);
-            }
-            input
+                .layouter(&mut layout);
+            show_draft(ui, rect, edit)
         })
         .inner;
+    // egui drops focus on clicks outside the field, including the sidebar
+    // click that selected this conversation. Apply the request after that click.
+    if can_focus && request && app.state.active == Some(id) && !input.response.has_focus() {
+        input.response.request_focus();
+        ui.ctx().request_repaint();
+    }
     if input.response.changed() {
         pane.mirror.pending = false;
         ui.ctx().request_repaint();
     }
     (input.response.has_focus(), submit)
+}
+
+fn show_draft(ui: &mut Ui, rect: Rect, edit: TextEdit<'_>) -> egui::text_edit::TextEditOutput {
+    #[cfg(target_os = "macos")]
+    let first = ui.painter().add(egui::Shape::Noop);
+    let mut input = edit.show(ui);
+    if input.response.dragged_by(egui::PointerButton::Primary) {
+        // TextEdit maps an out-of-bounds pointer into offscreen rows.
+        // Keep the moving end on the visible row until scrolling reveals more.
+        if let Some(pos) = input.response.interact_pointer_pos()
+            && !rect.y_range().contains(pos.y)
+            && let Some(mut range) = input.cursor_range
+        {
+            let point = pos2(pos.x, pos.y.clamp(rect.top(), rect.bottom()));
+            range.primary = input.galley.cursor_from_pos(point - input.galley_pos);
+            input.state.cursor.set_char_range(Some(range));
+            input.state.clone().store(ui.ctx(), input.response.id);
+        }
+        ui.scroll_to_rect(rect, None);
+        super::scroll_selection(ui, rect);
+    }
+    #[cfg(target_os = "macos")]
+    crate::visual::shaped::editor(ui, first, &mut input, rect);
+    input
 }
 
 fn action(ui: &Ui, rect: Rect, id: Id, hint: &str, enabled: bool) -> egui::Response {
@@ -183,19 +228,6 @@ fn add_menu(ui: &mut Ui, app: &mut App, id: u64, rect: Rect, c: Palette) {
         prefs.t("附件与智能体", "Attach or mention"),
         true,
     );
-    let hot = crate::visual::hover(&button);
-    ui.painter().circle_filled(
-        rect.center(),
-        sp::SEND_FACE / 2.,
-        mix(c.surface, c.muted, 0.08 + hot * 0.06),
-    );
-    icon(
-        ui.painter(),
-        rect.center(),
-        "plus",
-        20.,
-        c.muted.lerp_to_gamma(c.ink, hot),
-    );
     let pane = &app.state.panes[&id];
     let local = pane
         .recipient
@@ -205,7 +237,7 @@ fn add_menu(ui: &mut Ui, app: &mut App, id: u64, rect: Rect, c: Palette) {
         == 0;
     let mut pick = None;
     Popup::menu(&button)
-        .frame(crate::visual::popup_frame(ui.style(), sp::MENU_INSET))
+        .frame(menu_frame(ui))
         .align(egui::RectAlign::TOP_START)
         .gap(sp::MENU_GAP)
         .width(216.)
@@ -231,8 +263,11 @@ fn add_menu(ui: &mut Ui, app: &mut App, id: u64, rect: Rect, c: Palette) {
                 );
                 let fg = if enabled { c.ink } else { c.subtle };
                 if enabled {
-                    ui.painter()
-                        .rect_filled(row, 8, crate::visual::tint(&response, c.hover));
+                    ui.painter().rect_filled(
+                        row,
+                        CONTROL_RADIUS,
+                        crate::visual::tint(&response, c.hover),
+                    );
                 }
                 icon(
                     ui.painter(),
@@ -259,6 +294,28 @@ fn add_menu(ui: &mut Ui, app: &mut App, id: u64, rect: Rect, c: Palette) {
                 }
             }
         });
+    let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&button));
+    let hot = crate::visual::hover(&button);
+    ui.painter().rect_filled(
+        rect,
+        CONTROL_RADIUS,
+        if open {
+            c.selected
+        } else {
+            mix(c.surface, c.muted, 0.08 + hot * 0.06)
+        },
+    );
+    icon(
+        ui.painter(),
+        rect.center(),
+        "plus",
+        20.,
+        if open {
+            c.accent
+        } else {
+            c.muted.lerp_to_gamma(c.ink, hot)
+        },
+    );
     match pick {
         Some(true) => app.workspace_ui.select_recipient(id),
         Some(false) => {
@@ -303,11 +360,7 @@ fn recipient(ui: &Ui, app: &mut App, id: u64, target: u64, rect: Rect, c: Palett
     let trailing = sp::CONTROL_GAP + sp::MENU_TRAILING + sp::DETAIL_GAP;
     let width = (leading + name.size().x.max(info.size().x) + trailing + sp::HIT).min(rect.width());
     let rect = Rect::from_min_size(rect.min, vec2(width, rect.height()));
-    p.rect_filled(
-        rect,
-        (sp::COMPOSER_RADIUS - sp::COMPOSER_INSET) as u8,
-        c.selected,
-    );
+    p.rect_filled(rect, CONTROL_RADIUS, c.selected);
     let remove = Rect::from_center_size(
         rect.right_center() - vec2(sp::HIT / 2., 0.),
         egui::Vec2::splat(sp::HIT),
@@ -361,12 +414,25 @@ fn recipient(ui: &Ui, app: &mut App, id: u64, target: u64, rect: Rect, c: Palett
 
 fn effort_name(value: &str, zh: bool) -> &str {
     if !zh {
-        return value;
+        return match value {
+            "off" | "none" => "Off",
+            "minimal" => "Minimal",
+            "low" => "Low",
+            "medium" => "Medium",
+            "high" => "High",
+            "xhigh" => "Extra high",
+            "max" => "Max",
+            "ultra" => "Ultra",
+            "persistent" => "Persistent",
+            "auto" => "Auto",
+            _ => value,
+        };
     }
     match value {
         "minimal" => "最低",
         "low" => "低",
-        "medium" => "中",
+        "medium" => "中等",
+        "auto" => "自动",
         "high" => "高",
         "xhigh" => "很高",
         "max" => "最高",
@@ -446,6 +512,94 @@ fn fit_label(
     (painter.layout_job(job), true)
 }
 
+fn effort_meter(
+    p: &egui::Painter,
+    center: egui::Pos2,
+    value: &str,
+    levels: &[String],
+    color: Color32,
+) {
+    // The same UI serves agents with different sets of ordered levels.
+    // Automatic and persistent modes are not points on that scale.
+    const SCALE: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+    let off = matches!(value, "off" | "none");
+    if !off && !SCALE.contains(&value) {
+        icon(p, center, "sliders", METER, color);
+        return;
+    }
+    let steps = SCALE
+        .iter()
+        .filter(|step| levels.iter().any(|e| e == **step));
+    let count = steps.clone().count().max(1);
+    let filled = steps.take_while(|step| **step != value).count() + 1;
+    let pitch = (METER / count as f32).min(4.);
+    for i in 0..count {
+        let height = 4. + 9. * i as f32 / (count - 1).max(1) as f32;
+        let x = (i as f32 - (count - 1) as f32 * 0.5) * pitch;
+        let bar = Rect::from_center_size(
+            center + vec2(x, 6. - height * 0.5),
+            vec2(if count > 4 { 1.5 } else { 2. }, height),
+        );
+        p.rect_filled(
+            bar,
+            1,
+            if !off && i < filled {
+                color
+            } else {
+                color.gamma_multiply(0.24)
+            },
+        );
+    }
+}
+
+// Read the popup state after show(): Escape, outside clicks, selection and
+// switching to another picker all use the same path as clicking the trigger.
+fn picker_face(
+    ui: &Ui,
+    button: &egui::Response,
+    enabled: bool,
+    inset: f32,
+    c: Palette,
+) -> (bool, Color32) {
+    let open = enabled && Popup::is_id_open(ui.ctx(), Popup::default_response_id(button));
+    let hot = crate::visual::fade(
+        ui.ctx(),
+        button.id,
+        enabled && (button.hovered() || button.has_focus()),
+    );
+    let rect = button.rect;
+    let color = if !enabled {
+        c.subtle
+    } else if open {
+        c.accent
+    } else {
+        c.ink
+    };
+    let arrow = if open || !enabled {
+        color
+    } else {
+        c.muted.lerp_to_gamma(c.ink, hot)
+    };
+    ui.painter().rect_filled(
+        rect,
+        CONTROL_RADIUS,
+        if open {
+            c.selected
+        } else {
+            c.hover.gamma_multiply(hot)
+        },
+    );
+    let amount = ui
+        .ctx()
+        .animate_bool_with_time(button.id.with("expanded"), open, 0.12);
+    let rotation = egui::emath::Rot2::from_angle(amount * std::f32::consts::PI);
+    let center = rect.right_center() - vec2(inset + sp::MENU_TRAILING / 2., 0.);
+    let points = [vec2(-4., -2.), vec2(0., 2.), vec2(4., -2.)].map(|v| center + rotation * v);
+    ui.painter()
+        .add(egui::Shape::line(points.to_vec(), (1.5, arrow)));
+    (open, color)
+}
+
 fn choice_controls(
     ui: &Ui,
     id: u64,
@@ -461,31 +615,37 @@ fn choice_controls(
     let level = effort_name(&choices.effort, zh);
     let names = [prefs.t("模型", "Model"), prefs.t("推理强度", "Reasoning")];
     let label = if label.is_empty() { names[0] } else { label };
-    let has_effort = model.is_some_and(|m| !m.efforts.is_empty());
-    let compact = if level.is_empty() { names[1] } else { level };
-    let full = format!("{} {level}", prefs.t("推理", "Reasoning"));
-    let layout = |s: &str| {
-        ui.painter()
-            .layout_no_wrap(s.to_owned(), FontId::proportional(13.), c.muted)
-    };
-    let button_padding = 3. * sp::DETAIL_GAP + sp::MENU_TRAILING;
-    let width_for =
-        |s: &str| (layout(s).size().x / sp::DETAIL_GAP).ceil() * sp::DETAIL_GAP + button_padding;
-    // Drop the category before shortening the actual model or effort.
-    let natural = width_for(label);
-    let room = bounds.width() - sp::DETAIL_GAP;
-    let strength = if !level.is_empty() && natural + width_for(&full) <= room {
-        full.as_str()
+    let levels = model.map_or(&[][..], |m| m.efforts.as_slice());
+    let has_effort = !levels.is_empty();
+    let strength = if level.is_empty() { names[1] } else { level };
+    let inset = if bounds.width() < 160. {
+        sp::DETAIL_GAP
     } else {
-        compact
+        sp::CONTROL_GAP
     };
+    let button_padding = 2. * inset + sp::DETAIL_GAP + sp::MENU_TRAILING;
+    let width_for = |s: &str| {
+        let text = ui
+            .painter()
+            .layout_no_wrap(s.to_owned(), FontId::proportional(13.), c.muted);
+        (text.size().x / sp::DETAIL_GAP).ceil() * sp::DETAIL_GAP + button_padding
+    };
+    let natural = width_for(label);
+    let room = bounds.width() - sp::CONTROL_GAP;
+    let meter_width =
+        if has_effort && natural + width_for(strength) + METER + sp::CONTROL_GAP <= room {
+            METER + sp::CONTROL_GAP
+        } else {
+            0.
+        };
+    let effort_width = width_for(strength) + meter_width;
     let first_width = if has_effort {
-        natural.min(room - width_for(strength).min(room / 2.))
+        natural.min(room - effort_width.min(room / 2.))
     } else {
         natural.min(bounds.width())
     };
     let mut x = bounds.left();
-    let mut pick = None;
+    let mut controls = Vec::with_capacity(2);
     for (i, title) in [label, strength].into_iter().enumerate() {
         if i == 1 && !has_effort {
             break;
@@ -497,19 +657,25 @@ fn choice_controls(
                 .map(|m| (m.id.as_str(), m.label.as_str()))
                 .collect::<Vec<_>>()
         } else {
-            model
-                .into_iter()
-                .flat_map(|m| m.efforts.iter())
+            levels
+                .iter()
                 .map(|s| (s.as_str(), effort_name(s, zh)))
                 .collect()
         };
         let width = if i == 0 {
             first_width
         } else {
-            width_for(title).min(bounds.right() - x)
+            effort_width.min(bounds.right() - x)
         };
         let rect = Rect::from_min_size(pos2(x, bounds.top()), vec2(width, sp::HIT));
-        x += width + sp::DETAIL_GAP;
+        if i == 1 {
+            ui.painter().vline(
+                x - sp::DETAIL_GAP,
+                rect.shrink(sp::CONTROL_GAP).y_range(),
+                (1., c.line),
+            );
+        }
+        x += width + sp::CONTROL_GAP;
         let enabled = !options.is_empty() && available;
         let hint = if options.is_empty() {
             prefs.t("当前会话不支持此选项", "Unavailable in this session")
@@ -525,191 +691,62 @@ fn choice_controls(
                 format!("{} {title}", names[i]),
             )
         });
-        let hot = if enabled {
-            crate::visual::hover(&button)
-        } else {
-            0.
-        };
-        ui.painter()
-            .rect_filled(rect, 8, c.hover.gamma_multiply(hot));
-        let color = if !enabled {
-            c.subtle
-        } else if i == 0 {
-            c.ink
-        } else {
-            c.muted.lerp_to_gamma(c.ink, hot)
-        };
-        let text = ui
-            .painter()
-            .layout_no_wrap(title.to_owned(), FontId::proportional(13.), color);
-        let (g, clipped) = fit_label(ui.painter(), text, width - button_padding, 13., color);
-        if clipped && hint.is_empty() {
-            button.clone().on_hover_text(title);
-        }
-        ui.painter().galley(
-            rect.left_center() + vec2(sp::DETAIL_GAP, -g.size().y / 2.),
-            g,
-            color,
-        );
-        icon(
-            ui.painter(),
-            rect.right_center() - vec2(sp::DETAIL_GAP + sp::MENU_TRAILING / 2., 0.),
-            "chevron-down",
-            sp::MENU_TRAILING,
-            if enabled { c.muted } else { color },
-        );
+        // Resolve both triggers before painting either popup. A click on the
+        // other control transfers ownership in the same frame in both directions.
+        let popup = Popup::default_response_id(&button);
         if !enabled {
-            continue;
+            Popup::close_id(ui.ctx(), popup);
+        } else if button.clicked() {
+            Popup::toggle_id(ui.ctx(), popup);
         }
+        controls.push((button, title, options, enabled));
+    }
+    let mut pick = None;
+    for (i, (button, title, options, enabled)) in controls.into_iter().enumerate() {
+        let rect = button.rect;
         let current = if i == 0 {
             &choices.model
         } else {
             &choices.effort
         };
         let selected = options.iter().position(|(key, _)| key == current);
-        let cursor_id = button_id.with("cursor");
-        let opening = button.clicked();
-        let mut choose = None;
-        let menu_width = if i == 0 { 232. } else { 156. };
-        Popup::menu(&button)
-            .frame(crate::visual::popup_frame(ui.style(), sp::MENU_INSET))
-            .align(egui::RectAlign::TOP_START)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .gap(sp::MENU_GAP)
-            .width(menu_width)
-            .show(|ui| {
-                ui.set_width(menu_width - 2. * sp::MENU_INSET);
-                let n = options.len();
-                let mut cursor = ui
-                    .data(|d| d.get_temp::<usize>(cursor_id))
-                    .unwrap_or_default()
-                    .min(n - 1);
-                let mut moved = opening;
-                if opening {
-                    cursor = selected.unwrap_or(0);
-                } else {
-                    ui.input_mut(|input| {
-                        for (key, next) in [
-                            (Key::ArrowDown, (cursor + 1) % n),
-                            (Key::ArrowUp, (cursor + n - 1) % n),
-                            (Key::Home, 0),
-                            (Key::End, n - 1),
-                        ] {
-                            if input.consume_key(Modifiers::NONE, key) {
-                                cursor = next;
-                                moved = true;
-                                break;
-                            }
-                        }
-                        if input.consume_key(Modifiers::NONE, Key::Enter) {
-                            choose = Some(cursor);
-                        }
-                    });
-                }
-                ui.spacing_mut().item_spacing.y = 0.;
-                let caption = ui.allocate_space(vec2(ui.available_width(), sp::HIT)).1;
-                ui.painter().text(
-                    caption.left_center() + vec2(sp::ROW_INSET, 0.),
-                    Align2::LEFT_CENTER,
-                    names[i],
-                    FontId::proportional(12.),
-                    c.muted,
-                );
-                ui.painter().hline(
-                    caption.shrink2(vec2(sp::ROW_INSET, 0.)).x_range(),
-                    caption.bottom(),
-                    (1., c.line),
-                );
-                ui.add_space(sp::DETAIL_GAP);
-                let rows = (((bounds.top() - sp::HIT - 2. * sp::MENU_INSET - 2. * sp::CONTROL_GAP)
-                    / sp::MENU_ROW)
-                    .floor() as usize)
-                    .clamp(3, 9);
-                ScrollArea::vertical()
-                    .id_salt(("options", id, i))
-                    .max_height(rows as f32 * sp::MENU_ROW)
-                    .scroll_bar_visibility(if n > rows {
-                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible
-                    } else {
-                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-                    })
-                    .show(ui, |ui| {
-                        for (index, (_, text)) in options.iter().enumerate() {
-                            let (area, row) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), sp::MENU_ROW),
-                                Sense::click(),
-                            );
-                            let row = row.on_hover_cursor(egui::CursorIcon::PointingHand);
-                            let chosen = Some(index) == selected;
-                            row.widget_info(|| {
-                                egui::WidgetInfo::selected(
-                                    egui::WidgetType::SelectableLabel,
-                                    true,
-                                    chosen,
-                                    *text,
-                                )
-                            });
-                            ui.painter().rect_filled(
-                                area,
-                                7,
-                                if chosen {
-                                    c.selected
-                                } else {
-                                    crate::visual::tint(&row, c.hover)
-                                },
-                            );
-                            let color = if chosen { c.accent } else { c.ink };
-                            let mut title = egui::text::LayoutJob::simple_singleline(
-                                text.to_string(),
-                                FontId::proportional(14.),
-                                color,
-                            );
-                            title.wrap = egui::text::TextWrapping::truncate_at_width(
-                                (area.width()
-                                    - 2. * sp::ROW_INSET
-                                    - sp::MENU_TRAILING
-                                    - sp::CONTROL_GAP)
-                                    .max(1.),
-                            );
-                            let label = ui.painter().layout_job(title);
-                            if label.elided {
-                                row.clone().on_hover_text(*text);
-                            }
-                            ui.painter().galley(
-                                area.left_center() + vec2(sp::ROW_INSET, -label.size().y * 0.5),
-                                label,
-                                color,
-                            );
-                            if chosen {
-                                icon(
-                                    ui.painter(),
-                                    area.right_center()
-                                        - vec2(sp::ROW_INSET + sp::MENU_TRAILING / 2., 0.),
-                                    "check",
-                                    15.,
-                                    c.accent,
-                                );
-                            }
-                            if moved && index == cursor {
-                                // The menu already consumed the arrow key; avoid a second
-                                // directional focus move at the end of this frame.
-                                ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
-                                row.request_focus();
-                                row.scroll_to_me(None);
-                            } else if !moved && row.has_focus() {
-                                cursor = index;
-                            }
-                            if row.clicked() {
-                                choose = Some(index);
-                            }
-                        }
-                    });
-                ui.data_mut(|d| d.insert_temp(cursor_id, cursor));
-                if choose.is_some() {
-                    ui.close();
-                    button.request_focus();
-                }
-            });
+        let choose = if enabled && Popup::is_id_open(ui.ctx(), Popup::default_response_id(&button))
+        {
+            choice_menu(ui, &button, i, names[i], &options, selected, levels, c)
+        } else {
+            None
+        };
+        let (open, color) = picker_face(ui, &button, enabled, inset, c);
+        let meter = if i == 1 { meter_width } else { 0. };
+        if meter > 0. {
+            effort_meter(
+                ui.painter(),
+                rect.left_center() + vec2(inset + METER / 2., 0.),
+                &choices.effort,
+                levels,
+                if open || !enabled { color } else { c.muted },
+            );
+        }
+        let text = ui
+            .painter()
+            .layout_no_wrap(title.to_owned(), FontId::proportional(13.), color);
+        let (g, clipped) = fit_label(
+            ui.painter(),
+            text,
+            rect.width() - button_padding - meter,
+            13.,
+            color,
+        );
+        if !open && !options.is_empty() && (clipped || i == 1) {
+            button
+                .clone()
+                .on_hover_text(format!("{} · {title}", names[i]));
+        }
+        ui.painter().galley(
+            rect.left_center() + vec2(inset + meter, -g.size().y / 2.),
+            g,
+            color,
+        );
         if let Some(index) = choose
             && Some(index) != selected
         {
@@ -727,6 +764,167 @@ fn choice_controls(
         }
     }
     pick
+}
+
+fn choice_menu(
+    ui: &Ui,
+    button: &egui::Response,
+    i: usize,
+    caption_text: &str,
+    options: &[(&str, &str)],
+    selected: Option<usize>,
+    levels: &[String],
+    c: Palette,
+) -> Option<usize> {
+    let cursor_id = button.id.with("cursor");
+    let opening = button.clicked();
+    let mut choose = None;
+    let menu_width = if i == 0 { 232. } else { 168. };
+    Popup::menu(button)
+        .open_memory(None)
+        .frame(menu_frame(ui))
+        .align(egui::RectAlign::TOP_START)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .gap(sp::MENU_GAP)
+        .width(menu_width)
+        .show(|ui| {
+            ui.set_width(menu_width - 2. * sp::MENU_INSET);
+            let n = options.len();
+            let mut cursor = ui
+                .data(|d| d.get_temp::<usize>(cursor_id))
+                .unwrap_or_default()
+                .min(n - 1);
+            let mut moved = opening;
+            if opening {
+                cursor = selected.unwrap_or(0);
+            } else {
+                ui.input_mut(|input| {
+                    for (key, next) in [
+                        (Key::ArrowDown, (cursor + 1) % n),
+                        (Key::ArrowUp, (cursor + n - 1) % n),
+                        (Key::Home, 0),
+                        (Key::End, n - 1),
+                    ] {
+                        if input.consume_key(Modifiers::NONE, key) {
+                            cursor = next;
+                            moved = true;
+                            break;
+                        }
+                    }
+                    if input.consume_key(Modifiers::NONE, Key::Enter) {
+                        choose = Some(cursor);
+                    }
+                });
+            }
+            ui.spacing_mut().item_spacing.y = 0.;
+            let caption = ui.allocate_space(vec2(ui.available_width(), sp::HIT)).1;
+            ui.painter().text(
+                caption.left_center() + vec2(sp::ROW_INSET, 0.),
+                Align2::LEFT_CENTER,
+                caption_text,
+                FontId::proportional(12.),
+                c.muted,
+            );
+            ui.add_space(sp::DETAIL_GAP);
+            let rows = (((button.rect.top() - sp::HIT - 2. * sp::MENU_INSET - 2. * sp::CONTROL_GAP)
+                / sp::MENU_ROW)
+                .floor() as usize)
+                .clamp(3, 9);
+            ScrollArea::vertical()
+                .id_salt(button.id.with("choices"))
+                .max_height(rows as f32 * sp::MENU_ROW)
+                .scroll_bar_visibility(if n > rows {
+                    egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+                } else {
+                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                })
+                .show(ui, |ui| {
+                    for (index, (key, text)) in options.iter().enumerate() {
+                        let (area, row) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), sp::MENU_ROW),
+                            Sense::click(),
+                        );
+                        let row = row.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let chosen = Some(index) == selected;
+                        row.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::SelectableLabel,
+                                true,
+                                chosen,
+                                *text,
+                            )
+                        });
+                        ui.painter().rect_filled(
+                            area,
+                            CONTROL_RADIUS,
+                            crate::visual::tint(&row, c.hover),
+                        );
+                        let color = if chosen { c.accent } else { c.ink };
+                        let mut inset = sp::ROW_INSET;
+                        if i == 1 {
+                            effort_meter(
+                                ui.painter(),
+                                area.left_center() + vec2(inset + METER / 2., 0.),
+                                key,
+                                levels,
+                                if chosen { c.accent } else { c.muted },
+                            );
+                            inset += METER + sp::CONTROL_GAP;
+                        }
+                        let mut title = egui::text::LayoutJob::simple_singleline(
+                            text.to_string(),
+                            FontId::proportional(14.),
+                            color,
+                        );
+                        title.wrap = egui::text::TextWrapping::truncate_at_width(
+                            (area.width()
+                                - inset
+                                - sp::ROW_INSET
+                                - sp::MENU_TRAILING
+                                - sp::CONTROL_GAP)
+                                .max(1.),
+                        );
+                        let label = ui.painter().layout_job(title);
+                        if label.elided {
+                            row.clone().on_hover_text(*text);
+                        }
+                        ui.painter().galley(
+                            area.left_center() + vec2(inset, -label.size().y * 0.5),
+                            label,
+                            color,
+                        );
+                        if chosen {
+                            icon(
+                                ui.painter(),
+                                area.right_center()
+                                    - vec2(sp::ROW_INSET + sp::MENU_TRAILING / 2., 0.),
+                                "check",
+                                15.,
+                                c.accent,
+                            );
+                        }
+                        if moved && index == cursor {
+                            // The menu already consumed the arrow key; avoid a second
+                            // directional focus move at the end of this frame.
+                            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                            row.request_focus();
+                            row.scroll_to_me(None);
+                        } else if !moved && row.has_focus() {
+                            cursor = index;
+                        }
+                        if row.clicked() {
+                            choose = Some(index);
+                        }
+                    }
+                });
+            ui.data_mut(|d| d.insert_temp(cursor_id, cursor));
+            if choose.is_some() {
+                ui.close();
+                button.request_focus();
+            }
+        });
+
+    choose
 }
 
 pub(super) fn show(
@@ -752,9 +950,7 @@ pub(super) fn show(
     let chrome = sp::BLOCK_GAP + sp::COMPOSER_ROW_GAP + sp::HIT + sp::COMPOSER_INSET + peer_height;
     let max = (body.height() - sp::GUTTER - chrome - sp::SECTION_GAP)
         .clamp(sp::COMPOSER_LINE, sp::COMPOSER_LIMIT);
-    let field_height = ui
-        .painter()
-        .layout_job(job(&pane.draft, size, field_width, c.ink))
+    let field_height = draft_layout(ui, &pane.draft, size, field_width, c.ink)
         .size()
         .y
         .clamp(sp::COMPOSER_LINE, max);
@@ -829,13 +1025,18 @@ pub(super) fn show(
         egui::Vec2::splat(sp::HIT),
     );
     add_menu(ui, app, id, left, c);
+    let gap = if card.width() <= sp::PANE_MIN_WIDTH {
+        sp::DETAIL_GAP
+    } else {
+        sp::COMPOSER_TOOL_GAP
+    };
     selectors(
         ui,
         app,
         id,
         Rect::from_min_max(
-            left.right_top() + vec2(sp::COMPOSER_TOOL_GAP, 0.),
-            right.left_bottom() - vec2(sp::COMPOSER_TOOL_GAP, 0.),
+            left.right_top() + vec2(gap, 0.),
+            right.left_bottom() - vec2(gap, 0.),
         ),
         c,
         waiting,
@@ -877,9 +1078,15 @@ pub(super) fn show(
     } else {
         mix(c.surface, c.muted, 0.14)
     };
-    painter.circle_filled(right.center(), sp::SEND_FACE / 2., bg);
+    let face = Rect::from_center_size(right.center(), egui::Vec2::splat(sp::SEND_FACE));
+    painter.rect_filled(face, CONTROL_RADIUS, bg);
     if button.has_focus() {
-        painter.circle_stroke(right.center(), 19., (1.5, c.accent));
+        painter.rect_stroke(
+            face.expand(2.),
+            CONTROL_RADIUS + 2,
+            (1.5, c.accent),
+            StrokeKind::Outside,
+        );
     }
     if stop {
         icon(&painter, right.center(), "stop", 16., fg);
@@ -980,5 +1187,63 @@ mod tests {
             frame(vec![key(Key::Enter, false)]);
             assert!(!Popup::is_any_open(&ctx));
         }
+    }
+}
+
+#[test]
+fn multilingual_draft_paste_and_copy() {
+    use egui::{Context, OutputCommand, RawInput};
+    let ctx = Context::default();
+    crate::visual::install(&ctx);
+    for (lang, sample) in crate::visual::languages::SAMPLES.iter().copied().chain([
+        (
+            "mixed",
+            "한국어 355명, 中文 325人。Python API.\nالعربية 123 English\n\nहिन्दी ภาษาไทย",
+        ),
+        ("jamo", "한글 한글 ㄱㄴㄷ ㅏㅑㅓ"),
+    ]) {
+        let id = Id::new(("draft-test", lang));
+        let mut draft = String::new();
+        let mut draw = |events| {
+            ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.memory_mut(|m| m.request_focus(id));
+                        let rect = Rect::from_min_size(ui.next_widget_position(), vec2(244., 220.));
+                        let mut layout = |ui: &Ui, buf: &dyn egui::TextBuffer, width| {
+                            draft_layout(ui, buf.as_str(), 16., width, Color32::WHITE)
+                        };
+                        let edit = TextEdit::multiline(&mut draft)
+                            .id(id)
+                            .desired_width(rect.width())
+                            .frame(false)
+                            .margin(0)
+                            .layouter(&mut layout);
+                        let out = show_draft(ui, rect, edit);
+                        assert_eq!(out.galley.text(), draft);
+                    });
+                },
+            )
+        };
+        draw(vec![]);
+        draw(vec![Event::Paste(sample.to_owned())]);
+        draw(vec![Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }]);
+        let out = draw(vec![Event::Copy]);
+        assert_eq!(
+            out.platform_output.commands,
+            [OutputCommand::CopyText(sample.into())],
+            "{lang}"
+        );
+        assert_eq!(draft, sample, "{lang}");
     }
 }

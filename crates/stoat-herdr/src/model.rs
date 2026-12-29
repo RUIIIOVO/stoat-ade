@@ -50,6 +50,8 @@ pub struct Terminal {
     pub agent: Option<String>,
     #[serde(skip)]
     pub thread: Option<String>,
+    #[serde(skip)]
+    pub codex_resume: Option<crate::CodexResume>,
     pub foreground: Option<Foreground>,
     pub reason: Option<String>,
     #[serde(default)]
@@ -143,7 +145,6 @@ impl Terminal {
             self.status = None;
             return;
         }
-        self.extract_codex_id();
         // Startup trust dialogs have their own OSC 7501 record even while the root is idle.
         if let Some(blocked) = self.records.values().find(|s| s.state == "blocked") {
             self.status = Some(blocked.clone());
@@ -159,6 +160,9 @@ impl Terminal {
             })
             .or_else(|| identify_args(&self.argv))
             .map(str::to_owned);
+        if self.agent.as_deref() == Some("codex") {
+            self.extract_codex_id();
+        }
     }
 }
 

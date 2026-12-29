@@ -1,6 +1,10 @@
 // Generated from design/tokens.css by python3 scripts/spacing.py.
 pub const PICKER_WIDTH: f32 = 600.;
 pub const PICKER_HEIGHT: f32 = 576.;
+pub const PANE_GAP: f32 = 8.;
+pub const PANE_RADIUS: f32 = 16.;
+pub const PANE_MIN_WIDTH: f32 = 240.;
+pub const PANE_MIN_HEIGHT: f32 = 272.;
 pub const DETAIL_GAP: f32 = 4.;
 pub const CONTROL_GAP: f32 = 8.;
 pub const ITEM_GAP: f32 = 12.;
@@ -34,11 +38,12 @@ pub const BUBBLE_VERTICAL: f32 = 8.;
 pub const HIT: f32 = 32.;
 pub const ROW: f32 = 36.;
 pub const BAR: f32 = 52.;
-pub const COMPOSER_INSET: f32 = 12.;
-pub const COMPOSER_TEXT_INSET: f32 = 20.;
+pub const COMPOSER_INSET: f32 = 8.;
+pub const COMPOSER_TEXT_INSET: f32 = 16.;
 pub const COMPOSER_ROW_GAP: f32 = 12.;
-pub const COMPOSER_TOOL_GAP: f32 = 12.;
-pub const COMPOSER_RADIUS: f32 = 28.;
+pub const COMPOSER_TOOL_GAP: f32 = 8.;
+pub const COMPOSER_RADIUS: f32 = 12.;
+pub const COMPOSER_CONTROL_RADIUS: f32 = 8.;
 pub const COMPOSER_LINE: f32 = 24.;
 pub const COMPOSER_LIMIT: f32 = 144.;
 pub const SEND_FACE: f32 = 32.;

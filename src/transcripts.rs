@@ -201,7 +201,8 @@ impl Cursor {
         for (index, entry) in self.log.entries.iter().enumerate().rev().take(1024) {
             size += extra.get(&index).copied().unwrap_or_default();
             size += match entry {
-                Entry::User(text) | Entry::Reply(text) | Entry::Thinking(text) => text.len(),
+                Entry::User(message) | Entry::Reply(message) => message.text.len(),
+                Entry::Thinking(text) => text.len(),
                 Entry::Tool { command, output } => command.len() + output.len(),
                 Entry::File { path, diff } => path.len() + diff.len(),
             };
@@ -256,15 +257,20 @@ impl Cursor {
             }
             self.log = Log::default();
             for message in lineage.into_iter().rev() {
-                if let Ok(value) = serde_json::from_slice(message) {
-                    self.log.message(&value);
+                if let Ok(value) = serde_json::from_slice::<Value>(message) {
+                    let before = self.log.entries.len();
+                    self.log.message(&value["message"]);
+                    self.log.stamp(before, &value);
                 }
             }
         }
         let mut message = Vec::new();
         let dirty = record["type"] == "message" && {
-            message = serde_json::to_vec(&record["message"]).unwrap_or_default();
-            self.log.message(&record["message"])
+            message = serde_json::to_vec(record).unwrap_or_default();
+            let before = self.log.entries.len();
+            let changed = self.log.message(&record["message"]);
+            self.log.stamp(before, record);
+            changed
         };
         self.branch_bytes += id.len() + parent.unwrap_or_default().len() + message.len();
         self.branch
@@ -279,7 +285,49 @@ impl Cursor {
     }
 }
 
+fn message_time(value: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    if let Some(s) = value.as_str() {
+        return chrono::DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|at| at.to_utc());
+    }
+    let raw = value.as_i64()?;
+    if raw <= 0 {
+        return None;
+    }
+    if raw < 10_000_000_000 {
+        chrono::DateTime::from_timestamp(raw, 0)
+    } else {
+        chrono::DateTime::from_timestamp_millis(raw)
+    }
+}
+
 impl Log {
+    // Stamp only messages appended by this record, after branch changes and
+    // deduplication. Missing timestamps must not turn into the time of reload.
+    fn stamp(&mut self, before: usize, record: &Value) {
+        let mut messages = self.entries[before..]
+            .iter_mut()
+            .filter_map(|entry| match entry {
+                Entry::User(message) | Entry::Reply(message) => Some(message),
+                _ => None,
+            })
+            .peekable();
+        if messages.peek().is_none() {
+            return;
+        }
+        let Some(at) = message_time(&record["timestamp"])
+            .or_else(|| message_time(&record["message"]["timestamp"]))
+            .or_else(|| message_time(&record["payload"]["timestamp"]))
+        else {
+            return;
+        };
+        let time = at.with_timezone(&chrono::Local).format("%H:%M").to_string();
+        for message in messages {
+            message.time = Some(time.clone());
+        }
+    }
+
     fn claude(&mut self, record: &Value) -> bool {
         let uuid = record["uuid"].as_str().unwrap_or("");
         if self.completed.contains_key(uuid) || record["isCompactSummary"] == true {
@@ -291,6 +339,7 @@ impl Log {
             Some("omitted" | "hidden" | "redacted")
         );
         let dirty = self.message_blocks(&record["message"], visible);
+        self.stamp(before, record);
         if self.entries.len() > before && !uuid.is_empty() {
             self.completed.insert(uuid.into(), before);
         }

@@ -39,6 +39,36 @@ impl Layout {
             Self::Split { a, b, .. } => a.contains(id) || b.contains(id),
         }
     }
+    pub fn replace_pane(&mut self, target: u64, replacement: u64) -> bool {
+        match self {
+            Self::Pane(id) if *id == target => {
+                *id = replacement;
+                true
+            }
+            Self::Pane(_) => false,
+            Self::Split { a, b, .. } => {
+                a.replace_pane(target, replacement) || b.replace_pane(target, replacement)
+            }
+        }
+    }
+
+    /// Parallel splits add tracks. Rows sharing a column require only the
+    /// wider row's column count (and vice versa for vertical allocation).
+    pub fn tracks(&self, dimension: Axis) -> usize {
+        match self {
+            Self::Pane(_) => 1,
+            Self::Split { axis, a, b, .. } => {
+                let first = a.tracks(dimension);
+                let last = b.tracks(dimension);
+                if *axis == dimension {
+                    first + last
+                } else {
+                    first.max(last)
+                }
+            }
+        }
+    }
+
     pub fn split(&mut self, target: u64, new: u64, branch: u64, axis: Axis) -> bool {
         self.split_at(target, new, branch, axis, false)
     }

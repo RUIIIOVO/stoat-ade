@@ -30,8 +30,7 @@ fn preview(layout: &Layout, id: u64, area: Rect) -> Rect {
     }
 }
 
-// Show the final rebalanced pane, even when adding it collapses the rail
-// or restores a zoomed tab. Both menu and drag previews use this path.
+// Menu and drag previews share the scrollable grid used after a split.
 pub(super) fn slot(
     ui: &Ui,
     app: &App,
@@ -40,14 +39,28 @@ pub(super) fn slot(
     bounds: Rect,
     rail: f32,
 ) -> Option<Rect> {
-    if needs_stack(plan, bounds) {
+    if bounds.width() <= 760. {
         return None;
     }
-    let permanent = !app.state.collapsed && !needs_drawer(Some(plan), bounds, rail);
+    let permanent = !app.state.collapsed;
     let fraction = if permanent { 1. } else { 0. };
     let mut canvas = bounds;
     canvas.min.x += rail * fraction;
-    Some(preview(plan, id, split_stage(ui, canvas, fraction)).shrink(4.))
+    let viewport = split_stage(ui, canvas, fraction);
+    let size = grid_size(plan, viewport);
+    let offset = app
+        .workspace_ui
+        .pane_viewport
+        .zip(app.workspace_ui.pane_rects.first())
+        .map_or(egui::Vec2::ZERO, |(v, (_, first))| v.min - first.min)
+        .clamp(egui::Vec2::ZERO, size - viewport.size());
+    let area = Rect::from_min_size(viewport.min - offset, size);
+    let pane = preview(plan, id, area);
+    // The newly selected pane scrolls into view at either edge.
+    let shift = (viewport.min - pane.min).max(egui::Vec2::ZERO)
+        + (viewport.max - pane.max).min(egui::Vec2::ZERO);
+    let visible = pane.translate(shift).intersect(viewport).shrink(4.);
+    visible.is_positive().then_some(visible)
 }
 
 pub(super) fn show(ui: &Ui, app: &mut App, bounds: Rect, stage: Rect, rail: f32, c: &Palette) {

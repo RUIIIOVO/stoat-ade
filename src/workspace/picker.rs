@@ -42,7 +42,7 @@ fn action_icon(id: &str) -> &'static str {
         "new" => "square-pen",
         "settings" => "settings",
         "account" => "shield-check",
-        "shortcuts" => "keyboard",
+        "shortcuts" | "focusEditor" => "keyboard",
         "right" | "split" => "columns-2",
         "resize" => "sliders",
         "down" => "rows",
@@ -678,7 +678,7 @@ impl Picker {
                 );
             });
         if cancel || modal.should_close() {
-            app.focus = app.state.active;
+            app.focus = app.state.auto_focus_target();
             return true;
         }
         if let Some((id, anchor)) = self.menu {

@@ -113,6 +113,17 @@ const ACTIONS: &[Action] = &[
         Key::E,
     ),
     binding(
+        "focusEditor",
+        "聚焦输入框",
+        "Focus message input",
+        if cfg!(target_os = "macos") {
+            CMD
+        } else {
+            CTRL | SHIFT
+        },
+        Key::L,
+    ),
+    binding(
         "paneLeft",
         "聚焦左侧窗格",
         "Focus pane to the left",
@@ -175,7 +186,6 @@ const ACTIONS: &[Action] = &[
     unbound("pi", "新建 Pi 对话", "New Pi chat"),
     unbound("terminal", "新建终端", "New terminal"),
     unbound("focusTree", "聚焦侧栏", "Focus sidebar"),
-    unbound("focusEditor", "聚焦主区域", "Focus content"),
     unbound("nextPane", "下一个窗格", "Next pane"),
     binding("space", "新建工作空间", "New workspace", CMD, Key::N),
     binding("new", "新建标签页", "New tab", CMD, Key::T),
@@ -219,10 +229,12 @@ impl Settings {
     }
 
     fn binding(&self, action: &Action) -> Option<Chord> {
-        self.bindings
-            .get(action.id)
-            .copied()
-            .unwrap_or(action.default)
+        // An existing custom shortcut takes precedence over new defaults.
+        self.bindings.get(action.id).copied().unwrap_or_else(|| {
+            action
+                .default
+                .filter(|key| !self.bindings.values().any(|v| v.as_ref() == Some(key)))
+        })
     }
     fn set_binding(&mut self, action: &Action, key: Option<Chord>) {
         if action.default == key {

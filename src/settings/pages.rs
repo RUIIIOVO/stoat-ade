@@ -44,8 +44,14 @@ pub(super) fn general(ui: &mut Ui, s: &mut Settings) {
             "关闭运行中的任务前确认",
             "Confirm before closing running tasks",
         );
-        let rect = row(ui, label, false);
+        let rect = row(ui, label, true);
         toggle(ui, rect, "confirm", label, &mut s.confirm);
+        let label = s.t(
+            "选中会话时自动聚焦输入框",
+            "Focus input when selecting a conversation",
+        );
+        let rect = row(ui, label, false);
+        toggle(ui, rect, "auto-focus-input", label, &mut s.auto_focus_input);
     });
 }
 

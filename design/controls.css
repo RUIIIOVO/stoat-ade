@@ -464,6 +464,28 @@ html:lang(en) [data-page="hosts"] .options .btn {
   width: 16px;
   height: 16px;
 }
+[data-theme='dark'] .popover.choiceMenu {
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line), 0 4px 16px #0003;
+}
+.choiceMenu .choiceTitle {
+  display: flex;
+  align-items: center;
+  height: var(--s8);
+  padding-inline: var(--row-inset);
+  margin-bottom: var(--detail-gap);
+  color: var(--muted);
+  font-size: var(--caption);
+}
+.choiceMenu .opt {
+  gap: var(--control-gap);
+  border-radius: var(--composer-control-radius);
+}
+.choiceMenu .opt:has(.i-check) { color: var(--accent); }
+@media (min-width: 761px) {
+  .choiceMenu { width: 232px; }
+  .choiceMenu.effortMenu { width: 168px; }
+}
 .newTabMenu {
   width: min(240px, calc(var(--rail) - var(--s8)));
 }
@@ -554,12 +576,6 @@ html:lang(en) [data-page="hosts"] .options .btn {
   z-index: 3;
   background: color-mix(in srgb, var(--accent) 14%, transparent);
   border-radius: var(--radius-panel);
-}
-.preview.x {
-  inset: var(--s2) var(--s2) var(--s2) 50%;
-}
-.preview.y {
-  inset: 50% var(--s2) var(--s2) var(--s2);
 }
 .dialog {
   width: min(416px, 100%);

@@ -133,11 +133,7 @@ fn choose(app: &mut App, row: Row) {
         Row::Host(id) => toggle(&mut app.workspace_ui.folded_hosts, id),
         Row::Folder(id) => toggle(&mut app.workspace_ui.folded_spaces, id),
         Row::More(id, _) => toggle(&mut app.workspace_ui.expanded, id),
-        Row::Session(id) => {
-            app.workspace_ui.close_tree();
-            app.activate(id);
-            app.focus = Some(id);
-        }
+        Row::Session(id) => app.activate(id),
         Row::NewWorkspace => app.action("space"),
         Row::Current => {}
     }
@@ -411,7 +407,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, area: Rect, c: &Palette) {
             app.state.collapsed = true;
         }
         app.workspace_ui.close_tree();
-        app.focus = app.state.active;
+        app.focus = app.state.auto_focus_target();
         ui.ctx().request_repaint();
     }
     for (top, glyph, key, name) in [

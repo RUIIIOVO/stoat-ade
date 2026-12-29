@@ -62,12 +62,13 @@ function showMenu(rect, items, cls = '', point = null) {
   if (!phone.matches) {
     const w = panel.offsetWidth,
       h = panel.offsetHeight;
-    const gap = spacePx('--overlay-gap'), edge = spacePx('--edge-gap');
+    const gap = spacePx(panel.matches('.choiceMenu') ? '--menu-gap' : '--overlay-gap'), edge = spacePx('--edge-gap');
     const near = (position, extent, limit) =>
       position + extent + gap <= limit - edge ? position + gap : position - gap - extent;
     const x = point
       ? near(point.x, w, innerWidth)
-      : cls === 'newTabMenu' || rect.right > innerWidth - w || rect.left > innerWidth / 2
+      : (panel.matches('.choiceMenu') ? rect.left + w > innerWidth :
+          cls === 'newTabMenu' || rect.right > innerWidth - w || rect.left > innerWidth / 2)
         ? rect.right - w
         : rect.left;
     const below = innerHeight - edge - rect.bottom - gap;
@@ -136,7 +137,7 @@ function closePane(id) {
   const run = () => {
     removePane(id);
     if (last !== id && panes[last]) spaceOf(last).last = last;
-    render(active);
+    renderSelected(active);
   };
   const unfinished = p.status === 'running' || p.status === 'waiting';
   if ((unfinished && pref.confirm) || p.draft || p.command || p.files.length) {
@@ -216,8 +217,30 @@ function preview(el) {
   $('.preview')?.remove();
   if (phone.matches || !el) return;
   const [act, id, axis] = el.dataset.act.split(':');
-  if (act === 'split')
-    $('[data-pane="' + id + '"]')?.insertAdjacentHTML('beforeend', `<div class="preview ${axis}"></div>`);
+  if (act !== 'split') return;
+  const layout = $('.layout'), gap = spacePx('--pane-gap');
+  const node = replace(tabOf(id), id, { axis, ratio: 0.5, a: leaf(id), b: leaf('preview') });
+  const box = { left: 0, top: 0, width: Math.max(layout.clientWidth, minimum(node, 'x')),
+    height: Math.max(layout.clientHeight, minimum(node, 'y')) };
+  let n = node;
+  while (!n.id) {
+    const size = n.axis === 'x' ? 'width' : 'height';
+    const start = n.axis === 'x' ? 'left' : 'top';
+    const cut = Math.max(minimum(n.a, n.axis), Math.min(box[size] - gap - minimum(n.b, n.axis),
+      box[size] * splitFraction(n) - splitOffset(n)));
+    if (leaves(n.a).includes('preview')) {
+      box[size] = cut;
+      n = n.a;
+    } else {
+      box[start] += cut + gap;
+      box[size] -= cut + gap;
+      n = n.b;
+    }
+  }
+  const mark = document.createElement('div');
+  mark.className = 'preview';
+  for (const [key, value] of Object.entries(box)) mark.style[key] = value + 'px';
+  layout.append(mark);
 }
 function diff(p, i, j) {
   const f = p.messages[i].files[j];
@@ -240,7 +263,7 @@ function simulate(p, answer, outcome = 'done') {
   delete p.pending;
   p.sample = false;
   const index = p.messages.length;
-  const reply = { role: 'reply', body: '' };
+  const reply = { role: 'reply', timestamp: Date.now(), body: '' };
   p.messages.push(reply);
   streams.set(p, reply);
   redraw(p);
@@ -298,13 +321,13 @@ function send(p) {
   if (peer) peer.label = peerLabel(peer.peer);
   const files = p.files.filter((f) => !f.peer).map((f) => f.label);
   if (!p.messages.length && !p.renamed && body) p.title = Array.from(body).slice(0, 26).join('');
-  p.messages.push({ role: 'user', body, attached: p.files.map((f) => f.label).join(' · ') });
+  p.messages.push({ role: 'user', timestamp: Date.now(), body, attached: p.files.map((f) => f.label).join(' · ') });
   p.draft = '';
   p.files = [];
   if (peer) {
     const other = panes[peer.peer];
     other.receivedAt = Date.now();
-    other.messages.push({ role: 'user', body, attached: [peerLabel(p.id), ...files].join(' · ') });
+    other.messages.push({ role: 'user', timestamp: Date.now(), body, attached: [peerLabel(p.id), ...files].join(' · ') });
     if (other.status !== 'running' && !other.pending) other.status = 'waiting';
     simulate(p, t('已发送到 ', 'Sent to ') + peer.label);
     return;
@@ -521,7 +544,7 @@ function act(el) {
     case 'zoom':
       activate(id, true);
       zoom = zoom === id ? '' : id;
-      render(id);
+      renderSelected(id);
       break;
     case 'close':
       closePane(id);
@@ -536,7 +559,7 @@ function act(el) {
       markResultRead(id);
       p.mode = p.mode === 'gui' ? 'cli' : 'gui';
       activate(id, id === zoom);
-      render(id);
+      renderSelected(id);
       break;
     case 'diff':
       diff(p, value, extra);
@@ -558,7 +581,9 @@ function act(el) {
     case 'model':
       menu(
         el,
-        models[p.kind].map((m, i) => option('setModel:' + id + ':' + i, null, m, p.model === m)).join(''),
+        `<div class="choiceTitle">${t('模型', 'Model')}</div>` +
+          models[p.kind].map((m, i) => option('setModel:' + id + ':' + i, null, m, p.model === m)).join(''),
+        'choiceMenu',
       );
       break;
     case 'setModel':
@@ -568,9 +593,10 @@ function act(el) {
     case 'level':
       menu(
         el,
-        levels()
-          .map((m, i) => option('setLevel:' + id + ':' + i, null, m, i === p.level))
-          .join(''),
+        `<div class="choiceTitle">${t('推理强度', 'Reasoning')}</div>` +
+          levels().map((m, i) => op('setLevel:' + id + ':' + i,
+            effortMeter(i) + text(m) + (i === p.level ? `<span class="tail">${icon('check', 'small')}</span>` : ''), 'opt')).join(''),
+        'choiceMenu effortMenu',
       );
       break;
     case 'setLevel':
@@ -601,7 +627,7 @@ function act(el) {
       p.status = 'idle';
       streams.delete(p);
       p.sample = false;
-      p.messages.push({ role: 'reply', body: t('已停止', 'Stopped') });
+      p.messages.push({ role: 'reply', timestamp: Date.now(), body: t('已停止', 'Stopped') });
       redraw(p);
       break;
     case 'allow':
@@ -626,7 +652,7 @@ function attachFile(id) {
 function splitPane(id, axis, kind) {
   if (!hostOf(id).online) return;
   insertSplit(id, axis, kind);
-  render(active);
+  renderSelected(active);
   $('[data-active=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 function dispatch(action) {
@@ -670,7 +696,7 @@ function dispatch(action) {
   if (!hostOf(id).online && !['next', 'prev', 'close', 'zoom'].includes(action)) return;
   if (action === 'zoom' && currentIDs().length > 1 && !phone.matches) {
     zoom = zoom ? '' : id;
-    render(id);
+    renderSelected(id);
   }
   if (action === 'close') closePane(id);
   if (action === 'next' || action === 'prev') {
@@ -680,7 +706,7 @@ function dispatch(action) {
   }
   if (action === 'view' && p.kind !== 'terminal') {
     p.mode = p.mode === 'gui' ? 'cli' : 'gui';
-    render(id);
+    renderSelected(id);
   }
   if (action === 'right' || action === 'down') splitPane(id, action === 'right' ? 'x' : 'y');
 }
@@ -729,7 +755,7 @@ document.addEventListener(
       }
       if (zoom) {
         zoom = '';
-        render(active);
+        renderSelected(active);
         return;
       }
       if (panes[active]?.status === 'running') {
@@ -847,18 +873,15 @@ document.addEventListener(
     }
     if (ev.target.matches('.handle') && ev.key === 'Enter') {
       ev.preventDefault();
-      updateRatio(ev.target.parentElement, 0.5);
+      updateRatio(ev.target.parentElement, null);
       persist();
       return;
     }
     if (ev.target.matches('.handle') && ev.key.startsWith('Arrow')) {
       ev.preventDefault();
       const split = ev.target.parentElement;
-      updateRatio(
-        split,
-        parseFloat(split.style.getPropertyValue('--ratio')) / 100 +
-          (['ArrowUp', 'ArrowLeft'].includes(ev.key) ? -0.05 : 0.05),
-      );
+      const cut = split.classList.contains('x') ? ev.target.offsetLeft : ev.target.offsetTop;
+      updateRatio(split, cut + (['ArrowUp', 'ArrowLeft'].includes(ev.key) ? -16 : 16));
       persist();
     }
   },
@@ -872,6 +895,13 @@ document.addEventListener('click', (ev) => {
     return;
   }
   if (ev.target.matches('.layer')) {
+    if (!phone.matches && $('.choiceMenu')) {
+      const next = $$('.composeOptions .model').find((control) => {
+        const r = control.getBoundingClientRect();
+        return r.left <= ev.clientX && ev.clientX < r.right && r.top <= ev.clientY && ev.clientY < r.bottom;
+      });
+      if (next && next !== previousTrigger) return act(next);
+    }
     dismiss(true);
     return;
   }
@@ -934,8 +964,8 @@ function hover(ev) {
   if (!target || phone.matches || ev.pointerType === 'touch') return;
   if (target.matches('.composeOptions .model')) {
     const label = target.querySelector('.trim');
-    if (label.scrollWidth <= label.clientWidth && (!target.querySelector('.effortLabel') ||
-        target.querySelector('.effortLabel').offsetWidth)) return;
+    if (target.matches('[aria-expanded=true]') ||
+        (label.scrollWidth <= label.clientWidth && !target.querySelector('.effortMeter'))) return;
   }
   if (target.matches('.session .treeLabel')) {
     const title = target.querySelector('.trim');
@@ -972,17 +1002,35 @@ document.addEventListener('focusin', (ev) => {
   if (panel) focusOnly(panel.dataset.pane);
   if (ev.target.closest('.splitPicker')) preview(ev.target.closest('[data-act]'));
 });
-function updateRatio(el, ratio) {
+function updateRatio(el, cut) {
   const node = branchById(tabOf(active), el.dataset.branch);
   if (!node) return;
-  const length = node.axis === 'x' ? el.clientWidth : el.clientHeight;
-  const minA = minimum(node.a, node.axis) / length,
-    minB = minimum(node.b, node.axis) / length;
-  node.ratio = Math.min(1 - minB, Math.max(minA, ratio));
-  el.style.setProperty('--ratio', node.ratio * 100 + '%');
+  const length = (node.axis === 'x' ? el.clientWidth : el.clientHeight) - spacePx('--pane-gap');
+  const min = minimum(node.a, node.axis), max = length - minimum(node.b, node.axis);
+  if (cut !== null && min >= max) return;
+  node.manual = cut !== null;
+  node.ratio = node.manual ? Math.min(max, Math.max(min, cut)) / length : 0.5;
+  el.style.setProperty('--ratio', splitFraction(node) * 100 + '%');
+  el.style.setProperty('--offset', splitOffset(node) + 'px');
 }
+window.addEventListener('focus', () => {
+  if (!phone.matches && !settings && !drawer && !overlay.firstChild && active && shouldFocusInput(active)) {
+    focusEditor(active);
+  }
+});
+let focusOnClick;
+document.addEventListener('click', (ev) => {
+  const id = focusOnClick;
+  focusOnClick = null;
+  if (id && id === active && ev.detail === 1 && !ev.shiftKey && !overlay.firstChild &&
+      !getSelection().toString() && !ev.target.closest('button,input,textarea,summary,a')) {
+    focusEditor(id);
+  }
+});
 document.addEventListener('pointerdown', (ev) => {
   const panel = ev.target.closest('[data-pane]');
+  focusOnClick = ev.button === 0 && panel && panel.dataset.pane !== active &&
+    shouldFocusInput(panel.dataset.pane) ? panel.dataset.pane : null;
   if (panel) {
     if (panel.dataset.pane === active) markResultRead(active);
     else focusOnly(panel.dataset.pane);
@@ -1001,12 +1049,8 @@ document.addEventListener('pointerdown', (ev) => {
 document.addEventListener('pointermove', (ev) => {
   if (!drag) return;
   const rect = drag.getBoundingClientRect();
-  updateRatio(
-    drag,
-    drag.classList.contains('x')
-      ? (ev.clientX - rect.left) / rect.width
-      : (ev.clientY - rect.top) / rect.height,
-  );
+  const distance = drag.classList.contains('x') ? ev.clientX - rect.left : ev.clientY - rect.top;
+  updateRatio(drag, distance - spacePx('--pane-gap') / 2);
 });
 function endDrag() {
   if (drag) {
@@ -1018,24 +1062,19 @@ function endDrag() {
 document.addEventListener('pointerup', endDrag);
 document.addEventListener('pointercancel', endDrag);
 document.addEventListener('dblclick', (ev) => {
-  if (ev.target.matches('.handle')) updateRatio(ev.target.parentElement, 0.5);
+  if (ev.target.matches('.handle')) {
+    updateRatio(ev.target.parentElement, null);
+    persist();
+  }
 });
 window.addEventListener('resize', () => {
   hideTip();
   if ($('.popover')) dismiss();
-  const desk = $('.desk');
-  if (desk && desk.classList.contains('overlayRail') !== isOverlayRail()) {
-    drawer = false;
-    render();
-  }
+  $('.layout [data-active=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 });
 phone.onchange = () => {
   drawer = false;
   zoom = '';
-  render();
-};
-narrow.onchange = () => {
-  drawer = false;
   render();
 };
 dark.onchange = theme;
@@ -1045,7 +1084,7 @@ function scene() {
     id = args.get('scene');
   if (!id) {
     render();
-    if (!phone.matches && active) focusEditor(active);
+    if (!phone.matches && active && shouldFocusInput(active)) focusEditor(active);
     return;
   }
   if (args.get('theme')) pref.theme = args.get('theme');
@@ -1072,8 +1111,8 @@ function scene() {
     const p = makePane(s, 'pi', '同步项目依赖');
     p.status = 'error';
     p.messages = [
-      { role: 'user', body: '同步一下项目依赖。' },
-      { role: 'reply', body: '请求超时，未能同步依赖。请检查网络后重试。' },
+      { role: 'user', timestamp: Date.now(), body: '同步一下项目依赖。' },
+      { role: 'reply', timestamp: Date.now(), body: '请求超时，未能同步依赖。请检查网络后重试。' },
     ];
     s.tabs.push(leaf(p.id));
     activate(p.id);
@@ -1084,8 +1123,8 @@ function scene() {
     const p = makePane(s, 'pi', '整理命令行参数');
     p.status = 'done';
     p.messages = [
-      { role: 'user', body: '列出启动参数，按用途分组。' },
-      { role: 'reply', body: '已按工作目录、模型选择和会话恢复分组。每组都附了一个使用示例。' },
+      { role: 'user', timestamp: Date.now(), body: '列出启动参数，按用途分组。' },
+      { role: 'reply', timestamp: Date.now(), body: '已按工作目录、模型选择和会话恢复分组。每组都附了一个使用示例。' },
     ];
     s.tabs.push(leaf(p.id));
     activate(p.id);

@@ -178,6 +178,7 @@ function phoneBar(p) {
 }
 function message(m, i, p) {
   const mid = p.id + ':' + i;
+  const time = m.timestamp ? new Date(m.timestamp).toTimeString().slice(0, 5) : '';
   const trace = m.trace
     ? `<details class="trace"><summary>${icon('terminal')}<code>${e(m.trace)}</code>${icon('chevron-right', 'small')}</summary><pre>${e(m.output || (p.kind === 'codex' && p.id === 'a' && panes.z?.history[1]?.out) || m.body)}</pre></details>`
     : '';
@@ -188,7 +189,10 @@ function message(m, i, p) {
     ? `<div class="attachment">${icon('paperclip')}${text(m.attached)}</div>`
     : '';
   return `<article class="msg ${m.role}">${trace}${attached}<div class="prose">${e(m.body)}</div>${files}
-    ${ib('copy:' + mid, 'copy', m.role === 'user' ? t('复制消息', 'Copy message') : t('复制回复', 'Copy response'), 'copy')}
+    <span class="messageActions">
+      ${ib('copy:' + mid, 'copy', m.role === 'user' ? t('复制消息', 'Copy message') : t('复制回复', 'Copy response'), 'copy')}
+      ${time ? '<time>' + time + '</time>' : ''}
+    </span>
   </article>`;
 }
 function approval(p) {
@@ -202,13 +206,18 @@ function canSend(p) {
   if (peer && (!panes[peer] || panes[peer].kind === 'terminal' || !hostOf(peer).online)) return false;
   return !p.pending && (!!p.draft.trim() || p.files.some((f) => !f.peer));
 }
+function effortMeter(level) {
+  const bars = [4, 7, 10, 13].map((height, i) =>
+    `<rect x="${1 + i * 4}" y="${14 - height}" width="2" height="${height}" rx="1" opacity="${i <= level ? 1 : 0.24}"/>`);
+  return `<svg class="effortMeter" aria-hidden="true" viewBox="0 0 16 16" fill="currentColor">${bars.join('')}</svg>`;
+}
 function composer(p) {
   const id = p.id, peer = p.files.find((f) => f.peer);
   const files = p.files.map((f, i) => f.peer ? '' :
     op('detach:' + id + ':' + i, icon('paperclip') + text(f.label) + icon('x', 'small'), 'attachment',
       t('移除 ', 'Remove ') + f.label)).join('');
   const [target, context] = peer ? peerInfo(peer.peer, peer.label) : [];
-  return `<div class="inputArea"><div class="composer">
+  return `<div class="inputArea"><div class="composer${peer ? ' addressed' : ''}">
     ${peer ? `<div class="recipient">
       ${op('peers:' + id, icon('at-sign') +
         `<span class="recipientText">${text(target)}<small class="trim">${e(context)}</small></span>` +
@@ -222,8 +231,7 @@ function composer(p) {
       ${ib('attach:' + id, 'plus', t('附件与智能体', 'Attach or mention'))}
       ${peer ? '' : `<div class="composeOptions">
         ${op('model:' + id, text(p.model) + icon('chevron-down', 'small'), 'model', t('模型', 'Model') + ' · ' + p.model)}
-        ${op('level:' + id, '<span class="effortLabel">' + t('推理', 'Reasoning') + '</span>' +
-          text(levels()[p.level]) + icon('chevron-down', 'small'), 'model', t('推理强度', 'Reasoning effort') + ' · ' + levels()[p.level])}
+        ${op('level:' + id, effortMeter(p.level) + text(levels()[p.level]) + icon('chevron-down', 'small'), 'model', t('推理强度', 'Reasoning effort') + ' · ' + levels()[p.level])}
       </div>`}
       ${p.status === 'running' ? ib('stop:' + id, 'stop', t('停止', 'Stop'), 'end send') : ib('send:' + id, 'arrow-up', t('发送', 'Send'), 'end send', canSend(p) ? '' : 'disabled')}
     </div>
@@ -271,29 +279,35 @@ function pane(id, first) {
     ${!h.online ? empty : p.mode === 'gui' ? chatBody(p) : shellBody(p)}
   </section>`;
 }
+function tracks(n, axis) {
+  if (n.id) return 1;
+  const a = tracks(n.a, axis), b = tracks(n.b, axis);
+  return n.axis === axis ? a + b : Math.max(a, b);
+}
 function minimum(n, axis) {
-  if (n.id) return axis === 'x' ? 288 : 272;
-  const a = minimum(n.a, axis),
-    b = minimum(n.b, axis);
-  return n.axis === axis ? a + b + spacePx('--pane-gap') : Math.max(a, b);
+  const min = spacePx(axis === 'x' ? '--pane-min-width' : '--pane-min-height');
+  const count = tracks(n, axis);
+  return min * count + (count - 1) * spacePx('--pane-gap');
+}
+function splitFraction(n) {
+  if (n.manual || n.ratio !== 0.5) return n.ratio;
+  const a = tracks(n.a, n.axis);
+  return a / (a + tracks(n.b, n.axis));
+}
+function splitOffset(n) {
+  const ratio = splitFraction(n);
+  return spacePx('--pane-gap') * (n.manual || n.ratio !== 0.5 ? ratio : 1 - ratio);
 }
 function layoutTree(n, first = true) {
   if (n.id) return pane(n.id, first);
-  const style = `--ratio:${n.ratio * 100}%;--minA:${minimum(n.a, n.axis)}px;--minB:${minimum(n.b, n.axis)}px;min-width:${minimum(n, 'x')}px;min-height:${minimum(n, 'y')}px`;
+  const style = `--ratio:${splitFraction(n) * 100}%;--offset:${splitOffset(n)}px;--minA:${minimum(n.a, n.axis)}px;--minB:${minimum(n.b, n.axis)}px;min-width:${minimum(n, 'x')}px;min-height:${minimum(n, 'y')}px`;
   return `<div class="split ${n.axis}" data-branch="${n.uid}" style="${style}">
     ${layoutTree(n.a, first)}${layoutTree(n.b, false)}
     <div role="separator" aria-label="${t('拖动调整大小', 'Resize panes')}" aria-orientation="${n.axis === 'x' ? 'vertical' : 'horizontal'}" tabindex="0" class="handle"></div>
   </div>`;
 }
-// 分屏过窄时临时改用覆盖式侧栏，保留手动收起的偏好。
 function isOverlayRail() {
-  if (narrow.matches || (drawer && collapsed)) return true;
-  if (!active || zoom) return false;
-  const tree = tabOf(active);
-  const preferred = (n) => n.id ? 384 : n.axis === 'x'
-    ? preferred(n.a) + spacePx('--pane-gap') + preferred(n.b)
-    : Math.max(preferred(n.a), preferred(n.b));
-  return innerWidth < preferred(tree) + spacePx('--rail') + spacePx('--pane-gap');
+  return phone.matches || (drawer && collapsed);
 }
 function desktop() {
   const tree = active ? (phone.matches || zoom ? leaf(zoom || active) : tabOf(active)) : null;
@@ -304,6 +318,12 @@ function desktop() {
   return `<div class="desk ${hidden ? 'noRail' : ''} ${overlayRail ? 'overlayRail' : ''}">${!hidden ? sidebar() : ''}
    ${modal ? '<div class="shade" data-act="toggle"></div>' : ''}
    <main class="stage" ${modal ? 'inert' : ''}>${phone.matches ? phoneBar(panes[active]) : ''}<div class="layout">${tree ? layoutTree(tree) : idle}</div></main></div>`;
+}
+function shouldFocusInput(id) {
+  return pref.autoFocusInput || panes[id]?.mode !== 'gui';
+}
+function renderSelected(id) {
+  render(shouldFocusInput(id) ? id : null);
 }
 function focusEditor(id) {
   const blocking = $('[data-pane="' + id + '"] :is(.approval button, .empty button)');
@@ -360,12 +380,13 @@ function render(focus = '') {
     focusEditor(focus);
     $('.session.selected')?.scrollIntoView({ block: 'nearest' });
   } else if (leavingSettings) {
-    if (!restoreFocus(settingsOrigin)) focusCurrent();
+    if (shouldFocusInput(active) && !restoreFocus(settingsOrigin)) focusCurrent();
     settingsOrigin = null;
   } else if (settings) {
     if (!restoreFocus(where)) ($('.settingLink.selected') || $('.settingLink') ||
       $('.settingsInner header button'))?.focus({ preventScroll: true });
-  } else if (where && !drawer) restoreFocus(where);
+  } else if (focus !== null && where && !drawer) restoreFocus(where);
+  $('.layout [data-active=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   persist();
 }
 function focusOnly(id) {

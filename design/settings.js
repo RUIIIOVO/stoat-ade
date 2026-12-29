@@ -87,7 +87,11 @@ function preferences() {
             setting(
               t('关闭运行中的任务前确认', 'Confirm before closing running tasks'),
               toggle('confirm', t('关闭前确认', 'Confirm close')),
-            ),
+            ) +
+            (phone.matches ? '' : setting(
+              t('选中会话时自动聚焦输入框', 'Focus input when selecting a conversation'),
+              toggle('autoFocusInput', t('选中会话时自动聚焦输入框', 'Focus input when selecting a conversation')),
+            )),
         )
       );
     case 'appearance':

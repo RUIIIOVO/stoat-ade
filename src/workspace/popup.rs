@@ -624,7 +624,7 @@ impl Menu {
         }
         if modal.should_close() {
             if !app.workspace_ui.sidebar_open() {
-                app.focus = app.state.active;
+                app.focus = app.state.auto_focus_target();
             }
             return true;
         }
@@ -859,7 +859,7 @@ impl Dialog {
                 self.form(ui, app, c, false)
             });
         if modal.should_close() {
-            app.focus = app.state.active;
+            app.focus = app.state.auto_focus_target();
             return true;
         }
         let submit = modal.inner;
@@ -882,7 +882,7 @@ impl Dialog {
             }
         }
         app.workspace_ui.close_tree();
-        app.focus = app.state.active;
+        app.focus = app.state.auto_focus_target();
     }
 }
 

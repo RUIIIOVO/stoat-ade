@@ -13,6 +13,7 @@ mod sessions;
 mod wire;
 
 pub use model::{Foreground, Machine, Snapshot, Status, Terminal};
+pub use sessions::CodexResume;
 pub use wire::Attachment;
 
 use serde::de::DeserializeOwned;
@@ -115,7 +116,7 @@ impl Client {
         cols: u16,
         rows: u16,
     ) -> Result<Terminal, String> {
-        self.run_pane(on, cwd, agent, (cols, rows), None)
+        self.run_pane(on, cwd, agent, (cols, rows), None, None)
     }
 
     /// Keep the relationship in the same terminal.run request as creation.
@@ -138,7 +139,31 @@ impl Client {
             .map(|fg| fg.cwd.as_str())
             .filter(|cwd| !cwd.is_empty())
             .unwrap_or(&source.cwd);
-        self.run_pane(host, Some(cwd), agent, (cols, rows), Some((source, axis)))
+        self.run_pane(
+            host,
+            Some(cwd),
+            agent,
+            (cols, rows),
+            Some((source, axis)),
+            None,
+        )
+    }
+
+    /// An interactive resume has already moved the running CLI to the
+    /// selected thread. Only the original pane needs a new process.
+    pub fn reopen_codex(
+        &self,
+        cwd: &str,
+        previous: Option<&str>,
+        size: (u16, u16),
+    ) -> Result<Terminal, String> {
+        if !std::path::Path::new(cwd).is_absolute() || !std::path::Path::new(cwd).is_dir() {
+            return Err("Original workspace directory is unavailable".into());
+        }
+        // An empty, never-submitted Codex session has no rollout to resume.
+        let previous =
+            previous.filter(|id| id.len() == 36 && sessions::recorded_thread(id).is_some());
+        self.run_pane(None, Some(cwd), Some("codex"), size, None, previous)
     }
 
     fn run_pane(
@@ -148,6 +173,7 @@ impl Client {
         agent: Option<&str>,
         size: (u16, u16),
         split: Option<(&Terminal, &str)>,
+        resume: Option<&str>,
     ) -> Result<Terminal, String> {
         let (cols, rows) = size;
         let mut argv = match agent {
@@ -173,6 +199,10 @@ impl Client {
             if on.is_none() {
                 sessions::identify_launch(name, &mut argv, cwd, &mut launch_labels);
             }
+        }
+        if let Some(id) = resume {
+            argv.extend(["resume".to_owned(), id.to_owned()]);
+            launch_labels["stoat-thread"] = json!(id);
         }
         if let Some((source, axis)) = split {
             let live = self.list()?.terminals.into_iter().any(|t| {

@@ -14,7 +14,7 @@ use egui::{
 };
 use std::collections::{HashMap, HashSet};
 
-const GAP: f32 = sp::CONTROL_GAP;
+const GAP: f32 = sp::PANE_GAP;
 const BAR: f32 = sp::BAR;
 const ROW: f32 = sp::ROW;
 const KINDS: [Kind; 4] = [Kind::Codex, Kind::Claude, Kind::Pi, Kind::Terminal];
@@ -81,11 +81,19 @@ pub struct WorkspaceUi {
     // drag payload. The terminal must not see a release it never started.
     pub(crate) session_pointer: bool,
     pane_rects: Vec<(u64, Rect)>,
+    pane_viewport: Option<Rect>,
+    last_view: Option<(u64, egui::Vec2, egui::Vec2)>,
+    focus_on_click: Option<u64>,
     split_buttons: HashMap<u64, Rect>,
     resize: Option<u64>,
 }
 
 impl WorkspaceUi {
+    pub(crate) fn reveal_active(&mut self) {
+        // After a resume, the same live pane may now be in another folder.
+        self.previous = None;
+    }
+
     /// Use the same order as the phone. Inserting a split before an existing
     /// pane must not transfer that pane's number to the new session.
     fn index_titles(&mut self, state: &crate::app::State) {
@@ -367,25 +375,16 @@ fn mark(ui: &Ui, center: Pos2, status: Status, read: bool, c: &Palette) {
     ui.painter().circle_filled(center, 4., color);
 }
 
-fn minimum(node: &Layout, axis: Axis, preferred: bool) -> f32 {
-    match node {
-        Layout::Pane(_) => match axis {
-            Axis::X if preferred => 384.,
-            Axis::X => 288.,
-            Axis::Y => 272.,
-        },
-        Layout::Split {
-            axis: split, a, b, ..
-        } => {
-            let x = minimum(a, axis, preferred);
-            let y = minimum(b, axis, preferred);
-            if *split == axis {
-                x + GAP + y
-            } else {
-                x.max(y)
-            }
-        }
-    }
+fn minimum(node: &Layout, axis: Axis) -> f32 {
+    let min = match axis {
+        Axis::X => sp::PANE_MIN_WIDTH,
+        Axis::Y => sp::PANE_MIN_HEIGHT,
+    };
+    node.tracks(axis) as f32 * (min + GAP) - GAP
+}
+
+fn grid_size(layout: &Layout, viewport: Rect) -> egui::Vec2 {
+    vec2(minimum(layout, Axis::X), minimum(layout, Axis::Y)).max(viewport.size())
 }
 
 fn slide(ctx: &Context, id: &'static str, open: bool) -> f32 {
@@ -416,9 +415,9 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     ui.painter().rect_filled(bounds, 0, c.panel);
     let rail = if bounds.width() <= 1160. { 244. } else { 268. };
     let mut layout = app.layout();
-    // Present one pane when the full grid cannot fit. Leave the layout tree
-    // and its split ratios untouched so expanding the window restores them.
-    app.workspace_ui.stacked = layout.as_ref().is_some_and(|l| needs_stack(l, bounds));
+    // Opening a tab or splitting a pane never changes sidebar visibility.
+    let narrow = bounds.width() <= 760.;
+    app.workspace_ui.stacked = narrow && matches!(layout, Some(Layout::Split { .. }));
     if app.workspace_ui.stacked {
         layout = app.state.active.map(Layout::Pane);
     }
@@ -432,7 +431,6 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     {
         app.workspace_ui.resize = None;
     }
-    let narrow = app.workspace_ui.stacked || needs_drawer(layout.as_ref(), bounds, rail);
     let permanent = !narrow && !app.state.collapsed;
     app.workspace_ui.narrow = narrow;
     if permanent {
@@ -451,6 +449,9 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         let area = rect(stage.left() - rail, bounds.top(), rail, stage.height());
         sliding_sidebar(ui, app, area, fraction, permanent, &c);
     }
+    if ui.input(|i| i.pointer.primary_pressed() || !i.focused) {
+        app.workspace_ui.focus_on_click = None;
+    }
     app.workspace_ui.pane_rects.clear();
     app.workspace_ui.split_buttons.clear();
     if app.workspace_ui.tree_focused()
@@ -467,20 +468,33 @@ pub fn show(ui: &mut Ui, app: &mut App) {
             stage = split_stage(ui, stage, fraction);
         }
         let mut body = within(ui, stage, "panes");
-        let w = minimum(&layout, Axis::X, false).max(stage.width());
-        let h = minimum(&layout, Axis::Y, false).max(stage.height());
+        app.workspace_ui.pane_viewport = Some(stage);
+        let size = grid_size(&layout, stage);
+        let view = app.state.active.map(|id| (id, stage.size(), size));
+        let reveal_active = app.workspace_ui.last_view != view;
+        app.workspace_ui.last_view = view;
         ScrollArea::both()
             .id_salt("workspace-panes")
             .auto_shrink([false, false])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .animated(false)
             .scroll_source(egui::scroll_area::ScrollSource {
                 drag: false,
                 ..Default::default()
             })
             .show(&mut body, |ui| {
-                let area = Rect::from_min_size(ui.cursor().min, vec2(w, h));
+                let area = Rect::from_min_size(ui.cursor().min, size);
                 ui.allocate_rect(area, Sense::hover());
                 split(ui, app, &layout, area, 1. - fraction, multi, &c);
+                if reveal_active
+                    && size != stage.size()
+                    && let Some((_, active)) = app
+                        .workspace_ui
+                        .pane_rects
+                        .iter()
+                        .find(|(id, _)| Some(*id) == app.state.active)
+                {
+                    ui.scroll_to_rect(*active, None);
+                }
             });
     } else {
         ui.painter().rect_filled(stage, 0, c.canvas);
@@ -522,7 +536,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 });
             if modal.should_close() {
                 app.workspace_ui.close_tree();
-                app.focus = app.state.active;
+                app.focus = app.state.auto_focus_target();
                 ui.ctx().request_repaint();
             }
         } else if !permanent {
@@ -538,6 +552,24 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     }
     popup::show(ui, app, bounds, rail, &c);
     picker::show(ui.ctx(), app, &c);
+    // A pane activates on press, but egui drops editor focus on release.
+    // Restore it only for a single click, never for a text selection or menu.
+    if ui.input(|i| i.pointer.primary_released())
+        && let Some(id) = app.workspace_ui.focus_on_click.take()
+        && app.state.auto_focus_target() == Some(id)
+        && !app.blocked()
+        && !egui::Popup::is_any_open(ui.ctx())
+        && ui.input(|i| {
+            let primary = egui::PointerButton::Primary;
+            i.pointer.primary_clicked()
+                && !i.pointer.button_double_clicked(primary)
+                && !i.pointer.button_triple_clicked(primary)
+                && !i.modifiers.shift
+        })
+    {
+        app.focus = Some(id);
+        ui.ctx().request_repaint();
+    }
 }
 
 fn unfold(ui: &mut Ui, app: &mut App, area: Rect, reveal: f32, c: &Palette) {
@@ -579,18 +611,6 @@ fn split_stage(ui: &Ui, area: Rect, rail_fraction: f32) -> Rect {
     stage
 }
 
-fn needs_stack(layout: &Layout, bounds: Rect) -> bool {
-    matches!(layout, Layout::Split { .. })
-        && (bounds.width() <= 760.
-            || minimum(layout, Axis::X, false) > bounds.width() - 2. * GAP
-            || minimum(layout, Axis::Y, false) > bounds.height() - 2. * GAP)
-}
-
-fn needs_drawer(layout: Option<&Layout>, bounds: Rect, rail: f32) -> bool {
-    bounds.width() <= 960.
-        || layout.is_some_and(|l| minimum(l, Axis::X, true) + rail + GAP > bounds.width())
-}
-
 // Rendering and the drag preview must agree on minimum sizes and dividers.
 struct Division {
     first: Rect,
@@ -604,8 +624,8 @@ struct Division {
 fn divide(area: Rect, axis: Axis, ratio: f32, a: &Layout, b: &Layout) -> Division {
     let x = axis == Axis::X;
     let length = if x { area.width() } else { area.height() } - GAP;
-    let min = minimum(a, axis, false);
-    let max = (length - minimum(b, axis, false)).max(min);
+    let min = minimum(a, axis);
+    let max = (length - minimum(b, axis)).max(min);
     let span = length + 2. * GAP;
     let cut = (span * ratio - GAP).round().clamp(min, max);
     let mut first = area;
@@ -696,7 +716,7 @@ fn split(
                     }
                     if matches!(key, Key::Enter | Key::Escape) {
                         app.workspace_ui.resize = None;
-                        app.focus = app.state.active;
+                        app.focus = app.state.auto_focus_target();
                     } else {
                         let step = if matches!(key, Key::ArrowLeft | Key::ArrowUp) {
                             -16.
@@ -793,9 +813,9 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, reveal: f32, multi: boo
     let mut body = area;
     body.min.y += BAR;
     let painter = ui.painter();
-    let radius = if multi { 16 } else { 0 };
+    let radius = if multi { sp::PANE_RADIUS as u8 } else { 0 };
     painter.rect_filled(area, radius, c.canvas);
-    if multi {
+    let emphasis = if multi {
         let emphasis = ui.ctx().animate_bool_with_time_and_easing(
             Id::new(("pane-emphasis", id)),
             active,
@@ -804,14 +824,19 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, reveal: f32, multi: boo
         );
         let foreground = ui.input(|i| i.focused) && !app.workspace_ui.sidebar_open();
         let strength = emphasis * if foreground { 1. } else { 0.4 };
-        let border = c.line.lerp_to_gamma(c.accent, 0.62 * strength);
+        let border = c.line.lerp_to_gamma(c.accent, 0.40 * strength);
         painter.rect_stroke(
             area,
             radius,
             (1. + 0.5 * strength, border),
             StrokeKind::Inside,
         );
-    }
+        emphasis
+    } else {
+        1.
+    };
+    let title_color = c.muted.lerp_to_gamma(c.ink, emphasis);
+    let context_color = if multi { title_color } else { c.muted };
     unfold(ui, app, area, reveal, c);
     let painter = ui.painter();
     let mut right = area.right() - inset;
@@ -981,7 +1006,7 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, reveal: f32, multi: boo
         button.left_center() + vec2(pad + sp::TREE_ICON / 2., 0.),
         kind.icon(),
         sp::TREE_ICON,
-        !multi && active,
+        active,
     );
     let start = button.left() + pad + sp::TREE_ICON + sp::CONTROL_GAP;
     let available = w - fixed;
@@ -997,7 +1022,7 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, reveal: f32, multi: boo
             ),
             name,
             title_size,
-            c.ink,
+            title_color,
         )
         .1;
         if subtitle {
@@ -1006,7 +1031,7 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, reveal: f32, multi: boo
                 rect(start, mid + 2., available, 16.),
                 host_name,
                 12.,
-                c.muted,
+                context_color,
             )
             .1;
         }
@@ -1022,7 +1047,7 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, reveal: f32, multi: boo
     let subtitle_width = right - subtitle_left - sp::CONTROL_GAP;
     if !context.is_empty() && !compact && subtitle_width >= sp::GROUP_GAP {
         let slot = rect(subtitle_left, mid - 10., subtitle_width, 20.);
-        if draw_label(painter, slot, &context, 14., c.muted).1 {
+        if draw_label(painter, slot, &context, 14., context_color).1 {
             ui.interact(
                 slot,
                 ui.make_persistent_id(("pane-subtitle", id)),
@@ -1089,6 +1114,9 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, reveal: f32, multi: boo
             mark_read(app, id);
         }
         app.workspace_ui.close_tree();
+        if !native && online && app.focus == Some(id) {
+            app.workspace_ui.focus_on_click = Some(id);
+        }
     }
     let mut content = within(ui, body, "body");
     if online {
@@ -1142,6 +1170,7 @@ mod tests {
                 address: format!("t{id}"),
                 launch_id: None,
                 created_ms,
+                codex_thread: None,
                 cwd: "/work".into(),
                 title: "shell".into(),
                 kind: Kind::Terminal,

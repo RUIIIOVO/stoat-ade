@@ -42,10 +42,17 @@ fn bubbles_fit_short_prompts_and_keep_multiline_leading() {
     frame(&ctx, vec![], |ui| {
         let c = palette(&ctx);
         let right = ui.available_rect_before_wrap().right();
-        let short = user(ui, "say hi", 16., c, &mut Blocks::default(), "Copy message");
+        let short = user(
+            ui,
+            &"say hi".into(),
+            16.,
+            c,
+            &mut Blocks::default(),
+            "Copy message",
+        );
         let long = user(
             ui,
-            &"some long words ".repeat(16),
+            &"some long words ".repeat(16).as_str().into(),
             16.,
             c,
             &mut Blocks::default(),
@@ -67,7 +74,13 @@ fn rich_reply_lays_out_heading_table_nested_list_and_fenced_code() {
     let prefs = Settings::default();
     let text = "## 进度\n\n**已完成** `build`\n\n- 外层\n  - 内层\n\n|任务|状态|\n|---|---|\n|打包|完成|\n\n```rust\nlet x = 42;\n```";
     let output = frame(&ctx, vec![], |ui| {
-        reply(ui, text, &prefs, palette(&ctx), &mut Blocks::default())
+        reply(
+            ui,
+            &text.into(),
+            &prefs,
+            palette(&ctx),
+            &mut Blocks::default(),
+        )
     });
     let label = |s: &str| {
         labels(&output)
@@ -102,7 +115,7 @@ fn wrapped_link_clicks_only_open_web_urls_and_file_paths_copy() {
         )));
         reply(
             ui,
-            "[多行链接 test test test test test](https://example.org/a)\n\n[文件](src/a.rs)\n\n[禁用](javascript:void)\n\nhttps://example.org/",
+            &"[多行链接 test test test test test](https://example.org/a)\n\n[文件](src/a.rs)\n\n[禁用](javascript:void)\n\nhttps://example.org/".into(),
             &prefs,
             palette(&ctx),
             &mut Blocks::default(),
@@ -186,7 +199,15 @@ fn code_copy_keeps_indentation_and_reply_copy_keeps_markdown() {
     let ctx = Context::default();
     let prefs = Settings::default();
     let text = "Here is the code.\n\n```python\nif True:\n    print('ok')\n```";
-    let draw = |ui: &mut Ui| reply(ui, text, &prefs, palette(&ctx), &mut Blocks::default());
+    let draw = |ui: &mut Ui| {
+        reply(
+            ui,
+            &text.into(),
+            &prefs,
+            palette(&ctx),
+            &mut Blocks::default(),
+        )
+    };
     let out = frame(&ctx, vec![], draw);
     let controls: Vec<_> = out
         .shapes
@@ -207,4 +228,104 @@ fn code_copy_keeps_indentation_and_reply_copy_keeps_markdown() {
             [OutputCommand::CopyText(wanted.to_owned())]
         );
     }
+}
+
+#[test]
+fn multilingual_message_selection_round_trip() {
+    let ctx = Context::default();
+    crate::visual::install(&ctx);
+    let prefs = Settings::default();
+    for &(lang, sample) in crate::visual::languages::SAMPLES {
+        for sent in [true, false] {
+            let mut selection = Selection::default();
+            let bounds = std::cell::Cell::new(Rect::NOTHING);
+            let mut draw = |ui: &mut Ui| {
+                let viewport = ui.available_rect_before_wrap();
+                let mut blocks = Blocks::default();
+                let c = palette(&ctx);
+                if sent {
+                    user(ui, &sample.into(), 16., c, &mut blocks, "Copy message");
+                } else {
+                    reply(ui, &sample.into(), &prefs, c, &mut blocks);
+                }
+                bounds.set(blocks.text_bounds());
+                blocks.finish(ui, &mut selection, viewport, Id::new("draft"), true);
+            };
+            frame(&ctx, vec![], &mut draw);
+            let rect = bounds.get();
+            let from = rect.left_center() + vec2(0.1, 0.);
+            let to = rect.right_center() + vec2(2., 0.);
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(
+                &ctx,
+                vec![Event::PointerMoved(from), button(from, true)],
+                &mut draw,
+            );
+            frame(&ctx, vec![Event::PointerMoved(to)], &mut draw);
+            frame(&ctx, vec![button(to, false)], &mut draw);
+            let copied = frame(&ctx, vec![Event::Copy], &mut draw);
+            assert_eq!(
+                copied.platform_output.commands,
+                [OutputCommand::CopyText(sample.into())],
+                "{lang}: sent={sent}"
+            );
+        }
+    }
+}
+
+#[test]
+fn multilingual_korean_drag_past_viewport() {
+    let ctx = Context::default();
+    crate::visual::install(&ctx);
+    let text = "한글 355명, 中文 325人. Python API.\n두 번째 줄도 선택합니다.\n".repeat(8);
+    let sample = text.trim_end();
+    let viewport = Rect::from_min_size(Pos2::new(20., 40.), vec2(360., 120.));
+    let mut selection = Selection::default();
+    let mut draw = |ui: &mut Ui| {
+        let mut child = ui.new_child(UiBuilder::new().max_rect(viewport));
+        child.set_clip_rect(viewport);
+        ScrollArea::vertical()
+            .animated(false)
+            .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(&mut child, |ui| {
+                let mut blocks = Blocks::default();
+                user(ui, &sample.into(), 16., palette(&ctx), &mut blocks, "Copy");
+                ui.add_space(32.);
+                blocks.finish(ui, &mut selection, viewport, Id::new("draft"), true);
+            });
+    };
+    let output = frame(&ctx, vec![], &mut draw);
+    let start = labels(&output)
+        .find(|s| s.galley.text() == sample)
+        .unwrap()
+        .pos
+        + vec2(0.2, 8.);
+    let end = viewport.right_bottom() + vec2(0., 48.);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    frame(
+        &ctx,
+        vec![Event::PointerMoved(start), button(start, true)],
+        &mut draw,
+    );
+    frame(&ctx, vec![Event::PointerMoved(end)], &mut draw);
+    for _ in 0..80 {
+        frame(&ctx, vec![], &mut draw);
+    }
+    frame(&ctx, vec![button(end, false)], &mut draw);
+    let copied = frame(&ctx, vec![Event::Copy], &mut draw);
+    assert_eq!(
+        copied.platform_output.commands,
+        [OutputCommand::CopyText(sample.into())]
+    );
 }

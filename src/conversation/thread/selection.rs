@@ -26,6 +26,8 @@ struct Block {
     pos: Pos2,
     galley: Arc<Galley>,
     shape: Option<ShapeIdx>,
+    #[cfg(target_os = "macos")]
+    shaped: Option<crate::visual::shaped::Text>,
     clip: Rect,
 }
 
@@ -35,6 +37,13 @@ impl Block {
     }
 
     fn at(&self, pos: Pos2) -> Endpoint {
+        #[cfg(target_os = "macos")]
+        if let Some(shaped) = &self.shaped {
+            return Endpoint {
+                id: self.key,
+                cursor: shaped.cursor(pos),
+            };
+        }
         Endpoint {
             id: self.key,
             cursor: self.galley.cursor_from_pos(pos - self.pos),
@@ -50,6 +59,11 @@ pub(super) struct Blocks {
 }
 
 impl Blocks {
+    #[cfg(test)]
+    pub(super) fn text_bounds(&self) -> Rect {
+        self.runs[0].rect()
+    }
+
     // The visible history window can shift as the agent produces output.
     // Identify a text block within its entry, independent of preceding entries.
     pub(super) fn begin_entry(&mut self, key: Id) {
@@ -72,7 +86,15 @@ impl Blocks {
 
     fn record(&mut self, ui: &Ui, response: Response, pos: Pos2, galley: Arc<Galley>) {
         let response = response.on_hover_cursor(CursorIcon::Text);
+        #[cfg(target_os = "macos")]
+        let shaped = crate::visual::shaped::Text::new(ui, pos, &galley);
         let shape = ui.is_rect_visible(response.rect).then(|| {
+            #[cfg(target_os = "macos")]
+            if let Some(shaped) = &shaped {
+                return ui
+                    .painter()
+                    .add(shaped.shape(None, ui.visuals().selection.bg_fill));
+            }
             ui.painter().add(Shape::galley(
                 pos,
                 galley.clone(),
@@ -88,6 +110,8 @@ impl Blocks {
             pos,
             galley,
             shape,
+            #[cfg(target_os = "macos")]
+            shaped,
             clip: ui.clip_rect(),
         });
     }
@@ -267,7 +291,30 @@ impl Blocks {
                 previous = Some(rect);
             }
             if let Some(shape) = block.shape {
+                #[cfg(target_os = "macos")]
+                if let Some(shaped) = &block.shaped {
+                    ui.painter().with_clip_rect(block.clip).set(
+                        shape,
+                        shaped.shape(Some(range), ui.visuals().selection.bg_fill),
+                    );
+                    continue;
+                }
+                // egui recolors only part of a wrapped row. Keep its highlight
+                // geometry, but preserve the original glyph colors (links, diffs).
+                let original = block.galley.clone();
                 paint_text_selection(&mut block.galley, ui.visuals(), &range, None);
+                for (row, source) in Arc::make_mut(&mut block.galley)
+                    .rows
+                    .iter_mut()
+                    .zip(&original.rows)
+                {
+                    if Arc::ptr_eq(&row.row, &source.row) {
+                        continue;
+                    }
+                    let vertices = &mut Arc::make_mut(&mut row.row).visuals.mesh.vertices;
+                    let glyphs = source.visuals.glyph_vertex_range.clone();
+                    vertices[glyphs.clone()].copy_from_slice(&source.visuals.mesh.vertices[glyphs]);
+                }
                 ui.painter().with_clip_rect(block.clip).set(
                     shape,
                     Shape::galley(block.pos, block.galley.clone(), ui.visuals().text_color()),

@@ -1,5 +1,7 @@
 package dev.stoat.mobile
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -12,6 +14,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.compositeOver
@@ -84,7 +87,7 @@ internal fun ChatInput(
             .background(colors.surface, shape)
             .border(1.dp, if (focus) colors.accent.copy(.6f) else colors.outline, shape)
             .padding(
-                top = if (compact) Spacing.detailGap else Spacing.itemGap,
+                top = if (compact) Spacing.detailGap else if (w.recipient.isEmpty()) Spacing.itemGap else Spacing.composerInset,
                 start = Spacing.composerInset,
                 end = Spacing.composerInset,
                 bottom = if (compact) 0.dp else Spacing.composerInset,
@@ -94,7 +97,7 @@ internal fun ChatInput(
             Row(
                 Modifier.fillMaxWidth()
                     .padding(bottom = Spacing.composerRowGap - Spacing.detailGap)
-                    .background(colors.selected, RoundedCornerShape(Spacing.composerRadius - Spacing.itemGap)),
+                    .background(colors.selected, RoundedCornerShape(Spacing.composerControlRadius)),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
@@ -192,7 +195,7 @@ internal fun ChatInput(
         ) {
             IconButton(onClick = add, modifier = Modifier.size(48.dp)) {
                 Box(
-                    Modifier.size(Spacing.sendFace).background(colors.muted.copy(alpha = .08f), CircleShape),
+                    Modifier.size(Spacing.sendFace).background(colors.muted.copy(alpha = .08f), RoundedCornerShape(Spacing.composerControlRadius)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Glyph(R.drawable.ic_plus, description = t("选择收件人", "Choose recipient"))
@@ -208,7 +211,7 @@ internal fun ChatInput(
                     }
                 }
             }
-            SendButton(canSend || stop && w.writable, stop) {
+            SendButton(canSend || stop && w.writable, stop, RoundedCornerShape(Spacing.composerControlRadius)) {
                 if (stop) controller.pane(w, "interrupt") else send()
             }
         }
@@ -216,7 +219,7 @@ internal fun ChatInput(
 }
 
 @Composable
-internal fun SendButton(enabled: Boolean, stop: Boolean = false, send: () -> Unit) {
+internal fun SendButton(enabled: Boolean, stop: Boolean = false, shape: androidx.compose.ui.graphics.Shape = CircleShape, send: () -> Unit) {
     val bg =
         when {
             !enabled -> colors.muted.copy(alpha = .14f).compositeOver(colors.surface)
@@ -226,12 +229,12 @@ internal fun SendButton(enabled: Boolean, stop: Boolean = false, send: () -> Uni
     val desc = if (stop) t("停止", "Stop") else t("发送", "Send")
     Box(
         Modifier.size(48.dp)
-            .clip(CircleShape)
+            .clip(shape)
             .clickable(enabled = enabled, role = Role.Button, onClick = send)
             .semantics { contentDescription = desc },
         contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.size(Spacing.sendFace).background(bg, CircleShape), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(Spacing.sendFace).background(bg, shape), contentAlignment = Alignment.Center) {
             Glyph(
                 if (stop) R.drawable.ic_stop else R.drawable.ic_arrow_up,
                 if (stop) 16 else 20,
@@ -285,7 +288,7 @@ private fun effortLabel(value: String) =
         "none", "off" -> t("关闭", "Off")
         "minimal" -> t("最低", "Minimal")
         "low" -> t("低", "Low")
-        "medium" -> t("中", "Medium")
+        "medium" -> t("中等", "Medium")
         "high" -> t("高", "High")
         "xhigh" -> t("很高", "Extra high")
         "ultra" -> t("超高", "Ultra")
@@ -307,11 +310,13 @@ private fun ChoiceMenu(
 ) {
     var expanded by remember(options, enabled, selected) { mutableStateOf(false) }
     val label = options.firstOrNull { it.first == selected }?.second ?: selected.ifBlank { title }
-    val tint = if (enabled) colors.muted else colors.subtle
+    val tint = if (expanded) colors.accent else if (enabled) colors.muted else colors.subtle
+    val rotation by animateFloatAsState(if (expanded) 180f else 0f, tween(120), label = "picker")
     Box(modifier) {
         Row(
             Modifier.heightIn(min = 48.dp)
-                .clip(RoundedCornerShape(8.dp))
+                .clip(RoundedCornerShape(Spacing.composerControlRadius))
+                .then(if (expanded) Modifier.background(colors.selected) else Modifier)
                 .semantics { contentDescription = title }
                 .clickable(enabled, role = Role.DropdownList) { expanded = true }
                 .padding(horizontal = Spacing.detailGap),
@@ -323,12 +328,12 @@ private fun ChoiceMenu(
                 maxLines = 1,
                 overflow = if (primary) TextOverflow.MiddleEllipsis else TextOverflow.Ellipsis,
                 fontSize = 13.sp,
-                color = if (primary && enabled) colors.ink else tint,
+                color = if (enabled && !expanded) colors.ink else tint,
             )
             Spacer(Modifier.width(Spacing.detailGap))
-            Glyph(R.drawable.ic_chevron_down, 14, tint)
+            Box(Modifier.rotate(rotation)) { Glyph(R.drawable.ic_chevron_down, 14, tint) }
         }
-        DropdownMenu(expanded, { expanded = false }) {
+        DropdownMenu(expanded, { expanded = false }, shape = RoundedCornerShape(Spacing.composerRadius)) {
             Text(
                 title,
                 Modifier.padding(horizontal = Spacing.blockGap, vertical = Spacing.detailGap),

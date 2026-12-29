@@ -4,7 +4,7 @@ mod selection;
 use selection::Blocks;
 pub(super) use selection::Selection;
 
-use super::{Entry, Session};
+use super::{Entry, Message, Session};
 use crate::{
     app::{App, Status},
     settings::Settings,
@@ -15,8 +15,9 @@ use egui::{
 };
 
 const COPY_SIZE: f32 = 28.;
+const TIME_SPACE: f32 = 40.;
 
-fn copy_button(ui: &Ui, message: Rect, button: Rect, text: &str, hint: &str, c: Palette) {
+fn copy_button(ui: &Ui, message: Rect, button: Rect, content: &Message, hint: &str, c: Palette) {
     let id = ui.make_persistent_id("copy-message");
     let response = ui
         .interact(button, id, Sense::click())
@@ -25,7 +26,7 @@ fn copy_button(ui: &Ui, message: Rect, button: Rect, text: &str, hint: &str, c: 
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, hint));
     let now = ui.input(|i| i.time);
     if response.clicked() {
-        ui.ctx().copy_text(text.to_owned());
+        ui.ctx().copy_text(content.text.clone());
         ui.data_mut(|d| d.insert_temp(id, now));
     }
     if !ui.is_rect_visible(button) {
@@ -39,8 +40,24 @@ fn copy_button(ui: &Ui, message: Rect, button: Rect, text: &str, hint: &str, c: 
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
     }
+    let mut actions = button;
+    if content.time.is_some() {
+        actions.max.x += TIME_SPACE;
+    }
     let hovered =
-        ui.rect_contains_pointer(message.union(button)) && ui.ctx().dragged_id().is_none();
+        ui.rect_contains_pointer(message.union(actions)) && ui.ctx().dragged_id().is_none();
+    if let Some(time) = &content.time {
+        let alpha = crate::visual::fade(ui.ctx(), id.with("time"), hovered || response.has_focus());
+        if alpha > 0. {
+            ui.painter().text(
+                button.right_center() + vec2(sp::DETAIL_GAP, 0.),
+                Align2::LEFT_CENTER,
+                time,
+                FontId::proportional(12.),
+                c.muted.gamma_multiply(alpha),
+            );
+        }
+    }
     let visible = crate::visual::fade(
         ui.ctx(),
         id.with("visible"),
@@ -57,12 +74,19 @@ fn copy_button(ui: &Ui, message: Rect, button: Rect, text: &str, hint: &str, c: 
     );
 }
 
-fn user(ui: &mut Ui, text: &str, size: f32, c: Palette, blocks: &mut Blocks, hint: &str) -> Rect {
+fn user(
+    ui: &mut Ui,
+    message: &Message,
+    size: f32,
+    c: Palette,
+    blocks: &mut Blocks,
+    hint: &str,
+) -> Rect {
     let font = FontId::proportional(size);
     let natural = ui.fonts_mut(|f| f.row_height(&font));
     let leading = (size * 1.45 - natural).max(0.);
     let mut job = egui::text::LayoutJob::simple(
-        text.to_owned(),
+        message.text.clone(),
         font,
         c.ink,
         (ui.available_width() * 0.82 - 2. * sp::BUBBLE_INSET).max(1.),
@@ -84,24 +108,25 @@ fn user(ui: &mut Ui, text: &str, size: f32, c: Palette, blocks: &mut Blocks, hin
         bubble.min + vec2(sp::BUBBLE_INSET, sp::BUBBLE_VERTICAL),
         galley,
     );
-    let button = Rect::from_center_size(
-        egui::pos2(
-            bubble.left() - COPY_SIZE / 2. - sp::DETAIL_GAP,
-            bubble
-                .center()
-                .y
-                .max(bubble.bottom() - COPY_SIZE / 2. - sp::CONTROL_GAP),
-        ),
+    let width = COPY_SIZE
+        + if message.time.is_some() {
+            TIME_SPACE
+        } else {
+            0.
+        };
+    // Anchor the actions below the trailing edge, even for one-line prompts.
+    let button = Rect::from_min_size(
+        bubble.right_bottom() + vec2(-width, sp::DETAIL_GAP),
         egui::Vec2::splat(COPY_SIZE),
     );
-    copy_button(ui, bubble, button, text, hint, c);
-    ui.add_space(sp::REPLY_GAP);
+    copy_button(ui, bubble, button, message, hint, c);
+    ui.add_space(sp::REPLY_GAP.max(COPY_SIZE + sp::ITEM_GAP));
     bubble
 }
 
-fn reply(ui: &mut Ui, text: &str, prefs: &Settings, c: Palette, blocks: &mut Blocks) {
+fn reply(ui: &mut Ui, content: &Message, prefs: &Settings, c: Palette, blocks: &mut Blocks) {
     let top = ui.next_widget_position();
-    markdown::show(ui, text, prefs.chat_size, prefs, c, blocks);
+    markdown::show(ui, &content.text, prefs.chat_size, prefs, c, blocks);
     let message = Rect::from_min_max(top, ui.min_rect().right_bottom());
     let button = Rect::from_min_size(
         ui.next_widget_position() - vec2(0., sp::CONTROL_GAP),
@@ -112,7 +137,7 @@ fn reply(ui: &mut Ui, text: &str, prefs: &Settings, c: Palette, blocks: &mut Blo
         ui,
         message,
         button,
-        text,
+        content,
         prefs.t("复制回复", "Copy response"),
         c,
     );
@@ -377,7 +402,8 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, id: u64, mut rect: Rect, session:
             let mut bytes = 0;
             for entry in session.entries.iter().rev().take(48 + session.earlier) {
                 let size = match entry {
-                    Entry::User(text) | Entry::Reply(text) | Entry::Thinking(text) => text.len(),
+                    Entry::User(message) | Entry::Reply(message) => message.text.len(),
+                    Entry::Thinking(text) => text.len(),
                     Entry::Tool { command, .. } => command.len(),
                     Entry::File { path, .. } => path.len(),
                 };

@@ -28,9 +28,24 @@ struct Session {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Message {
+    pub text: String,
+    pub time: Option<String>,
+}
+
+impl From<&str> for Message {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            time: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Entry {
-    User(String),
-    Reply(String),
+    User(Message),
+    Reply(Message),
     Thinking(String),
     Tool { command: String, output: String },
     File { path: String, diff: String },
@@ -130,7 +145,7 @@ pub fn show(ui: &mut Ui, app: &mut App, id: u64, multi: bool) {
         return;
     };
     let terminal = pane.cli || pane.kind == Kind::Terminal;
-    let request = app.focus == Some(id) && !app.blocked();
+    let request = app.focus == Some(id) && app.state.active == Some(id) && !app.blocked();
     if request {
         app.focus = None;
     }
@@ -142,6 +157,12 @@ pub fn show(ui: &mut Ui, app: &mut App, id: u64, multi: bool) {
         }
         session.terminal.show(ui, app, id, request);
     } else {
+        // Text selection uses a distinct background, independent of pane focus.
+        let c = crate::visual::palette(ui.ctx());
+        let amount = if ui.visuals().dark_mode { 0.30 } else { 0.22 };
+        let selection = &mut ui.visuals_mut().selection;
+        selection.bg_fill = c.canvas.lerp_to_gamma(c.accent, amount);
+        selection.stroke.color = c.ink;
         session.tried_resume = false;
         if let Some(deadline) = session.handoff_until {
             let pane = app.state.panes.get_mut(&id).unwrap();

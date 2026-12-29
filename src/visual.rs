@@ -1,5 +1,8 @@
 //! Native equivalents of the shared design tokens and the Kubai symbol sheet.
 
+#[cfg(target_os = "macos")]
+pub(crate) mod shaped;
+
 use crate::spacing as sp;
 use egui::{
     Color32, ColorImage, Context, FontData, FontDefinitions, FontFamily, FontId, Id, Painter, Pos2,
@@ -246,6 +249,12 @@ struct Face {
     index: u32,
 }
 
+struct SystemFonts {
+    primary: [Option<Face>; 5],
+    korean_bold: Option<Face>,
+    fallback: Vec<(&'static str, Face)>,
+}
+
 #[cfg(not(target_os = "macos"))]
 fn system_face(
     source: &font_kit::source::SystemSource,
@@ -270,7 +279,7 @@ fn system_face(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn system_fonts() -> [Option<Face>; 5] {
+fn system_fonts() -> SystemFonts {
     let source = font_kit::source::SystemSource::new();
     let latin = &["Segoe UI", "Inter", "Noto Sans", "DejaVu Sans"];
 
@@ -289,17 +298,60 @@ fn system_fonts() -> [Option<Face>; 5] {
         &["Segoe UI Symbol", "Noto Sans Symbols 2", "DejaVu Sans"],
         false,
     );
-    [
-        system_face(&source, latin, false),
-        system_face(&source, cjk, false),
-        symbols,
-        system_face(&source, latin, true),
-        system_face(&source, cjk, true),
-    ]
+    let korean = &[
+        "Malgun Gothic",
+        "Noto Sans CJK KR",
+        "Noto Sans KR",
+        "NanumGothic",
+    ];
+    let groups: &[&[&str]] = &[
+        korean,
+        &["Yu Gothic", "Meiryo", "Noto Sans CJK JP", "Noto Sans JP"],
+        &["Nirmala UI"],
+        &["Leelawadee UI"],
+        &["Ebrima"],
+        &["Myanmar Text"],
+        &["Microsoft Himalaya"],
+        &["Arial", "DejaVu Sans"],
+        &["Noto Sans Arabic"],
+        &["Noto Sans Hebrew"],
+        &["Noto Sans Armenian"],
+        &["Noto Sans Georgian"],
+        &["Noto Sans Ethiopic"],
+        &["Noto Sans Devanagari"],
+        &["Noto Sans Bengali"],
+        &["Noto Sans Gurmukhi"],
+        &["Noto Sans Gujarati"],
+        &["Noto Sans Oriya"],
+        &["Noto Sans Tamil"],
+        &["Noto Sans Telugu"],
+        &["Noto Sans Kannada"],
+        &["Noto Sans Malayalam"],
+        &["Noto Sans Sinhala"],
+        &["Noto Sans Thai"],
+        &["Noto Sans Khmer"],
+        &["Noto Sans Lao"],
+        &["Noto Sans Myanmar"],
+        &["Noto Serif Tibetan"],
+    ];
+    SystemFonts {
+        primary: [
+            system_face(&source, latin, false),
+            system_face(&source, cjk, false),
+            symbols,
+            system_face(&source, latin, true),
+            system_face(&source, cjk, true),
+        ],
+        korean_bold: system_face(&source, korean, true),
+        fallback: groups
+            .iter()
+            .filter_map(|names| system_face(&source, names, false).map(|face| (names[0], face)))
+            .collect(),
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn system_fonts() -> [Option<Face>; 5] {
+fn system_fonts() -> SystemFonts {
     // Core Text resolves the OS-specific asset directory. The position of the
     // Simplified Chinese face inside the collection varies between OS versions.
     let mut collections = std::collections::HashMap::new();
@@ -315,8 +367,10 @@ fn system_fonts() -> [Option<Face>; 5] {
         let index = (0..count).find(|&i| {
             ttf_parser::Face::parse(&bytes, i).is_ok_and(|face| {
                 face.names().into_iter().any(|n| {
+                    // Some Apple collections (including Korean) only store
+                    // the ASCII PostScript name in a Macintosh name record.
                     n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME
-                        && n.to_string().as_deref() == Some(name)
+                        && (n.name == name.as_bytes() || n.to_string().as_deref() == Some(name))
                 })
             })
         })?;
@@ -328,13 +382,44 @@ fn system_fonts() -> [Option<Face>; 5] {
             bytes: Arc::new(bytes),
             index: 0,
         });
-    [
-        latin,
-        find("PingFangSC-Regular").or_else(|| find("STHeitiSC-Light")),
-        find("AppleSymbols"),
-        find("HelveticaNeue-Bold"),
-        find("PingFangSC-Semibold"),
+    let fallback = [
+        "AppleSDGothicNeo-Regular",
+        "HiraginoSans-W3",
+        "HelveticaNeue",
+        "GeezaPro",
+        "ArialHebrew",
+        "NotoSansArmenian-Regular",
+        "KefaIII-Regular",
+        "KohinoorDevanagari-Regular",
+        "KohinoorBangla-Regular",
+        "MuktaMahee-Regular",
+        "KohinoorGujarati-Regular",
+        "NotoSansOriya",
+        "TamilSangamMN",
+        "KohinoorTelugu-Regular",
+        "NotoSansKannada-Regular",
+        "MalayalamSangamMN",
+        "SinhalaSangamMN",
+        "Thonburi",
+        "NotoSansMyanmar-Regular",
+        "KhmerSangamMN",
+        "LaoSangamMN",
+        "Kailasa",
     ]
+    .into_iter()
+    .filter_map(|name| find(name).map(|face| (name, face)))
+    .collect();
+    SystemFonts {
+        primary: [
+            latin,
+            find("PingFangSC-Regular").or_else(|| find("STHeitiSC-Light")),
+            find("AppleSymbols"),
+            find("HelveticaNeue-Bold"),
+            find("PingFangSC-Semibold"),
+        ],
+        korean_bold: find("AppleSDGothicNeo-SemiBold"),
+        fallback,
+    }
 }
 
 pub fn install(ctx: &Context) {
@@ -351,8 +436,9 @@ pub fn install(ctx: &Context) {
                 .insert(0, name.into());
         }
     };
-    static FACES: OnceLock<[Option<Face>; 5]> = OnceLock::new();
-    let [latin, cjk, symbols, bold, bold_cjk] = FACES.get_or_init(system_fonts);
+    static FACES: OnceLock<SystemFonts> = OnceLock::new();
+    let faces = FACES.get_or_init(system_fonts);
+    let [latin, cjk, symbols, bold, bold_cjk] = &faces.primary;
     let font = |face: &'static Face| FontData {
         index: face.index,
         ..FontData::from_static(&face.bytes)
@@ -375,7 +461,11 @@ pub fn install(ctx: &Context) {
         &[FontFamily::Monospace],
     );
     let strong = FontFamily::Name("Strong".into());
-    for (name, face) in [("CJK Bold", bold_cjk), ("UI Bold", bold)] {
+    for (name, face) in [
+        ("Korean Bold", &faces.korean_bold),
+        ("CJK Bold", bold_cjk),
+        ("UI Bold", bold),
+    ] {
         if let Some(face) = face {
             insert(name, font(face), std::slice::from_ref(&strong));
         }
@@ -386,6 +476,14 @@ pub fn install(ctx: &Context) {
         .entry(FontFamily::Proportional)
         .or_default()
         .push("JetBrains Mono".into());
+    // egui does not consult the OS fallback cascade. Append, so the new
+    // faces cannot replace existing Latin, Chinese, symbol or code glyphs.
+    for &(name, ref face) in &faces.fallback {
+        fonts.font_data.insert(name.into(), Arc::new(font(face)));
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push(name.into());
+        }
+    }
     let fallback = fonts.families[&FontFamily::Proportional].clone();
     fonts.families.entry(strong).or_default().extend(fallback);
     ctx.set_fonts(fonts);
@@ -493,3 +591,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod languages;

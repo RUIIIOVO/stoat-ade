@@ -56,6 +56,8 @@ pub struct Pane {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_id: Option<String>,
     pub created_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_thread: Option<String>,
     pub cwd: String,
     pub title: String,
     pub kind: Kind,
@@ -129,6 +131,7 @@ pub struct State {
     pub panes: BTreeMap<u64, Pane>,
     pub active: Option<u64>,
     pub zoom: Option<u64>,
+    #[serde(skip)]
     pub collapsed: bool,
     pub unsent: std::collections::VecDeque<Unsent>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -209,6 +212,13 @@ impl State {
         // Keep a stale recipient bound to any remaining draft; never silently
         // redirect that draft to its source pane.
     }
+    pub fn auto_focus_target(&self) -> Option<u64> {
+        let id = self.active?;
+        let pane = self.panes.get(&id)?;
+        // Terminal input is independent of the chat composer preference.
+        (self.settings.auto_focus_input || pane.cli || pane.kind == Kind::Terminal).then_some(id)
+    }
+
     pub fn next_id(&mut self) -> u64 {
         self.serial += 1;
         self.serial
@@ -233,6 +243,30 @@ impl State {
         self.docked
             .iter_mut()
             .chain(self.spaces.iter_mut().flat_map(|s| &mut s.tabs))
+    }
+    pub(super) fn move_conversation(&mut self, old: u64, new: u64) {
+        for layout in self.layouts_mut() {
+            layout.replace_pane(old, new);
+        }
+        // An interrupted delivery belongs to the original thread even
+        // though the resumed thread keeps the live terminal and its ID.
+        for pane in self.panes.values_mut() {
+            if pane.recipient == Some(old) {
+                pane.recipient = Some(new);
+            }
+        }
+        for message in self
+            .unsent
+            .iter_mut()
+            .chain(self.pending_messages.values_mut())
+        {
+            if message.source == old {
+                message.source = new;
+            }
+            if message.recipient == Some(old) {
+                message.recipient = Some(new);
+            }
+        }
     }
     pub fn resize_split(&mut self, branch: u64, ratio: f32) {
         self.layouts_mut().any(|tab| tab.set_ratio(branch, ratio));
@@ -424,6 +458,7 @@ mod tests {
             address: format!("t{id}"),
             launch_id: None,
             created_ms: id,
+            codex_thread: None,
             cwd: "/work".into(),
             title: "sh".into(),
             status: Status::Idle,

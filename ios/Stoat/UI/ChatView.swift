@@ -188,7 +188,7 @@ struct ChatView: View {
                     sheet = .recipient(session.id)
                 }
                 .background {
-                    Circle().fill(Ink.muted.opacity(0.08))
+                    RoundedRectangle(cornerRadius: Spacing.composerControlRadius).fill(Ink.muted.opacity(0.08))
                         .frame(width: Spacing.sendFace, height: Spacing.sendFace)
                 }
                 if !recipientMode, let choices = state.choices, !choices.models.isEmpty {
@@ -209,7 +209,7 @@ struct ChatView: View {
                     }
                 } label: {
                     ZStack {
-                        Circle().fill(isRunning ? Ink.text : (canSend ? Ink.accent : Ink.muted.opacity(0.14)))
+                        RoundedRectangle(cornerRadius: Spacing.composerControlRadius).fill(isRunning ? Ink.text : (canSend ? Ink.accent : Ink.muted.opacity(0.14)))
                             .frame(width: Spacing.sendFace, height: Spacing.sendFace)
                         StoatIcon(isRunning ? "stop" : "arrow-up", size: isRunning ? 16 : 20)
                             .foregroundStyle(isRunning || canSend ? Ink.canvas : Ink.muted)
@@ -220,7 +220,7 @@ struct ChatView: View {
                 .accessibilityIdentifier(isRunning ? "session.interrupt" : "session.send")
             }
         }
-        .padding(.top, Spacing.itemGap)
+        .padding(.top, recipientMode ? Spacing.composerInset : Spacing.itemGap)
         .padding([.horizontal, .bottom], Spacing.composerInset)
         .background(Ink.surface, in: .rect(cornerRadius: Spacing.composerRadius))
         .overlay { RoundedRectangle(cornerRadius: Spacing.composerRadius).strokeBorder(
@@ -251,7 +251,7 @@ struct ChatView: View {
             }
         }
         .padding(.vertical, compact ? 0 : Spacing.detailGap)
-        .background(Ink.selected, in: .rect(cornerRadius: Spacing.composerRadius - Spacing.itemGap))
+        .background(Ink.selected, in: .rect(cornerRadius: Spacing.composerControlRadius))
     }
 }
 
@@ -280,7 +280,7 @@ private struct ModelControls: View {
         case "none", "off": state.t("关闭", "Off")
         case "minimal": state.t("最低", "Minimal")
         case "low": state.t("低", "Low")
-        case "medium": state.t("中", "Medium")
+        case "medium": state.t("中等", "Medium")
         case "high": state.t("高", "High")
         case "xhigh": state.t("很高", "Extra high")
         case "ultra": state.t("超高", "Ultra")
@@ -291,46 +291,86 @@ private struct ModelControls: View {
         }
     }
 
-    private func label(_ value: String, primary: Bool = false) -> some View {
+    var body: some View {
         HStack(spacing: Spacing.detailGap) {
-            Text(value).stoatFont(13, .medium).lineLimit(1).truncationMode(.middle)
-                .foregroundStyle(primary ? Ink.text : Ink.muted)
-            StoatIcon("chevron-down", size: 12)
+            ComposerPicker(title: state.t("模型", "Model"), selection: choices.model,
+                           options: choices.models.map { ($0.id, $0.label) }) { id in
+                if let model = choices.models.first(where: { $0.id == id }) {
+                    apply(model, model.compatibleEffort(choices.effort))
+                }
+            }
+            .accessibilityIdentifier("session.model")
+            if let model = choices.selected, !model.efforts.isEmpty {
+                Rectangle().fill(Ink.line).frame(width: 1, height: Spacing.blockGap)
+                ComposerPicker(title: state.t("推理强度", "Reasoning effort"), selection: choices.effort,
+                               options: model.efforts.map { ($0, effortLabel($0)) }) { apply(model, $0) }
+                    .accessibilityIdentifier("session.effort")
+                    .layoutPriority(1)
+            }
         }
-        .padding(.horizontal, Spacing.detailGap).frame(minHeight: Spacing.hit).contentShape(Rectangle())
-        .foregroundStyle(Ink.muted)
     }
+}
+
+private struct ComposerPicker: View {
+    let title: String
+    let selection: String
+    let options: [(id: String, label: String)]
+    let choose: (String) -> Void
+    @State private var expanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var enabled
 
     var body: some View {
-        let modelTitle = state.t("模型", "Model")
-        let effortTitle = state.t("推理强度", "Reasoning effort")
-        HStack(spacing: Spacing.detailGap) {
-            Menu {
-                Picker(modelTitle, selection: Binding(get: { choices.model }, set: { id in
-                    if let model = choices.models.first(where: { $0.id == id }) {
-                        apply(model, model.compatibleEffort(choices.effort))
-                    }
-                })) {
-                    ForEach(choices.models) { model in Text(model.label).tag(model.id) }
-                }
-            } label: {
-                label(choices.selected?.label ?? modelTitle, primary: true)
+        let label = options.first { $0.id == selection }?.label ?? title
+        Button { expanded.toggle() } label: {
+            HStack(spacing: Spacing.detailGap) {
+                Text(label).stoatFont(13, .medium).lineLimit(1).truncationMode(.middle)
+                    .foregroundStyle(expanded ? Ink.accent : Ink.text)
+                StoatIcon("chevron-down", size: 12)
+                    .foregroundStyle(expanded ? Ink.accent : Ink.muted)
+                    .rotationEffect(.degrees(expanded ? 180 : 0))
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: expanded)
             }
-            .accessibilityLabel(modelTitle).accessibilityValue(choices.selected?.label ?? "")
-            .accessibilityIdentifier("session.model")
-
-            if let model = choices.selected, !model.efforts.isEmpty {
-                Menu {
-                    Picker(effortTitle, selection: Binding(get: { choices.effort }, set: { apply(model, $0) })) {
-                        ForEach(model.efforts, id: \.self) { effort in Text(effortLabel(effort)).tag(effort) }
-                    }
-                } label: { label(effortLabel(choices.effort)) }
-                .accessibilityLabel(effortTitle).accessibilityValue(effortLabel(choices.effort))
-                .accessibilityIdentifier("session.effort")
-                .layoutPriority(1)
-            }
+            .padding(.horizontal, Spacing.detailGap)
+            .frame(minHeight: Spacing.sendFace)
+            .background(expanded ? Ink.selected : Color.clear, in: .rect(cornerRadius: Spacing.composerControlRadius))
+            .frame(minHeight: Spacing.hit).contentShape(Rectangle())
         }
-        .menuStyle(.button).buttonStyle(.plain)
+        .buttonStyle(.plain)
+        .accessibilityLabel(title).accessibilityValue(label)
+        .onChange(of: enabled) { if !enabled { expanded = false } }
+        .popover(isPresented: $expanded, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(title).stoatFont(12).foregroundStyle(Ink.muted)
+                    .padding(.horizontal, Spacing.itemGap).frame(height: Spacing.sectionGap)
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(options, id: \.id) { option in
+                            Button {
+                                expanded = false
+                                if option.id != selection { choose(option.id) }
+                            } label: {
+                                HStack(spacing: Spacing.controlGap) {
+                                    Text(option.label).stoatFont(14).multilineTextAlignment(.leading)
+                                    Spacer(minLength: 0)
+                                    if option.id == selection { StoatIcon("check", size: 16) }
+                                }
+                                .foregroundStyle(option.id == selection ? Ink.accent : Ink.text)
+                                .padding(.horizontal, Spacing.itemGap).frame(minHeight: Spacing.hit)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(option.id == selection ? .isSelected : [])
+                        }
+                    }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(maxHeight: CGFloat(min(options.count, 7)) * Spacing.hit)
+            }
+            .frame(width: 232)
+            .padding(Spacing.menuInset)
+            .presentationCompactAdaptation(.popover)
+        }
     }
 }
 
