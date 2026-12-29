@@ -7,7 +7,7 @@ mod mobile;
 pub(crate) use mobile::RelayForm;
 mod pages;
 mod sync;
-pub(crate) use controls::{agent_selector, choose, edit_field};
+pub(crate) use controls::{choose, edit_field};
 pub use keys::dispatch;
 
 use crate::spacing as sp;
@@ -73,7 +73,6 @@ pub struct Settings {
     pub hosts: Vec<Host>,
     pub restore: bool,
     pub auto_focus_input: bool,
-    pub confirm: bool,
     pub send_with_command: bool,
     pub start_terminal: bool,
     pub chat_size: f32,
@@ -106,7 +105,6 @@ impl Default for Settings {
             }],
             restore: true,
             auto_focus_input: true,
-            confirm: true,
             send_with_command: false,
             start_terminal: false,
             chat_size: 16.,
@@ -404,16 +402,15 @@ fn header_top(ctx: &Context) -> f32 {
     sp::SECTION_GAP.max(crate::workspace::native_row_height(ctx))
 }
 
-const HEADER_HEIGHT: f32 = sp::ROW;
+const HEADER_HEIGHT: f32 = sp::SETTINGS_HEADER;
 
-fn back_button(ui: &Ui, s: &Settings, origin: egui::Pos2) -> bool {
+fn back_button(ui: &Ui, s: &Settings, back: Rect) -> bool {
     let p = palette(ui.ctx());
     let title = s.t("返回", "Back");
-    let back = Rect::from_min_size(origin, vec2(88., HEADER_HEIGHT));
     let response = hit(ui, back, "settings-back", title);
     let hover = crate::visual::hover(&response);
     ui.painter()
-        .rect_filled(back, 9, p.hover.gamma_multiply(hover));
+        .rect_filled(back, sp::RADIUS, p.hover.gamma_multiply(hover));
     let color = p.muted.lerp_to_gamma(p.ink, hover);
     icon(
         ui.painter(),
@@ -437,7 +434,10 @@ fn sidebar(ui: &mut Ui, app: &mut App, rect: Rect) -> (bool, bool) {
     let s = &app.state.settings;
     let p = palette(ui.ctx());
     let top = header_top(ui.ctx());
-    let back = back_button(ui, s, rect.min + vec2(0., top));
+    let columns = crate::workspace::SidebarColumns::new(rect);
+    let rect = columns.rows;
+    let back_row = columns.row(rect.top() + top, HEADER_HEIGHT);
+    let back = back_button(ui, s, back_row);
     let mut nav = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(
         rect.min + vec2(0., top + HEADER_HEIGHT + sp::SETTINGS_GAP),
         rect.max,
@@ -485,14 +485,14 @@ fn sidebar(ui: &mut Ui, app: &mut App, rect: Rect) -> (bool, bool) {
                     }
                     icon(
                         ui.painter(),
-                        row.left_center() + vec2(sp::ROW_INSET + sp::TREE_ICON * 0.5, 0.),
+                        pos2(columns.icon, row.center().y),
                         glyph,
-                        20.,
+                        sp::TREE_ICON,
                         p.muted.lerp_to_gamma(p.ink, weight),
                     );
                     text(
                         ui,
-                        row.left_center() + vec2(sp::ROW_INSET + sp::TREE_ICON + sp::ITEM_GAP, 0.),
+                        pos2(columns.text(), row.center().y),
                         Align2::LEFT_CENTER,
                         title,
                         14.,
@@ -536,9 +536,9 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     let rect = ui.available_rect_before_wrap();
     ui.painter().rect_filled(rect, 0, p.panel);
     let width = match rect.width() {
-        w if w > 1160. => 268.,
-        w if w > 960. => 244.,
-        w if w > 760. => 200.,
+        w if w > 1160. => sp::RAIL,
+        w if w > 960. => sp::RAIL_COMPACT,
+        w if w > 760. => sp::RAIL_NARROW,
         _ => 0.,
     };
     let controls = crate::workspace::window_controls(ui);
@@ -553,13 +553,13 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     let mut focus_body = false;
     if width > 0. {
         let nav = Rect::from_min_max(
-            rect.min + vec2(sp::RAIL_INSET, 0.),
-            pos2(rect.left() + width - sp::RAIL_INSET, rect.bottom() - 8.),
+            rect.min,
+            pos2(rect.left() + width, rect.bottom() - sp::RAIL_INSET),
         );
         (close, focus_body) = sidebar(ui, app, nav);
     }
-    let body = Rect::from_min_max(rect.min + vec2(width, 0.), rect.max);
-    ui.painter().rect_filled(body, 0, p.canvas);
+    let body = crate::workspace::content_frame(rect, width, if width > 0. { 1. } else { 0. });
+    ui.painter().rect_filled(body, sp::PANE_RADIUS, p.canvas);
     let inner_width = (body.width()
         - if width == 0. {
             2. * sp::BLOCK_GAP
@@ -571,11 +571,16 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     let mut content = ui.new_child(UiBuilder::new().max_rect(inner));
     content.set_clip_rect(body.intersect(ui.clip_rect()));
     content.spacing_mut().item_spacing.y = 0.;
-    content.add_space(header_top(&ctx));
+    // The body already owns the window inset. Keep its heading level with Back.
+    content.add_space(header_top(&ctx) - sp::WINDOW_INSET);
     let header = row_rect(&mut content, HEADER_HEIGHT);
     let (_, title) = app.settings_ui.section.info(&app.state.settings);
     if width == 0. {
-        close = back_button(&content, &app.state.settings, header.min);
+        let menu = right_box(header, 180.);
+        let back_width =
+            (menu.left() - sp::CONTROL_GAP - header.left()).min(sp::RAIL - 2. * sp::RAIL_INSET);
+        let back = Rect::from_min_size(header.min, vec2(back_width, header.height()));
+        close = back_button(&content, &app.state.settings, back);
         focus_body = app
             .settings_ui
             .navigate(&content, &app.state.settings, true);
@@ -583,7 +588,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         let previous = app.settings_ui.section;
         choose(
             &mut content,
-            right_box(header, 180.),
+            menu,
             "section-menu",
             &mut app.settings_ui.section,
             &options,

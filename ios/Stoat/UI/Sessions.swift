@@ -221,7 +221,7 @@ struct SessionDrawer: View {
         {
             visible[4] = selected
         }
-        return VStack(spacing: 0) {
+        return VStack(spacing: Spacing.detailGap) {
             HStack(spacing: 0) {
                 Button {
                     if !folded.insert(folder).inserted {
@@ -255,10 +255,10 @@ struct SessionDrawer: View {
                         }
                     } label: {
                         HStack(spacing: Spacing.controlGap) {
-                            StoatIcon(limited ? "chevron-down" : "chevron-up", size: 14).frame(width: 20)
+                            DisclosureArrow(expanded: !limited, size: 16).frame(width: Spacing.treeIcon)
                             Text(limited
-                                ? state.t("另有 \(sessions.count - 5) 个会话", "Show \(sessions.count - 5) more")
-                                : state.t("收起列表", "Show less")).stoatFont(13)
+                                ? state.t("展开剩余 \(sessions.count - 5) 个会话", "Show \(sessions.count - 5) more")
+                                : state.t("收起会话", "Show less")).stoatFont(13)
                             Spacer()
                         }
                         .padding(.leading, Spacing.rowInset + Spacing.treeIndent).frame(minHeight: Spacing.hit).contentShape(Rectangle())

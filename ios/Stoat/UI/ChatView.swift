@@ -317,7 +317,6 @@ private struct ComposerPicker: View {
     let options: [(id: String, label: String)]
     let choose: (String) -> Void
     @State private var expanded = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var enabled
 
     var body: some View {
@@ -326,10 +325,8 @@ private struct ComposerPicker: View {
             HStack(spacing: Spacing.detailGap) {
                 Text(label).stoatFont(13, .medium).lineLimit(1).truncationMode(.middle)
                     .foregroundStyle(expanded ? Ink.accent : Ink.text)
-                StoatIcon("chevron-down", size: 12)
+                DisclosureArrow(expanded: expanded, size: 12)
                     .foregroundStyle(expanded ? Ink.accent : Ink.muted)
-                    .rotationEffect(.degrees(expanded ? 180 : 0))
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: expanded)
             }
             .padding(.horizontal, Spacing.detailGap)
             .frame(minHeight: Spacing.sendFace)
@@ -403,7 +400,7 @@ private struct ChatDetail: View {
                         }
                     }
                     if !detail.isEmpty {
-                        StoatIcon(expanded ? "chevron-down" : "chevron-right", size: 12)
+                        DisclosureArrow(expanded: expanded, size: 12, sideways: true)
                     }
                 }
                 .foregroundStyle(Ink.muted)

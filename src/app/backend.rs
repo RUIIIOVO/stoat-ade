@@ -1,7 +1,6 @@
 //! The UI never waits on a Herdr RPC. Byte streams are serviced separately so
 //! a remote handshake cannot stall typing or repainting other sessions.
 use super::Kind;
-use crate::layout::Axis;
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicBool, Ordering},
@@ -14,7 +13,7 @@ use std::{
 };
 use stoat_herdr::{Attachment, Client, Snapshot, Terminal};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub address: String,
     pub created_ms: u64,
@@ -73,8 +72,7 @@ pub struct Launch {
     pub target: Option<String>,
     pub path: String,
     pub kind: Kind,
-    pub space: Option<u64>,
-    pub split: Option<(u64, Axis)>,
+    pub selector: u64,
     pub cli: bool,
 }
 pub enum Request {
@@ -99,7 +97,13 @@ pub enum Request {
         text: String,
     },
     Interrupt(Target),
-    Close(u64, Target, stoat_herdr::CloseIntent),
+    CloseWindow {
+        id: u64,
+        target: Target,
+        confirmed: bool,
+    },
+    CloseEmpty(u64, Target),
+    Remove(u64, Vec<(u64, Target)>),
     Rename(Target, String),
     Attach(u64, Target, u16, u16),
     Connect(u64, String, String),
@@ -131,9 +135,12 @@ pub enum Event {
     },
     PreserveFailed(u64, String),
     Closed(u64, Target),
-    ConfirmClose(super::close::Pending),
+    Kept(u64),
+    RemovalFinished(u64, Result<(), String>),
+    WindowClose(u64, Target, Result<super::close::Outcome, String>),
 
-    InvalidPath(String),
+    LaunchFailed(u64, String),
+    InvalidPath(u64, String),
     Failed(String),
     Offline(String),
     Attached(u64, u16, u16),
@@ -433,6 +440,12 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
         let Some(client) = client.as_ref() else {
             let reason = "Herdr is offline".to_owned();
             match request {
+                Request::CloseWindow { id, target, .. } => {
+                    sink.emit(Event::WindowClose(id, target, Err(reason)))
+                }
+                Request::CloseEmpty(id, _) => sink.emit(Event::Kept(id)),
+                Request::Remove(id, _) => sink.emit(Event::RemovalFinished(id, Err(reason))),
+                Request::Launch(spec) => sink.emit(Event::LaunchFailed(spec.selector, reason)),
                 Request::Send { ticket, .. } => sink.emit(Event::Delivery(ticket, Err(reason))),
                 Request::Configure(id, ..) => {
                     sink.emit(Event::Configured(id));
@@ -505,14 +518,16 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
             }
             Request::Launch(spec) => {
                 if spec.host == 0 && !std::path::Path::new(&spec.path).is_dir() {
-                    sink.emit(Event::InvalidPath(spec.path));
+                    sink.emit(Event::InvalidPath(spec.selector, spec.path));
                     continue;
                 }
                 let agent = (spec.kind != Kind::Terminal).then(|| spec.kind.icon());
                 let cwd = (!spec.path.is_empty() && spec.path != "~").then_some(spec.path.as_str());
-                client
-                    .run(spec.target.as_deref(), cwd, agent, 96, 28)
-                    .map(|t| sink.emit(Event::Created(spec, Box::new(t))))
+                match client.run(spec.target.as_deref(), cwd, agent, 96, 28) {
+                    Ok(t) => sink.emit(Event::Created(spec, Box::new(t))),
+                    Err(e) => sink.emit(Event::LaunchFailed(spec.selector, e)),
+                }
+                Ok(())
             }
             Request::Send {
                 ticket,
@@ -539,18 +554,84 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
             Request::Rename(target, title) => target
                 .live(client)
                 .and_then(|_| client.label(&target.address, "title", &title)),
-            Request::Close(id, target, intent) => target.live(client).and_then(|t| {
-                if let Some(warning) = client.close_terminal(&t, intent)? {
-                    sink.emit(Event::ConfirmClose(super::close::Pending {
-                        id,
-                        target,
-                        warning,
-                    }));
-                } else {
+            Request::Remove(entry, targets) => {
+                let result = targets.into_iter().try_for_each(|(id, target)| {
+                    let live = target.live(client)?;
+                    if let Some(history) = &live.codex_resume
+                        && !target.shell
+                        && target.codex_thread.as_ref() != Some(&history.id)
+                    {
+                        return Err("The conversation changed before removal".to_owned());
+                    }
+                    if client
+                        .close_terminal(&live, stoat_herdr::CloseIntent::Confirmed)?
+                        .is_some()
+                    {
+                        return Err("Terminal closure was not confirmed".into());
+                    }
                     sink.emit(Event::Closed(id, target));
-                }
+                    Ok(())
+                });
+                sink.emit(Event::RemovalFinished(entry, result));
                 Ok(())
-            }),
+            }
+            Request::CloseEmpty(id, target) => {
+                // Never confirm a warning implicitly. A changed task, a CLI
+                // draft or an unreadable editor leaves the closed tab intact.
+                let removed = target.live(client).is_ok_and(|live| {
+                    target.confirm_agent(&live).is_ok()
+                        && super::sync::state_of(&live) == super::Status::Idle
+                        && crate::transcripts::unused_launch(&live)
+                        && matches!(
+                            client.close_terminal(
+                                &live,
+                                stoat_herdr::CloseIntent::Check { confirm_task: true }
+                            ),
+                            Ok(None)
+                        )
+                });
+                sink.emit(if removed {
+                    Event::Closed(id, target)
+                } else {
+                    Event::Kept(id)
+                });
+                Ok(())
+            }
+            Request::CloseWindow {
+                id,
+                target,
+                confirmed,
+            } => {
+                use super::close::Outcome;
+                // Re-read on both the initial click and confirmation. Never
+                // interrupt a replacement terminal or a task that has finished.
+                let outcome = target.live(client).and_then(|live| {
+                    if live
+                        .codex_resume
+                        .as_ref()
+                        .is_some_and(|h| Some(&h.id) != target.codex_thread.as_ref())
+                        || (!target.shell
+                            && live.agent.as_deref().and_then(Kind::parse) != Some(target.kind))
+                    {
+                        return Err("The conversation changed before closing.".into());
+                    }
+                    let status = super::sync::state_of(&live);
+                    if !live.has_active_task()
+                        && !matches!(status, super::Status::Running | super::Status::Waiting)
+                    {
+                        Ok(Outcome::Idle)
+                    } else if confirmed {
+                        client.interrupt(&live.address)?;
+                        Ok(Outcome::Interrupted)
+                    } else {
+                        Ok(Outcome::Busy {
+                            waiting: status == super::Status::Waiting,
+                        })
+                    }
+                });
+                sink.emit(Event::WindowClose(id, target, outcome));
+                Ok(())
+            }
             Request::Interrupt(target) => target
                 .live(client)
                 .and_then(|_| client.interrupt(&target.address)),

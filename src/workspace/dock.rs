@@ -31,22 +31,13 @@ fn preview(layout: &Layout, id: u64, area: Rect) -> Rect {
 }
 
 // Menu and drag previews share the scrollable grid used after a split.
-pub(super) fn slot(
-    ui: &Ui,
-    app: &App,
-    plan: &Layout,
-    id: u64,
-    bounds: Rect,
-    rail: f32,
-) -> Option<Rect> {
+pub(super) fn slot(app: &App, plan: &Layout, id: u64, bounds: Rect, rail: f32) -> Option<Rect> {
     if bounds.width() <= 760. {
         return None;
     }
     let permanent = !app.state.collapsed;
     let fraction = if permanent { 1. } else { 0. };
-    let mut canvas = bounds;
-    canvas.min.x += rail * fraction;
-    let viewport = split_stage(ui, canvas, fraction);
+    let viewport = content_frame(bounds, rail, fraction);
     let size = grid_size(plan, viewport);
     let offset = app
         .workspace_ui
@@ -59,7 +50,10 @@ pub(super) fn slot(
     // The newly selected pane scrolls into view at either edge.
     let shift = (viewport.min - pane.min).max(egui::Vec2::ZERO)
         + (viewport.max - pane.max).min(egui::Vec2::ZERO);
-    let visible = pane.translate(shift).intersect(viewport).shrink(4.);
+    let visible = pane
+        .translate(shift)
+        .intersect(viewport)
+        .shrink(sp::DETAIL_GAP);
     visible.is_positive().then_some(visible)
 }
 
@@ -78,23 +72,25 @@ pub(super) fn show(ui: &Ui, app: &mut App, bounds: Rect, stage: Rect, rail: f32,
                 || !(i.pointer.primary_down() || i.pointer.primary_released()),
         )
     });
-    let online = |id| app.state.panes.get(&id).is_some_and(|p| app.online(p.host));
-    if cancel || !online(source) || app.workspace_ui.modal_open() {
+    let online = |id| {
+        app.state.selectors.contains_key(&id)
+            || app.state.panes.get(&id).is_some_and(|p| app.online(p.host))
+    };
+    if cancel || app.state.locate(source).is_none() || app.workspace_ui.modal_open() {
         DragAndDrop::clear_payload(ctx);
         return;
     }
     let Some(pos) = pos.filter(|p| bounds.contains(*p)) else {
         return;
     };
-    // A drawer floats on top of the canvas. Releasing over the drawer is a
-    // cancellation; the visible part of a pane still offers all four sides.
+    // Sidebar drops are handled by the rows, including inside the drawer.
     let mut visible = stage;
     if app.workspace_ui.drawer {
-        visible.min.x = visible.min.x.max(bounds.left() + 320.);
+        visible.min.x = visible.min.x.max(bounds.left() + sp::DRAWER_WIDTH);
     }
     let target = app.workspace_ui.pane_rects.iter().find_map(|&(id, area)| {
         let area = area.intersect(visible);
-        (id != source && online(id) && area.is_positive() && area.contains(pos))
+        (id != source && online(source) && online(id) && area.is_positive() && area.contains(pos))
             .then(|| (id, direction(area, pos)))
     });
     let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("session-drag")));
@@ -103,7 +99,7 @@ pub(super) fn show(ui: &Ui, app: &mut App, bounds: Rect, stage: Rect, rail: f32,
     if let Some((id, (axis, before))) = target
         && let Some(plan) = app.state.drop_layout(source, id, axis, before)
     {
-        if let Some(slot) = slot(ui, app, &plan, source, bounds, rail) {
+        if let Some(slot) = slot(app, &plan, source, bounds, rail) {
             if released {
                 if app.state.dock_pane(source, id, axis, before) {
                     app.workspace_ui.close_tree();
@@ -114,8 +110,13 @@ pub(super) fn show(ui: &Ui, app: &mut App, bounds: Rect, stage: Rect, rail: f32,
                 return;
             }
             valid = true;
-            painter.rect_filled(slot, 12, c.accent.gamma_multiply(0.15));
-            painter.rect_stroke(slot, 12, Stroke::new(2.0_f32, c.accent), StrokeKind::Inside);
+            painter.rect_filled(slot, sp::RADIUS_PANEL, c.accent.gamma_multiply(0.15));
+            painter.rect_stroke(
+                slot,
+                sp::RADIUS_PANEL,
+                Stroke::new(2.0_f32, c.accent),
+                StrokeKind::Inside,
+            );
             hint = Some(match (axis, before) {
                 (Axis::X, true) => tr(app, "移到左侧", "Move left"),
                 (Axis::X, false) => tr(app, "移到右侧", "Move right"),
@@ -134,13 +135,16 @@ pub(super) fn show(ui: &Ui, app: &mut App, bounds: Rect, stage: Rect, rail: f32,
     } else {
         CursorIcon::NotAllowed
     });
-    let pane = &app.state.panes[&source];
-    let title = app.workspace_ui.title(pane);
+    let pane = app.state.panes.get(&source);
+    let title = pane.map_or_else(
+        || app.state.selector_title(source).to_owned(),
+        |p| app.workspace_ui.title(p),
+    );
     let caption = hint.map_or_else(|| title.clone(), |action| format!("{action}  ·  {title}"));
-    let size = vec2(220., 36.);
+    let size = vec2(220., sp::ROW);
     let origin = pos2(
-        (pos.x + 14.).min(bounds.right() - size.x - 6.),
-        (pos.y + 16.).min(bounds.bottom() - size.y - 6.),
+        (pos.x + sp::BLOCK_GAP).min(bounds.right() - size.x - sp::OVERLAY_GAP),
+        (pos.y + sp::BLOCK_GAP).min(bounds.bottom() - size.y - sp::OVERLAY_GAP),
     );
     let badge = Rect::from_min_size(origin, size);
     painter.rect_filled(
@@ -155,16 +159,21 @@ pub(super) fn show(ui: &Ui, app: &mut App, bounds: Rect, stage: Rect, rail: f32,
         Stroke::new(1.0_f32, if valid { c.accent } else { c.outline }),
         StrokeKind::Inside,
     );
-    agent(
-        &painter,
-        badge.left_center() + vec2(19., 0.),
-        pane.kind.icon(),
-        18.,
-        true,
-    );
+    let center = badge.left_center() + vec2(sp::ITEM_GAP + sp::SESSION_MENU_ICON / 2., 0.);
+    if let Some(pane) = pane {
+        agent(&painter, center, pane.kind.icon(), 18., true);
+    } else {
+        icon(&painter, center, "square-pen", 18., c.muted);
+    }
+    let left = sp::ITEM_GAP + sp::SESSION_MENU_ICON + sp::CONTROL_GAP;
     label(
         &painter,
-        rect(badge.left() + 36., badge.top(), size.x - 46., size.y),
+        rect(
+            badge.left() + left,
+            badge.top(),
+            size.x - left - sp::ITEM_GAP,
+            size.y,
+        ),
         &caption,
         13.,
         c.ink,

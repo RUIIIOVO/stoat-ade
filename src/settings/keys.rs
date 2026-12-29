@@ -176,8 +176,8 @@ const ACTIONS: &[Action] = &[
     binding("search", "搜索", "Search", CMD, Key::K),
     binding(
         "commands",
-        "定位新建项",
-        "Find new session actions",
+        "在所选项目中新建对话",
+        "New chat in selection",
         CMD,
         Key::J,
     ),
@@ -187,8 +187,8 @@ const ACTIONS: &[Action] = &[
     unbound("terminal", "新建终端", "New terminal"),
     unbound("focusTree", "聚焦侧栏", "Focus sidebar"),
     unbound("nextPane", "下一个窗格", "Next pane"),
-    binding("space", "新建工作空间", "New workspace", CMD, Key::N),
-    binding("new", "新建标签页", "New tab", CMD, Key::T),
+    binding("space", "添加项目", "Add project", CMD, Key::N),
+    binding("new", "新对话", "New chat", CMD, Key::T),
     binding("right", "向右分屏", "Split right", CMD, Key::D),
     binding("down", "向下分屏", "Split down", CMD | SHIFT, Key::D),
     binding(
@@ -198,7 +198,7 @@ const ACTIONS: &[Action] = &[
         CMD | SHIFT,
         Key::Enter,
     ),
-    binding("close", "关闭窗格", "Close pane", CMD, Key::W),
+    binding("close", "关闭会话窗口", "Close session window", CMD, Key::W),
     binding("toggle", "切换侧边栏", "Toggle sidebar", CMD, Key::B),
     binding("settings", "打开设置", "Open settings", CMD, Key::Comma),
     unbound("account", "账号与同步", "Account & sync"),
@@ -617,11 +617,8 @@ pub(super) fn show(ui: &mut Ui, s: &mut Settings, editor: &mut SettingsUi) {
                     .size()
                     .x
                     + 24.;
-                let key_box = right_box(
-                    rect,
-                    ((w / sp::DETAIL_GAP).ceil() * sp::DETAIL_GAP).max(48.),
-                )
-                .translate(vec2(-40., 0.));
+                let key_box =
+                    right_box(rect, sp::ceil_to_grid(w).max(48.)).translate(vec2(-40., 0.));
                 title_detail(
                     ui,
                     Rect::from_min_max(rect.min, egui::pos2(key_box.left() - 12., rect.bottom())),

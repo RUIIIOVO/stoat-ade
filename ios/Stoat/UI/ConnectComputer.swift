@@ -282,7 +282,7 @@ struct ConnectComputer: View {
             } label: {
                 HStack(spacing: Spacing.detailGap) {
                     Text(state.t("自定义中继", "Private relay")).stoatFont(14)
-                    StoatIcon(advanced ? "chevron-up" : "chevron-down", size: 16)
+                    DisclosureArrow(expanded: advanced, size: 16)
                 }.frame(minHeight: Spacing.hit)
             }.accessibilityIdentifier("relay.advanced").foregroundStyle(Ink.muted)
             if advanced {

@@ -14,8 +14,8 @@ use egui::{
     Align2, FontId, Frame, Id, Label, Rect, RichText, ScrollArea, Sense, Ui, UiBuilder, vec2,
 };
 
-const COPY_SIZE: f32 = 28.;
-const TIME_SPACE: f32 = 40.;
+const COPY_SIZE: f32 = sp::MESSAGE_ACTION;
+const TIME_SPACE: f32 = sp::MESSAGE_TIME_WIDTH;
 
 fn copy_button(ui: &Ui, message: Rect, button: Rect, content: &Message, hint: &str, c: Palette) {
     let id = ui.make_persistent_id("copy-message");
@@ -50,7 +50,7 @@ fn copy_button(ui: &Ui, message: Rect, button: Rect, content: &Message, hint: &s
         let alpha = crate::visual::fade(ui.ctx(), id.with("time"), hovered || response.has_focus());
         if alpha > 0. {
             ui.painter().text(
-                button.right_center() + vec2(sp::DETAIL_GAP, 0.),
+                button.right_center() + vec2(sp::MESSAGE_META_GAP, 0.),
                 Align2::LEFT_CENTER,
                 time,
                 FontId::proportional(12.),
@@ -101,7 +101,8 @@ fn user(
         ui.next_widget_position() + vec2(ui.available_width() - size.x - 2. * sp::BUBBLE_INSET, 0.),
         size + vec2(2. * sp::BUBBLE_INSET, 2. * sp::BUBBLE_VERTICAL - leading),
     );
-    ui.painter().rect_filled(bubble, 20., c.soft.blend(c.hover));
+    ui.painter()
+        .rect_filled(bubble, sp::BUBBLE_RADIUS, c.soft.blend(c.hover));
     blocks.place(
         ui,
         bubble,
@@ -116,11 +117,11 @@ fn user(
         };
     // Anchor the actions below the trailing edge, even for one-line prompts.
     let button = Rect::from_min_size(
-        bubble.right_bottom() + vec2(-width, sp::DETAIL_GAP),
+        bubble.right_bottom() + vec2(-width, sp::MESSAGE_META_GAP),
         egui::Vec2::splat(COPY_SIZE),
     );
     copy_button(ui, bubble, button, message, hint, c);
-    ui.add_space(sp::REPLY_GAP.max(COPY_SIZE + sp::ITEM_GAP));
+    ui.add_space(sp::REPLY_GAP.max(COPY_SIZE + 2. * sp::MESSAGE_META_GAP));
     bubble
 }
 
@@ -187,13 +188,13 @@ fn detail(
         );
         counts.append(
             &format!("−{removed}"),
-            8.,
+            sp::CONTROL_GAP,
             egui::TextFormat::simple(FontId::monospace(12.), c.negative),
         );
         ui.painter().layout_job(counts)
     });
     let extra = totals.as_ref().map_or(0., |g| g.size().x + sp::ITEM_GAP);
-    let side = sp::DETAIL_GAP + 16. + sp::CONTROL_GAP;
+    let side = sp::DETAIL_GAP + sp::MESSAGE_ICON + sp::CONTROL_GAP;
     job.wrap = egui::text::TextWrapping::truncate_at_width(
         (ui.available_width() - 2. * side - extra).max(10.),
     );
@@ -208,9 +209,9 @@ fn detail(
         .rect_filled(row, 8, if diff { c.panel.blend(fill) } else { fill });
     icon(
         ui.painter(),
-        row.left_center() + vec2(sp::DETAIL_GAP + 8., 0.),
+        row.left_center() + vec2(sp::DETAIL_GAP + sp::MESSAGE_ICON / 2., 0.),
         symbol,
-        16.,
+        sp::MESSAGE_ICON,
         c.muted,
     );
     ui.painter().galley(
@@ -225,15 +226,12 @@ fn detail(
             c.muted,
         );
     }
-    icon(
+    crate::visual::chevron(
         ui.painter(),
-        row.right_center() - vec2(sp::DETAIL_GAP + 8., 0.),
-        if open {
-            "chevron-down"
-        } else {
-            "chevron-right"
-        },
-        12.,
+        response.id,
+        row.right_center() - vec2(sp::DETAIL_GAP + sp::MESSAGE_ICON / 2., 0.),
+        crate::visual::Chevron::Disclosure,
+        open,
         c.muted,
     );
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -248,8 +246,8 @@ fn detail(
         ui.add_space(sp::CONTROL_GAP);
         Frame::new()
             .fill(c.panel)
-            .corner_radius(8)
-            .inner_margin(sp::ROW_INSET as i8)
+            .corner_radius(sp::RADIUS_PANEL)
+            .inner_margin(sp::CODE_INSET as i8)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if thinking {
@@ -299,30 +297,34 @@ fn welcome(ui: &Ui, app: &App, id: u64, rect: Rect, c: Palette) {
     let pane = &app.state.panes[&id];
     let name = pane.kind.name();
     let prefs = &app.state.settings;
-    let host = app.host(pane.host).map_or("", |h| h.label(prefs));
     let greeting = if prefs.zh() {
         format!("与 {name} 开始对话")
     } else {
         format!("Chat with {name}")
     };
     let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
-    let center = rect.center();
-    agent(&p, center - vec2(0., 36.), pane.kind.icon(), 36., true);
-    p.text(
-        center + vec2(0., 12.),
-        Align2::CENTER_CENTER,
-        greeting,
-        FontId::proportional(18.),
-        c.ink,
-    );
+    let title = p.layout(greeting, FontId::proportional(18.), c.ink, rect.width());
     let mut job = egui::text::LayoutJob::simple_singleline(
-        format!("{host} · {}", pane.cwd),
+        app.project_path_label(pane.host, &pane.cwd),
         FontId::proportional(14.),
         c.muted,
     );
     job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
     let path = p.layout_job(job);
-    p.galley(center + vec2(-path.size().x / 2., 32.), path, c.muted);
+    let height =
+        sp::WELCOME_ICON + sp::BLOCK_GAP + title.size().y + sp::CONTROL_GAP + path.size().y;
+    let top = rect.center() - vec2(0., height / 2.);
+    agent(
+        &p,
+        top + vec2(0., sp::WELCOME_ICON / 2.),
+        pane.kind.icon(),
+        sp::WELCOME_ICON,
+        true,
+    );
+    let title_top = top + vec2(0., sp::WELCOME_ICON + sp::BLOCK_GAP);
+    let path_top = title_top + vec2(0., title.size().y + sp::CONTROL_GAP);
+    p.galley(title_top - vec2(title.size().x / 2., 0.), title, c.ink);
+    p.galley(path_top - vec2(path.size().x / 2., 0.), path, c.muted);
 }
 
 pub(super) fn show(ui: &mut Ui, app: &mut App, id: u64, mut rect: Rect, session: &mut Session) {
@@ -363,11 +365,11 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, id: u64, mut rect: Rect, session:
             c.muted,
             rect.width(),
         );
-        let pos = rect.center_bottom() - vec2(galley.size().x / 2., galley.size().y + 6.);
+        let pos = rect.center_bottom() - vec2(galley.size().x / 2., galley.size().y);
         ui.painter()
             .with_clip_rect(ui.clip_rect().intersect(rect))
             .galley(pos, galley, c.muted);
-        rect.max.y = pos.y - 12.;
+        rect.max.y = pos.y - sp::THREAD_EDGE_GAP;
         if !rect.is_positive() {
             return;
         }
@@ -396,7 +398,6 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, id: u64, mut rect: Rect, session:
         .auto_shrink([false, false])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .show(&mut child, |ui| {
-            ui.add_space(sp::ITEM_GAP);
             let mut blocks = Blocks::default();
             let mut start = session.entries.len();
             let mut bytes = 0;
@@ -480,17 +481,20 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, id: u64, mut rect: Rect, session:
         && max_scroll - output.state.offset.y > 64.
         && rect.height() > 100.
     {
-        let button = Rect::from_center_size(rect.center_bottom() - vec2(0., 24.), vec2(32., 32.));
+        let button = Rect::from_center_size(
+            rect.center_bottom() - vec2(0., sp::HIT / 2. + sp::OVERLAY_GAP),
+            egui::Vec2::splat(sp::HIT),
+        );
         let response = ui
             .interact(button, Id::new(("latest", id)), Sense::click())
             .on_hover_text(prefs.t("回到最新消息", "Jump to latest"));
         ui.painter().circle_filled(
             button.center(),
-            16.,
+            sp::HIT / 2.,
             c.surface.blend(crate::visual::tint(&response, c.hover)),
         );
         ui.painter()
-            .circle_stroke(button.center(), 16., (1., c.outline));
+            .circle_stroke(button.center(), sp::HIT / 2., (1., c.outline));
         icon(ui.painter(), button.center(), "arrow-down", 18., c.ink);
         if response.clicked() {
             let mut state = output.state;

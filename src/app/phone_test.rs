@@ -628,7 +628,6 @@ while True:
     assert!(core.list().unwrap().terminals.is_empty());
     assert_eq!(core.agents(None).unwrap(), ["claude"]);
     let mut d = Desktop::new();
-    d.app.state.settings.confirm = false;
     d.app.state.settings.start_terminal = true;
     d.app
         .open(0, dir.to_string_lossy().into_owned(), Kind::Claude);
@@ -669,13 +668,9 @@ while True:
     d.app.close_settings();
     d.until(|a| a.attached.contains(&source));
     assert!(d.app.state.panes[&source].draft.is_empty());
-    d.app.action("close");
-    d.until(|a| a.close_pending.is_some());
-    assert_eq!(
-        d.app.close_pending.as_ref().unwrap().warning,
-        stoat_herdr::CloseWarning::Draft { task: false }
-    );
-    d.click(&["取消", "Cancel"]);
+    d.app.close(source);
+    d.until(|a| a.state.closed.contains(&source) && !a.state.closing_empty.contains(&source));
+    assert!(d.app.close_pending.is_none());
     assert!(core.read(&address, 0).unwrap().contains("hold-824"));
     m.call(json!({"op":"close","expected":first,"confirmed":true}));
     m.until(&mut d, "explicit close", |v| {

@@ -1,6 +1,6 @@
 use super::*;
 #[test]
-fn local_and_synced_preferences_never_replace_hosts_or_safety_controls() {
+fn local_and_synced_preferences_never_replace_hosts() {
     let mut s = Settings::default();
     s.hosts[0].address = "local-only.example".into();
     let mut p = s.portable();
@@ -10,7 +10,7 @@ fn local_and_synced_preferences_never_replace_hosts_or_safety_controls() {
     assert!(s.accept(&p));
     assert_eq!(s.portable(), p);
     assert_eq!(s.hosts[0].address, "local-only.example");
-    assert!(s.confirm);
+    assert_eq!(s.hosts.len(), 1);
 }
 
 #[test]

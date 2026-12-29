@@ -30,77 +30,144 @@
   --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px;
   --s5: 20px; --s6: 24px; --s7: 28px; --s8: 32px;
   --s9: 36px; --s10: 40px; --s11: 44px; --s12: 48px;
+  --grid-unit: var(--s1);
 
-  /* 由内到外。组件用关系选择间距，嵌套时单独确定每层的内边距。 */
+  /* 先按关系分组。细节 < 同一动作 < 同一行 < 内容块 < 分组 < 分区。 */
   --detail-gap: var(--s1);
   --control-gap: var(--s2);
   --item-gap: var(--s3);
   --block-gap: var(--s4);
+  --field-gap: var(--s5);
   --group-gap: var(--s6);
   --section-gap: var(--s8);
+  --reply-gap: var(--s5);
+  --turn-gap: var(--s12);
+  --gutter: var(--group-gap);
+  --compact-gutter: var(--block-gap);
+  --pad: var(--gutter);
+  --edge-gap: var(--item-gap);
+  --overlay-gap: var(--control-gap);
+  --radius: var(--s2);
+  --radius-panel: var(--s3);
+  --radius-dialog: var(--s4);
+  --hit: var(--s8);
+  --row: var(--s9);
+
+  /* 窗口与窗格。标题栏由一排按钮和上下两侧相同的留白组成。 */
+  --window-inset: var(--control-gap);
+  --window-controls-width: 88px;
+  --pane-gap: var(--window-inset);
+  --pane-radius: calc(var(--radius) + var(--window-inset));
+  --pane-min-width: 240px;
+  --pane-min-height: 272px;
+  --title-inset: var(--control-gap);
+  --title-hit: var(--s9);
+  --title-action-gap: var(--detail-gap);
+  --title-cluster-gap: var(--item-gap);
+  --title-label-inset: var(--control-gap);
+  --bar: calc(2 * var(--title-inset) + var(--title-hit));
+  --title-stack-height: var(--s11);
+  --title-icon: var(--s5);
+  --title-trailing: var(--s4);
+
+  /* 侧栏外沿、选中行和行内图标分别占一层。会话只在项目下缩进一次。 */
+  --rail: 268px;
+  --rail-compact: 244px;
+  --rail-narrow: 200px;
+  --drawer-width: 320px;
+  --rail-inset: var(--item-gap);
+  --row-inset: var(--item-gap);
+  --rail-brand-size: var(--s6);
+  --rail-shortcut-row: var(--s10);
+  --rail-shortcut-gap: var(--control-gap);
+  --rail-row-gap: var(--detail-gap);
+  --rail-divider-gap: var(--item-gap);
+  --rail-project-gap: var(--control-gap);
+  --rail-host-gap: var(--group-gap);
   --tree-indent: var(--s5);
-  --tree-icon: 20px;
-  --tree-action: 32px;
-  --tree-hit-inset: calc((var(--row) - var(--tree-action)) / 2);
+  --tree-icon: var(--s5);
+  --tree-action: var(--hit);
+  --tree-hit-inset: calc(var(--row-inset) + (var(--tree-icon) - var(--tree-action)) / 2);
   --action-face: var(--s6);
   --status-size: var(--s2);
   --status-spinner: var(--s3);
-  --rail-footer: 64px;
-  --overlay-gap: var(--s2);
-  --edge-gap: var(--s3);
+  --rail-footer-row: calc(2 * var(--row-inset) + var(--tree-icon));
+  --rail-footer: calc(2 * var(--rail-inset) + var(--rail-footer-row));
+
+  /* 桌面新对话、项目列表与会话操作共用的对齐规则。 */
+  --choice-width: 400px;
+  --choice-inset: var(--block-gap);
+  --choice-row: var(--s12);
+  --choice-radius: var(--radius);
+  --project-row: 64px;
+  --project-compact-row: var(--s12);
+  --project-row-gap: var(--control-gap);
+  --project-radius: var(--radius-panel);
+  --choice-key-width: var(--s6);
+  --choice-key-height: var(--s5);
+  --choice-status-height: var(--s9);
+  --session-menu-width: 224px;
+  --session-menu-min: 192px;
+  --session-menu-radius: var(--menu-radius);
+  --session-menu-icon: var(--s4);
+  --session-menu-divider: var(--s4);
+  --session-dialog-width: var(--dialog-width);
+  --session-dialog-radius: var(--radius-dialog);
   --picker-width: 600px;
   --picker-height: 576px;
-  --field-gap: var(--s5);
-  --rail-inset: var(--s3);
-  --row-inset: var(--s3);
-  --menu-inset: var(--s2);
-  --card-inset: var(--s5);
-  --dialog-inset: var(--s6);
-  --reply-gap: var(--s5);
-  --turn-gap: var(--s10);
-  --gutter: var(--s6);
-  --pad: var(--s6);
+  --picker-filter-width: 128px;
+  --picker-key-height: var(--s5);
+  --picker-indent: var(--block-gap);
+  --picker-section-gap: var(--item-gap);
+  --menu-inset: var(--control-gap);
+  --menu-radius: calc(var(--radius) + var(--menu-inset));
+  --card-inset: var(--field-gap);
+  --dialog-inset: var(--group-gap);
+  --dialog-width: 368px;
+  --dialog-header: var(--s6);
+  --dialog-action-gap: var(--group-gap);
 
   --caption: 12px; --secondary: 13px; --ui: 14px; --body: 16px; --title: 18px;
   --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   --mono: "JetBrains Mono", "PingFang SC", monospace;
-  --rail: 268px;
-  --bar: 52px;
-  --hit: 32px;
-  --row: 36px;
-  --pane-min-width: 240px;
-  --pane-min-height: 272px;
-  --pane-gap: var(--s2);
-  --pane-radius: var(--s4);
   --nav-selected: var(--surface);
   /* 输入框内的正文、工具组和嵌套控件分别对齐。 */
+  --thread-width: 760px;
+  --thread-edge-gap: var(--item-gap);
+  --welcome-icon: var(--s9);
+  --message-icon: var(--s4);
+  --message-action: var(--s7);
+  --message-time-width: var(--s10);
+  --message-meta-gap: var(--detail-gap);
+  --code-inset: var(--item-gap);
+  --list-indent: var(--s5);
+  --bubble-radius: var(--s5);
   --composer-inset: var(--control-gap);
   --composer-text-inset: var(--block-gap);
   --composer-row-gap: var(--item-gap);
   --composer-tool-gap: var(--control-gap);
-  --composer-radius: var(--s3);
-  --composer-control-radius: var(--s2);
+  --composer-control-radius: var(--radius);
+  --composer-radius: calc(var(--composer-control-radius) + var(--composer-inset));
+  --recipient-height: calc(var(--s9) + 2 * var(--control-gap));
   --composer-line: var(--s6);
   --composer-limit: 144px;
-  --composer: calc(var(--block-gap) + var(--composer-line) + var(--composer-row-gap) + var(--hit) + var(--composer-inset));
+  --composer: calc(var(--composer-text-inset) + var(--composer-line) + var(--composer-row-gap) + var(--hit) + var(--composer-inset));
   --send-face: var(--s8);
   --settings-width: 688px;
+  --settings-header: var(--s10);
   --settings-gap: var(--s6);
-  --settings-inset: var(--s4);
+  --settings-inset: var(--block-gap);
   --settings-row: 56px;
   --settings-field: 144px;
   --agent-field: 176px;
   --form-height: var(--s10);
-  --menu-row: var(--s9);
-  --menu-gap: var(--s1);
+  --menu-row: var(--row);
+  --menu-gap: var(--detail-gap);
   --menu-trailing: var(--s4);
-  --field-inset: var(--s3);
-  --bubble-inset: var(--s4);
-  --bubble-vertical: var(--s2);
-  --radius: 8px;
-  --radius-panel: 12px;
-  --radius-dialog: 16px;
-  --menu-radius: calc(var(--radius) + var(--menu-inset));
+  --option-inset: var(--detail-gap);
+  --field-inset: calc(var(--menu-inset) + var(--option-inset));
+  --bubble-inset: var(--block-gap);
+  --bubble-vertical: var(--control-gap);
   --rule: 1px;
   --chat: var(--body);
   --term: var(--ui);
@@ -125,17 +192,17 @@
   --shadow: 0 4px 16px #0002;
 }
 @media (max-width:1160px) {
-  :root { --rail: 244px; --gutter: var(--s6) }
+  :root { --rail: var(--rail-compact); --gutter: var(--s6) }
 }
 @media (max-width:760px) {
   :root {
-    --rail: 320px;
-    --tree-action: 44px; --bar: 56px; --hit: 44px; --row: 44px;
+    --rail: var(--drawer-width);
+    --tree-action: 44px; --tree-hit-inset: 0px; --bar: 56px; --hit: 44px; --row: 44px;
     --composer-radius: var(--s4); --send-face: var(--s9);
     --settings-inset: var(--s3); --settings-field: 128px; --settings-row: 60px;
     --agent-field: 168px; --form-height: var(--s11);
     --menu-row: var(--s12); --bubble-inset: var(--s3);
-    --pane-gap: 0px; --pane-radius: 0px; --pad: var(--s4); --gutter: var(--s4); --card-inset: var(--s4);
+    --window-inset: 0px; --pane-gap: 0px; --pane-radius: 0px; --pad: var(--s4); --gutter: var(--s4); --card-inset: var(--s4);
     --dialog-inset: var(--s5); --turn-gap: var(--s8); --reply-gap: var(--s4);
     --section-gap: var(--s6); --group-gap: var(--s5);
   }

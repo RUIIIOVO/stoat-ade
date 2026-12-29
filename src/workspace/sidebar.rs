@@ -57,6 +57,7 @@ fn reveal(lines: &mut [Line], fraction: f32, open: bool) {
 fn rows(ctx: &Context, app: &App) -> Vec<Line> {
     let nav = &app.workspace_ui;
     let hosts = &app.state.settings.hosts;
+    let show_hosts = app.show_host_names();
     let expand = |row: Row, open: bool| {
         ctx.animate_bool_with_time_and_easing(Id::new(("sidebar-fold", row)), open, 0.19, |t| {
             t * t * (3. - 2. * t)
@@ -64,11 +65,11 @@ fn rows(ctx: &Context, app: &App) -> Vec<Line> {
     };
     let mut out = Vec::new();
     for (n, host) in hosts.iter().enumerate() {
-        let host_open = hosts.len() == 1 || !nav.folded_hosts.contains(&host.id);
-        if hosts.len() > 1 {
+        let host_open = !show_hosts || !nav.folded_hosts.contains(&host.id);
+        if show_hosts {
             out.push(Line::new(
                 Row::Host(host.id),
-                if n == 0 { 0. } else { sp::GROUP_GAP },
+                if n == 0 { 0. } else { sp::RAIL_HOST_GAP },
             ));
         }
         let host_progress = expand(Row::Host(host.id), host_open);
@@ -78,15 +79,20 @@ fn rows(ctx: &Context, app: &App) -> Vec<Line> {
         let host_start = out.len();
         for (index, space) in app
             .state
-            .spaces
-            .iter()
+            .projects()
             .filter(|s| s.host == host.id)
             .enumerate()
         {
             let folder = Row::Folder(space.id);
             out.push(Line::new(
                 folder,
-                if index == 0 { 0. } else { sp::CONTROL_GAP },
+                if index > 0 {
+                    sp::RAIL_PROJECT_GAP
+                } else if show_hosts {
+                    sp::RAIL_ROW_GAP
+                } else {
+                    0.
+                },
             ));
             let open = !nav.folded_spaces.contains(&space.id);
             let progress = expand(folder, open);
@@ -94,7 +100,12 @@ fn rows(ctx: &Context, app: &App) -> Vec<Line> {
                 continue;
             }
             let start = out.len();
-            let ids: Vec<_> = space.tabs.iter().flat_map(Layout::leaves).collect();
+            let ids: Vec<_> = space
+                .tabs
+                .iter()
+                .flat_map(Layout::leaves)
+                .filter(|&id| app.state.in_sidebar(id))
+                .collect();
             let count = ids.len();
             if count > 6 {
                 let more = Row::More(space.id, count - 5);
@@ -106,20 +117,24 @@ fn rows(ctx: &Context, app: &App) -> Vec<Line> {
                     .filter(|id| ids[5..].contains(id))
                     .unwrap_or(ids[4]);
                 for (i, id) in ids.into_iter().enumerate() {
-                    let mut line = Line::new(Row::Session(id), 0.);
+                    let mut line = Line::new(Row::Session(id), sp::RAIL_ROW_GAP);
                     if i >= 4 && id != pinned {
                         if !all && extra == 0. {
                             continue;
                         }
+                        line.gap *= extra;
                         line.height *= extra;
                         line.opacity = extra;
                         line.navigable = all;
                     }
                     out.push(line);
                 }
-                out.push(Line::new(more, 0.));
+                out.push(Line::new(more, sp::RAIL_ROW_GAP));
             } else {
-                out.extend(ids.into_iter().map(|id| Line::new(Row::Session(id), 0.)));
+                out.extend(
+                    ids.into_iter()
+                        .map(|id| Line::new(Row::Session(id), sp::RAIL_ROW_GAP)),
+                );
             }
             reveal(&mut out[start..], progress, open);
         }
@@ -218,167 +233,109 @@ fn keys(ui: &Ui, app: &mut App, items: &[Row]) -> Option<Key> {
     None
 }
 
-fn key_hint(p: &Painter, slot: Rect, key: &str, amount: f32, c: &Palette) {
-    if amount <= 0. || key.is_empty() {
-        return;
+// The rail owns the margin outside the highlight. Rows own the padding
+// inside it. Both action columns are centered on the same size icon box.
+pub(crate) struct Columns {
+    pub rows: Rect,
+    pub icon: f32,
+}
+
+impl Columns {
+    pub fn new(area: Rect) -> Self {
+        let rows = area.shrink2(vec2(sp::RAIL_INSET, 0.));
+        Self {
+            rows,
+            icon: rows.left() + sp::ROW_INSET + sp::TREE_ICON / 2.,
+        }
     }
-    let color = c.muted.gamma_multiply(amount);
-    let text = p.layout_no_wrap(key.to_owned(), FontId::proportional(12.), color);
-    let width = (text.size().x / sp::DETAIL_GAP).ceil() * sp::DETAIL_GAP + sp::CONTROL_GAP;
-    if width <= slot.width() {
-        let cap = rect(slot.right() - width, slot.center().y - 10., width, 20.);
-        p.rect_stroke(
-            cap,
-            4,
-            (1., c.line.gamma_multiply(amount)),
-            StrokeKind::Inside,
-        );
-        p.galley(cap.center() - text.size() / 2., text, color);
+
+    pub fn row(&self, top: f32, height: f32) -> Rect {
+        rect(self.rows.left(), top, self.rows.width(), height)
+    }
+
+    fn action(&self, row: Rect, width: f32) -> Rect {
+        let center = self.rows.right() - (self.icon - self.rows.left());
+        rect(
+            center + sp::HIT / 2. - width,
+            row.center().y - sp::HIT / 2.,
+            width,
+            sp::HIT,
+        )
+    }
+
+    pub fn text(&self) -> f32 {
+        self.icon + sp::TREE_ICON / 2. + sp::ITEM_GAP
     }
 }
 
-fn shortcut(
-    ui: &Ui,
-    app: &App,
-    area: Rect,
-    glyph: &str,
-    action: &str,
-    name: &str,
-    c: &Palette,
-) -> bool {
+fn shortcut(ui: &Ui, area: Rect, (glyph, action, name): (&str, &str, &str), c: &Palette) -> bool {
     let response = hit(ui, area, action);
     describe(ui, &response, name);
     let hot = crate::visual::hover(&response);
     let p = ui.painter();
     if hot > 0. {
-        p.rect_filled(area, 8, c.hover.gamma_multiply(hot));
+        p.rect_filled(area, sp::RADIUS, c.hover.gamma_multiply(hot));
     }
-    icon(
-        p,
-        area.left_center() + vec2(sp::ROW_INSET + sp::TREE_ICON / 2., 0.),
-        glyph,
-        20.,
-        c.muted,
-    );
-    let mut slot = area.shrink2(vec2(sp::ROW_INSET, 0.));
-    slot.min.x += sp::TREE_ICON + sp::ITEM_GAP;
-    let width = label(
-        p,
-        slot,
-        name,
-        14.,
-        if action == "settings" { c.muted } else { c.ink },
-    );
-    slot.min.x += width + sp::CONTROL_GAP;
-    key_hint(p, slot, &app.state.settings.key(action), hot, c);
+    let slot = area.shrink2(vec2(sp::ROW_INSET, 0.));
+    let color = if action == "settings" { c.muted } else { c.ink };
+    navigation_label(p, slot, glyph, name, color, c);
     response.clicked()
 }
 
-fn workspace_header(ui: &Ui, app: &mut App, area: Rect, c: &Palette) -> bool {
+fn workspace_header(ui: &Ui, app: &App, area: Rect, columns: &Columns, c: &Palette) -> bool {
     let p = ui.painter();
+    let slot = area.shrink2(vec2(sp::ROW_INSET, 0.));
     p.hline(
-        (area.left() + sp::RAIL_INSET)..=(area.right() - sp::RAIL_INSET),
-        area.top() - sp::CONTROL_GAP,
+        slot.x_range(),
+        area.top() - sp::RAIL_DIVIDER_GAP,
         (1., c.line),
     );
-    let heading = label(
-        p,
-        area.shrink2(vec2(sp::RAIL_INSET, 0.)),
-        tr(app, "工作空间", "Workspaces"),
-        13.,
-        c.muted,
-    );
-    let action = rect(
-        area.right() - 72.,
-        area.center().y - sp::HIT / 2.,
-        72.,
-        sp::HIT,
-    );
-    let response = hit(ui, action, "new-workspace");
-    let title = tr(app, "新建工作空间", "New workspace");
-    describe(ui, &response, title);
+    label(p, slot, tr(app, "项目", "Projects"), 13., c.muted);
+    let action = columns.action(area, sp::HIT);
+    let response = add_project_button(ui, app, action, c);
     let focus = app.workspace_ui.tree == Some(Row::NewWorkspace);
-    let hover = crate::visual::hover(&response);
-    let color = if focus {
-        c.accent
-    } else {
-        c.muted.lerp_to_gamma(c.ink, hover)
-    };
-    p.rect_filled(
-        action,
-        8,
-        if focus {
-            c.selected
-        } else {
-            c.hover.gamma_multiply(hover)
-        },
-    );
     if focus || response.has_focus() {
-        p.rect_stroke(action, 8, (1., c.accent), StrokeKind::Inside);
+        p.circle_stroke(action.center(), sp::ACTION_FACE / 2., (1., c.accent));
     }
-    icon(
-        p,
-        action.left_center() + vec2(16., 0.),
-        "folder-plus",
-        16.,
-        color,
-    );
-    label(
-        p,
-        rect(action.left() + 32., action.top(), 40., action.height()),
-        tr(app, "新建", "New"),
-        13.,
-        color,
-    );
-    let mut slot = area;
-    slot.min.x += sp::RAIL_INSET + heading + sp::CONTROL_GAP;
-    slot.max.x = action.left() - sp::CONTROL_GAP;
-    let amount = crate::visual::fade(
-        ui.ctx(),
-        response.id.with("key"),
-        focus || response.hovered() || response.has_focus(),
-    );
-    key_hint(p, slot, &app.state.settings.key("space"), amount, c);
     response.clicked()
 }
 
 pub(super) fn show(ui: &mut Ui, app: &mut App, area: Rect, c: &Palette) {
     let mut ui = within(ui, area, "sidebar");
-    let x = area.left() + sp::RAIL_INSET;
+    let columns = Columns::new(area);
     let y = area.top();
-    let w = area.width() - 2. * sp::RAIL_INSET;
+    let w = columns.rows.width();
     let native = native_row_height(ui.ctx());
-    let height = if native > 0. { ROW } else { BAR };
-    let brand_top = y + native;
+    let height = if native > 0. {
+        sp::RAIL_SHORTCUT_ROW
+    } else {
+        BAR
+    };
+    let brand_top = y + native.max(sp::WINDOW_INSET);
     let mid = brand_top + height / 2.;
-    let shortcuts_top = brand_top + height + sp::CONTROL_GAP;
-    let toggle = rect(
-        x + w - (ROW + sp::HIT) / 2.,
-        mid - sp::HIT / 2.,
-        sp::HIT,
-        sp::HIT,
-    );
-    if native > 0. {
-        let start = ui.ctx().content_rect().left() + window_controls(&ui);
+    let shortcuts_top = brand_top + height + sp::RAIL_SHORTCUT_GAP;
+    let footer_top = area.bottom() - sp::RAIL_INSET - sp::RAIL_FOOTER_ROW;
+    let toggle = sidebar_toggle_rect(&ui);
+    // Without a native title bar the brand shares the toggle's row.
+    let (start, offset) = if native > 0. {
+        let start = toggle.right();
         drag_title(&ui, rect(start, y, area.right() - start, native));
-    }
+        (area.left(), 0.)
+    } else {
+        (toggle.right(), toggle.width() + sp::TITLE_CLUSTER_GAP)
+    };
     let header = within(
         &mut ui,
-        rect(area.left(), brand_top, area.width(), height),
+        rect(start, brand_top, (area.right() - start).max(0.), height),
         "brand",
     );
-    drag_title(
-        &header,
-        rect(area.left(), brand_top, toggle.left() - area.left(), height),
-    );
-    // Align the mark and name to the same icon and text columns as New chat.
-    let icon_x = x + sp::ROW_INSET + sp::TREE_ICON / 2.;
-    let name_left = x + sp::ROW_INSET + sp::TREE_ICON + sp::ITEM_GAP;
+    drag_title(&header, header.max_rect());
+    let name_left = columns.text() + offset;
     icon(
         header.painter(),
-        pos2(icon_x, mid),
+        pos2(columns.icon + offset, mid),
         "stoat",
-        sp::ACTION_FACE,
+        sp::RAIL_BRAND_SIZE,
         Color32::WHITE,
     );
     label(
@@ -386,53 +343,39 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, area: Rect, c: &Palette) {
         rect(
             name_left,
             brand_top,
-            toggle.left() - sp::ITEM_GAP - name_left,
+            columns.rows.right() - sp::ITEM_GAP - name_left,
             height,
         ),
         "Stoat",
         16.,
         c.ink,
     );
-    if tool(
-        &header,
-        toggle,
-        "sidebar",
-        tr(app, "收起侧栏", "Hide sidebar"),
-        18.,
-        c,
-    )
-    .clicked()
-    {
-        if !app.workspace_ui.drawer {
-            app.state.collapsed = true;
-        }
-        app.workspace_ui.close_tree();
-        app.focus = app.state.auto_focus_target();
-        ui.ctx().request_repaint();
-    }
-    for (top, glyph, key, name) in [
+    for (row, glyph, action, name) in [
         (
-            shortcuts_top,
+            columns.row(shortcuts_top, sp::RAIL_SHORTCUT_ROW),
             "square-pen",
             "new",
             tr(app, "新对话", "New chat"),
         ),
         (
-            shortcuts_top + ROW,
+            columns.row(
+                shortcuts_top + sp::RAIL_SHORTCUT_ROW + sp::RAIL_ROW_GAP,
+                sp::RAIL_SHORTCUT_ROW,
+            ),
             "search",
             "search",
             tr(app, "搜索", "Search"),
         ),
         (
-            area.bottom() - sp::RAIL_INSET - ROW,
+            columns.row(footer_top, sp::RAIL_FOOTER_ROW),
             "settings",
             "settings",
             tr(app, "设置", "Settings"),
         ),
     ] {
-        if shortcut(&ui, app, rect(x, top, w, ROW), glyph, key, name, c) {
+        if shortcut(&ui, row, (glyph, action, name), c) {
             app.workspace_ui.close_tree();
-            app.action(key);
+            app.action(action);
             return;
         }
     }
@@ -457,17 +400,20 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, area: Rect, c: &Palette) {
         .chain(lines.iter().filter(|l| l.navigable).map(|l| l.row))
         .collect();
     let key = keys(&ui, app, &items);
-    let header = rect(x, shortcuts_top + 2. * ROW + sp::BLOCK_GAP, w, ROW);
+    let header = columns.row(
+        shortcuts_top + 2. * sp::RAIL_SHORTCUT_ROW + sp::RAIL_ROW_GAP + 2. * sp::RAIL_DIVIDER_GAP,
+        ROW,
+    );
     if app.workspace_ui.tree == Some(Row::NewWorkspace) {
         app.workspace_ui.scroll_to_tree = false;
     }
-    if workspace_header(&ui, app, header, c) {
+    if workspace_header(&ui, app, header, &columns, c) {
         choose(app, Row::NewWorkspace);
         return;
     }
     let list = Rect::from_min_max(
         header.left_bottom(),
-        pos2(x + w, area.bottom() - ROW - sp::RAIL_INSET - sp::BLOCK_GAP),
+        pos2(header.right(), footer_top - sp::BLOCK_GAP),
     );
     let mut tree = within(&mut ui, list, "directories");
     tree.spacing_mut().item_spacing.y = 0.;
@@ -496,6 +442,12 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, area: Rect, c: &Palette) {
                         c.surface.gamma_multiply(line.opacity),
                     );
                 }
+                if let Row::Folder(id) = row
+                    && app.workspace_ui.pending_project == Some(id)
+                {
+                    ui.scroll_to_rect(area, None);
+                    app.workspace_ui.pending_project = None;
+                }
                 if app.workspace_ui.scroll_to_tree
                     && (focused || selected && !app.workspace_ui.tree_focused())
                 {
@@ -516,16 +468,38 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, area: Rect, c: &Palette) {
                         app,
                         row,
                         area,
+                        &columns,
                         c,
                         if focused { key } else { None },
                     );
+                }
+            }
+            if egui::DragAndDrop::has_payload_of_type::<dock::Session>(ui.ctx())
+                && let Some(pos) = ui.input(|i| i.pointer.latest_pos())
+                && list.contains(pos)
+            {
+                let edge = 26.;
+                let step = (edge - (pos.y - list.top())).max(0.)
+                    - (edge - (list.bottom() - pos.y)).max(0.);
+                if step != 0. {
+                    ui.scroll_with_delta(vec2(0., step * 0.5));
+                    ui.ctx().request_repaint();
                 }
             }
             ui.add_space(sp::GROUP_GAP);
         });
 }
 
-fn entry(ui: &mut Ui, app: &mut App, row: Row, area: Rect, c: &Palette, key: Option<Key>) {
+fn entry(
+    ui: &mut Ui,
+    app: &mut App,
+    row: Row,
+    area: Rect,
+    columns: &Columns,
+    c: &Palette,
+    key: Option<Key>,
+) {
+    drop_entry(ui, app, row, area, c);
     let focus = app.workspace_ui.tree == Some(row);
     let selected = matches!(row,Row::Session(id) if Some(id)==app.state.active);
     let hot = ui.rect_contains_pointer(area);
@@ -574,11 +548,18 @@ fn entry(ui: &mut Ui, app: &mut App, row: Row, area: Rect, c: &Palette, key: Opt
             (
                 s.name.clone(),
                 glyph,
-                app.online(s.host).then_some(Target::New(id)),
+                Some(Target::New(id)),
                 Some(Target::Folder(id)),
                 14.,
             )
         }
+        Row::Session(id) if app.state.selectors.contains_key(&id) => (
+            app.state.selector_title(id).to_owned(),
+            "square-pen",
+            Some(Target::Session(id)),
+            Some(Target::Session(id)),
+            14.,
+        ),
         Row::Session(id) => {
             let Some(s) = app.state.panes.get(&id) else {
                 return;
@@ -587,45 +568,32 @@ fn entry(ui: &mut Ui, app: &mut App, row: Row, area: Rect, c: &Palette, key: Opt
             (
                 name,
                 s.kind.icon(),
-                Some(Target::Pane(id)),
-                Some(Target::Pane(id)),
+                Some(Target::Session(id)),
+                Some(Target::Session(id)),
                 14.,
             )
         }
         Row::More(id, count) => {
             let expanded = app.workspace_ui.expanded.contains(&id);
             let title = if expanded {
-                tr(app, "收起列表", "Show less").to_owned()
+                tr(app, "收起会话", "Show less").to_owned()
             } else if app.state.settings.zh() {
-                format!("另有 {count} 个会话")
+                format!("展开剩余 {count} 个会话")
             } else {
                 format!("Show {count} more")
             };
-            (
-                title,
-                if expanded {
-                    "chevron-up"
-                } else {
-                    "chevron-down"
-                },
-                None,
-                None,
-                13.,
-            )
+            (title, "", None, None, 14.)
         }
         _ => return,
     };
     let indent = matches!(row, Row::Session(_) | Row::More(..));
-    let leading = sp::ROW_INSET + if indent { sp::TREE_INDENT } else { 0. };
-    let center = area.left_center() + vec2(leading + sp::TREE_ICON / 2., 0.);
-    let x = area.left()
-        + leading
-        + sp::TREE_ICON
-        + if indent {
-            sp::CONTROL_GAP
-        } else {
-            sp::ITEM_GAP
-        };
+    let icon_x = columns.icon + if indent { sp::TREE_INDENT } else { 0. };
+    let center = pos2(icon_x, area.center().y);
+    let x = if indent {
+        icon_x + sp::TREE_ICON / 2. + sp::CONTROL_GAP
+    } else {
+        columns.text()
+    };
     let reconnect = matches!(row,Row::Host(id) if !app.online(id));
     let button_width = if reconnect && !app.state.settings.zh() {
         88.
@@ -634,26 +602,37 @@ fn entry(ui: &mut Ui, app: &mut App, row: Row, area: Rect, c: &Palette, key: Opt
     } else {
         sp::HIT
     };
-    let button = rect(
-        area.right() - button_width - (ROW - sp::HIT) / 2.,
-        area.center().y - sp::HIT / 2.,
-        button_width,
-        sp::HIT,
-    );
+    let button = columns.action(area, button_width);
     let text_right = if action.is_some() {
-        button.left() - 4.
+        button.left() - sp::DETAIL_GAP
     } else {
-        area.right() - 8.
+        area.right() - sp::ROW_INSET
     };
     let label_area = rect(x, area.top(), text_right - x, ROW);
-    if matches!(row, Row::Session(_)) {
+    if let Row::More(space, _) = row {
+        crate::visual::chevron(
+            p,
+            Id::new(("more-sessions", space)),
+            center,
+            crate::visual::Chevron::Menu,
+            app.workspace_ui.expanded.contains(&space),
+            c.muted,
+        );
+    } else if let Row::Session(id) = row
+        && let Some(pane) = app.state.panes.get(&id)
+    {
         agent(p, center, glyph, 20., selected);
+        if pane.shell && pane.kind != Kind::Terminal {
+            let at = center + vec2(7., 6.);
+            p.circle_filled(at, 7., c.panel);
+            icon(p, at, "terminal", 12., c.muted);
+        }
     } else {
         icon(
             p,
             center,
             glyph,
-            if matches!(row, Row::Host(_) | Row::More(..)) {
+            if matches!(row, Row::Host(_)) {
                 16.
             } else {
                 18.
@@ -675,9 +654,14 @@ fn entry(ui: &mut Ui, app: &mut App, row: Row, area: Rect, c: &Palette, key: Opt
             c.ink
         },
     );
-    let title = rect(area.left(), area.top(), text_right - area.left() + 4., ROW);
+    let title = rect(
+        area.left(),
+        area.top(),
+        text_right - area.left() + sp::DETAIL_GAP,
+        ROW,
+    );
     let response = if let Row::Session(id) = row
-        && app.online(app.state.panes[&id].host)
+        && !app.launching.contains(&id)
     {
         let response = ui
             .interact(
@@ -711,7 +695,7 @@ fn entry(ui: &mut Ui, app: &mut App, row: Row, area: Rect, c: &Palette, key: Opt
         open(app, popup::Anchor::Pointer(point), target);
         return;
     }
-    if clipped {
+    if clipped && !app.workspace_ui.session_pointer && app.workspace_ui.menu.is_none() {
         response.on_hover_text(&name);
     }
     if key == Some(Key::F2)
@@ -744,7 +728,7 @@ fn entry(ui: &mut Ui, app: &mut App, row: Row, area: Rect, c: &Palette, key: Opt
             response.id,
             response.hovered() || response.has_focus() || menu_open,
         );
-        let mut tip = tr(app, "新建标签页", "New tab");
+        let mut tip = tr(app, "新对话", "New chat");
         match row {
             Row::Host(_) if reconnect => {
                 tip = tr(app, "重连", "Reconnect");
@@ -760,24 +744,26 @@ fn entry(ui: &mut Ui, app: &mut App, row: Row, area: Rect, c: &Palette, key: Opt
                 );
             }
             Row::Host(_) => {
-                tip = tr(app, "新建工作空间", "New workspace");
-                crate::visual::row_action(p, button.center(), "folder-plus", hover, visible, c);
+                tip = tr(app, "添加项目", "Add project");
+                crate::visual::row_action(p, button.center(), "plus", hover, visible, c);
             }
-            Row::Folder(_) => crate::visual::row_action(
-                p,
-                button.center(),
-                "plus",
-                hover,
-                0.72 + 0.28 * visible,
-                c,
-            ),
+            Row::Folder(_) => {
+                crate::visual::row_action(p, button.center(), "square-pen", hover, visible, c)
+            }
             Row::Session(id) => {
-                let s = &app.state.panes[&id];
-                tip = tr(app, "会话操作", "Session actions");
-                crate::visual::row_action(p, button.center(), "more-horizontal", hover, visible, c);
-                if visible < 1. && app.online(s.host) {
+                tip = tr(app, "更多选项", "More options");
+                let pane = app.state.panes.get(&id).filter(|s| app.online(s.host));
+                let more = if pane.is_some_and(keep_status_visible) {
+                    0.
+                } else {
+                    visible
+                };
+                crate::visual::row_action(p, button.center(), "more-horizontal", hover, more, c);
+                if more < 1.
+                    && let Some(s) = pane
+                {
                     let mut status = within(ui, button, "session-status");
-                    status.multiply_opacity(1. - visible);
+                    status.multiply_opacity(1. - more);
                     mark(&status, button.center(), s.status, s.read, c);
                 }
             }
@@ -785,14 +771,77 @@ fn entry(ui: &mut Ui, app: &mut App, row: Row, area: Rect, c: &Palette, key: Opt
         }
         if response.clicked() || matches!(key, Some(Key::Plus | Key::Equals)) {
             open(app, button, target);
+            return;
         }
-        let hint = if let Row::Session(id) = row
-            && let Some(status) = status_label(app, id)
-        {
-            format!("{status} · {tip}")
+        // Keep the accessible button name independent from the visible tip.
+        let description = format!("{tip} · {name}");
+        describe(ui, &response, &description);
+        if menu_open || app.workspace_ui.session_pointer || !response.hovered() {
+            return;
+        }
+        if let Row::Session(id) = row {
+            if let Some(status) = status_tip(app, id) {
+                response.on_hover_text(if clipped {
+                    format!("{name}\n{status}")
+                } else {
+                    status
+                });
+            } else if clipped {
+                response.on_hover_text(name);
+            }
         } else {
-            format!("{tip} · {name}")
-        };
-        describe(ui, &response, &hint);
+            response.on_hover_text(description);
+        }
+    }
+}
+
+fn drop_entry(ui: &Ui, app: &mut App, row: Row, area: Rect, c: &Palette) {
+    let Some(source) = egui::DragAndDrop::payload::<dock::Session>(ui.ctx()).map(|p| p.0) else {
+        return;
+    };
+    if !ui.is_enabled()
+        || !ui.rect_contains_pointer(area)
+        || app.workspace_ui.modal_open()
+        || ui.input(|i| !i.focused || i.key_pressed(Key::Escape) || i.pointer.secondary_pressed())
+    {
+        return;
+    }
+    let (project, anchor) = match row {
+        Row::Folder(id) => (id, None),
+        Row::Session(id) if id != source => {
+            let Some(project) = app.state.project_of(id) else {
+                return;
+            };
+            let after = ui.input(|i| {
+                i.pointer
+                    .latest_pos()
+                    .is_some_and(|p| p.y > area.center().y)
+            });
+            (project, Some((id, after)))
+        }
+        _ => return,
+    };
+    if !app.state.selectors.contains_key(&source) && app.state.project_of(source) != Some(project) {
+        ui.ctx().set_cursor_icon(CursorIcon::NotAllowed);
+        return;
+    }
+    if let Some((_, after)) = anchor {
+        ui.painter().hline(
+            area.x_range(),
+            if after {
+                area.bottom() - 1.
+            } else {
+                area.top() + 1.
+            },
+            (2., c.accent),
+        );
+    } else {
+        ui.painter()
+            .rect_stroke(area, 8, (1.5, c.accent), StrokeKind::Inside);
+    }
+    if ui.input(|i| i.pointer.primary_released()) {
+        app.move_entry(source, project, anchor);
+        egui::DragAndDrop::clear_payload(ui.ctx());
+        ui.ctx().request_repaint();
     }
 }

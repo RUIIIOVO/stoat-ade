@@ -273,7 +273,7 @@ internal fun Pairing(
                 TextButton(onClick = { advanced = !advanced }) {
                     Text(t("自定义中继", "Private relay"), color = colors.muted)
                     Spacer(Modifier.width(Spacing.detailGap))
-                    Glyph(if (advanced) R.drawable.ic_chevron_up else R.drawable.ic_chevron_down, 16)
+                    DisclosureArrow(advanced, 16)
                 }
                 if (advanced) RelayImport(w, controller)
             }

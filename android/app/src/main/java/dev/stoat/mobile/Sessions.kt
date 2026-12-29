@@ -279,7 +279,7 @@ internal fun Sessions(
                                         rows.take(4) + active
                                     else rows.take(5)
                                 items(visible, key = { "session:${it.id}" }) { s ->
-                                    Box(treeMotion()) {
+                                    Box(treeMotion().padding(top = Spacing.detailGap)) {
                                         SessionRow(s, s.id == w.active, w.suffix(s)) {
                                             controller.choose(s.id)
                                             go(Page.Home)
@@ -295,18 +295,16 @@ internal fun Sessions(
                                                 .padding(start = Spacing.rowInset + Spacing.treeIndent),
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
-                                            Glyph(
-                                                if (all) R.drawable.ic_chevron_up
-                                                else R.drawable.ic_chevron_down,
-                                                16,
-                                            )
+                                            Box(Modifier.width(Spacing.treeIcon), contentAlignment = Alignment.Center) {
+                                                DisclosureArrow(all, 16)
+                                            }
                                             Spacer(Modifier.width(Spacing.itemGap))
                                             val remaining = rows.size - 5
                                             Text(
-                                                if (all) t("收起列表", "Show less")
+                                                if (all) t("收起会话", "Show less")
                                                 else
                                                     t(
-                                                        "另有 " + remaining + " 个会话",
+                                                        "展开剩余 " + remaining + " 个会话",
                                                         "Show " + remaining + " more",
                                                     ),
                                                 color = colors.muted,
@@ -507,7 +505,7 @@ internal fun NewSession(
                 Box {
                     TextButton(onClick = { hostMenu = true }) {
                         Text(hostName(w, host) + if (hosts.none { it.name == host }) t("（离线）", " (offline)") else "")
-                        Glyph(R.drawable.ic_chevron_down, 14)
+                        DisclosureArrow(hostMenu, 14)
                     }
                     DropdownMenu(expanded = hostMenu, onDismissRequest = { hostMenu = false }) {
                         hosts.forEach { h ->

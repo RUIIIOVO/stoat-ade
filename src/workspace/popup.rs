@@ -5,7 +5,7 @@ pub(super) enum Target {
     Host(u64),
     Folder(u64),
     New(u64),
-    Split(u64),
+    Session(u64),
     Pane(u64),
 }
 
@@ -23,7 +23,7 @@ impl From<Rect> for Anchor {
 
 impl Anchor {
     fn origin(self, screen: Rect, size: egui::Vec2, right_align: bool) -> Pos2 {
-        let bounds = screen.shrink(sp::CONTROL_GAP);
+        let bounds = screen.shrink(sp::OVERLAY_GAP);
         let gap = sp::MENU_GAP;
         let (x, y) = match self {
             Self::Pointer(point) => {
@@ -66,8 +66,13 @@ pub(super) struct Menu {
     anchor: Anchor,
     selection: Option<String>,
     index: usize,
-    axis: Axis,
     keyboard: bool,
+}
+
+pub(super) enum AfterAdd {
+    Project,
+    Chat(Option<Kind>),
+    Select(u64),
 }
 
 pub(super) enum Dialog {
@@ -79,20 +84,20 @@ pub(super) enum Dialog {
     Open {
         host: u64,
         path: String,
-        kind: Option<Kind>,
+        after: AfterAdd,
         first: bool,
     },
 }
 
 impl Dialog {
     pub(super) fn new(host: u64) -> Self {
-        Self::for_kind(host, None)
+        Self::adding(host, AfterAdd::Project)
     }
-    pub(super) fn for_kind(host: u64, kind: Option<Kind>) -> Self {
+    pub(super) fn adding(host: u64, after: AfterAdd) -> Self {
         Self::Open {
             host,
             path: String::new(),
-            kind,
+            after,
             first: true,
         }
     }
@@ -100,51 +105,50 @@ impl Dialog {
 
 fn inherited_path(app: &App, host: u64) -> String {
     app.state
-        .active
-        .and_then(|id| app.state.panes.get(&id))
-        .filter(|p| p.host == host)
-        .map(|p| p.cwd.clone())
+        .current_project()
+        .and_then(|id| app.state.projects().find(|s| s.id == id && s.host == host))
+        .map(|s| s.path.clone())
         .unwrap_or_else(|| "~".to_owned())
 }
 
 pub(super) fn open(app: &mut App, anchor: impl Into<Anchor>, target: Target) {
-    if let Target::Pane(id) = target {
+    if let Target::New(project) = target {
+        app.new_chat(Some(project), None, None);
+        return;
+    }
+    if let Target::Pane(id) | Target::Session(id) = target {
         mark_read(app, id);
     }
     if let Target::Host(id) = target {
         if app.online(id) {
-            app.workspace_ui.open_space(id);
+            app.open_space(id);
         } else {
             app.reconnect(id);
         }
         return;
     }
-    let preferred = match target {
-        Target::New(id) => app
-            .state
-            .spaces
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| app.default_kind(s.host)),
-        Target::Split(id) => app.state.panes.get(&id).map(|p| p.kind),
-        _ => None,
-    };
     app.workspace_ui.menu = Some(Menu {
         target,
         anchor: anchor.into(),
         selection: None,
-        index: KINDS
-            .iter()
-            .position(|kind| Some(*kind) == preferred)
-            .unwrap_or_default(),
-        axis: Axis::X,
+        index: 0,
         keyboard: false,
     });
 }
 
 pub(super) fn rename(app: &mut App, target: Target) {
     let value = match target {
-        Target::Pane(id) => app.state.panes.get(&id).map(|p| (id, p.title.clone())),
+        Target::Pane(id) | Target::Session(id) => app
+            .state
+            .panes
+            .get(&id)
+            .map(|p| (id, p.title.clone()))
+            .or_else(|| {
+                app.state
+                    .selectors
+                    .contains_key(&id)
+                    .then(|| (id, app.state.selector_title(id).to_owned()))
+            }),
         Target::Folder(id) => app
             .state
             .spaces
@@ -193,41 +197,16 @@ pub(super) fn button(
     r.clicked()
 }
 
-fn remember_choice(app: &mut App, host: u64, kind: Kind) {
-    if kind != Kind::Terminal
-        && let Some(h) = app.state.settings.hosts.iter_mut().find(|h| h.id == host)
-        && h.agent.is_none()
-    {
-        h.agent = Some(kind);
-    }
-}
-
-pub(super) fn create(app: &mut App, space: u64, kind: Kind) {
-    if let Some(s) = app.state.spaces.iter().find(|s| s.id == space) {
-        remember_choice(app, s.host, kind);
-        app.workspace_ui.close_tree();
-        app.new_tab(space, kind);
-    }
-}
-
-pub(super) fn number(ctx: &Context) -> Option<usize> {
-    ctx.input_mut(|i| {
-        [Key::Num1, Key::Num2, Key::Num3, Key::Num4]
-            .iter()
-            .position(|&key| i.consume_key(egui::Modifiers::NONE, key))
-    })
-}
-
 #[derive(Clone, Copy)]
 enum Action {
     CopySelection,
+    Open(u64),
     Close(u64),
     Rename,
     View(u64),
     New(u64),
-    Tab(u64, Kind),
-    Divide(u64, Kind),
-    QuickSplit(u64, Axis, Kind),
+    Remove(u64),
+    QuickSplit(u64, Axis),
     Reconnect(u64),
     Zoom(u64),
     Undock(u64),
@@ -237,19 +216,19 @@ impl Action {
     fn shortcut(self) -> Option<&'static str> {
         match self {
             Self::View(_) => Some("view"),
-            Self::QuickSplit(_, Axis::X, _) => Some("right"),
-            Self::QuickSplit(_, Axis::Y, _) => Some("down"),
+            Self::QuickSplit(_, Axis::X) => Some("right"),
+            Self::QuickSplit(_, Axis::Y) => Some("down"),
             Self::Zoom(_) => Some("zoom"),
             Self::Close(_) => Some("close"),
             _ => None,
         }
     }
 
-    fn divider(self, index: usize) -> bool {
+    fn group(self) -> u8 {
         match self {
-            Self::Tab(..) | Self::Divide(..) => index == 3,
-            Self::QuickSplit(_, Axis::X, _) | Self::Close(_) => true,
-            _ => false,
+            Self::QuickSplit(..) | Self::Zoom(_) | Self::Undock(_) => 1,
+            Self::Open(_) | Self::Close(_) | Self::Remove(_) => 2,
+            _ => 0,
         }
     }
 }
@@ -266,11 +245,67 @@ impl WorkspaceUi {
     }
 }
 
+type MenuItem = (&'static str, &'static str, Action);
+
 impl Menu {
-    fn entries(&self, app: &App) -> Vec<(&'static str, &'static str, Action)> {
+    fn split_actions(app: &App, id: u64, items: &mut Vec<MenuItem>) {
+        if let Some((glyph, hint)) = zoom_action(app, id) {
+            items.push((glyph, hint, Action::Zoom(id)));
+            items.push((
+                "external-link",
+                tr(app, "移回独立标签页", "Move to separate tab"),
+                Action::Undock(id),
+            ));
+        }
+    }
+
+    fn session_actions(&self, app: &App, id: u64) -> Vec<MenuItem> {
+        let window = if app.state.closed.contains(&id) {
+            (
+                "external-link",
+                tr(app, "打开会话窗口", "Open session window"),
+                Action::Open(id),
+            )
+        } else {
+            (
+                "x",
+                tr(app, "关闭会话窗口", "Close session window"),
+                Action::Close(id),
+            )
+        };
+        let mut actions = vec![window];
+        if !app.launching.contains(&id) && (app.state.closed.contains(&id) || !app.empty_chat(id)) {
+            actions.push((
+                "trash",
+                tr(app, "从侧边栏移除", "Remove from sidebar"),
+                Action::Remove(id),
+            ));
+        }
+        actions
+    }
+
+    fn entries(&self, app: &App) -> Vec<MenuItem> {
         match self.target {
-            Target::Host(_) => vec![],
-            Target::Pane(id) => {
+            Target::Host(_) | Target::New(_) => vec![],
+            Target::Session(id) | Target::Pane(id) if app.state.selectors.contains_key(&id) => {
+                let mut actions = vec![
+                    ("pencil", tr(app, "重命名", "Rename"), Action::Rename),
+                    (
+                        "columns-2",
+                        tr(app, "向右分屏", "Split right"),
+                        Action::QuickSplit(id, Axis::X),
+                    ),
+                    (
+                        "rows",
+                        tr(app, "向下分屏", "Split down"),
+                        Action::QuickSplit(id, Axis::Y),
+                    ),
+                ];
+                Self::split_actions(app, id, &mut actions);
+                actions.push(("x", tr(app, "关闭窗口", "Close window"), Action::Close(id)));
+                actions
+            }
+            Target::Session(id) | Target::Pane(id) => {
                 let Some(p) = app.state.panes.get(&id) else {
                     return vec![];
                 };
@@ -302,76 +337,63 @@ impl Menu {
                     out.push((
                         "columns-2",
                         tr(app, "向右分屏", "Split right"),
-                        Action::QuickSplit(id, Axis::X, p.kind),
+                        Action::QuickSplit(id, Axis::X),
                     ));
                     out.push((
                         "rows",
                         tr(app, "向下分屏", "Split down"),
-                        Action::QuickSplit(id, Axis::Y, p.kind),
+                        Action::QuickSplit(id, Axis::Y),
                     ));
                 }
-                if matches!(app.state.layout(id), Some(Layout::Split { .. })) {
-                    out.push(if app.state.zoom == Some(id) {
-                        (
-                            "shrink",
-                            tr(app, "还原窗格", "Restore pane"),
-                            Action::Zoom(id),
-                        )
-                    } else {
-                        ("expand", tr(app, "放大窗格", "Zoom pane"), Action::Zoom(id))
-                    });
-                    out.push((
-                        "external-link",
-                        tr(app, "移回独立标签页", "Move to separate tab"),
-                        Action::Undock(id),
-                    ));
-                }
-                if app.online(p.host) {
-                    out.push(("x", tr(app, "关闭窗格", "Close pane"), Action::Close(id)));
-                } else {
+                Self::split_actions(app, id, &mut out);
+                if !app.online(p.host) {
                     out.push((
                         "rotate-ccw",
                         tr(app, "重新连接", "Reconnect"),
                         Action::Reconnect(p.host),
                     ));
                 }
+                if matches!(self.target, Target::Session(_)) {
+                    out.extend(self.session_actions(app, id));
+                }
                 out
             }
             Target::Folder(id) => vec![
-                ("plus", tr(app, "新建标签页", "New tab"), Action::New(id)),
+                ("square-pen", tr(app, "新对话", "New chat"), Action::New(id)),
                 ("pencil", tr(app, "重命名", "Rename"), Action::Rename),
+                (
+                    "trash",
+                    tr(app, "移除项目", "Remove project"),
+                    Action::Remove(id),
+                ),
             ],
-            Target::New(id) | Target::Split(id) => KINDS
-                .into_iter()
-                .map(|kind| {
-                    (
-                        kind.icon(),
-                        kind_label(app, kind),
-                        if matches!(self.target, Target::New(_)) {
-                            Action::Tab(id, kind)
-                        } else {
-                            Action::Divide(id, kind)
-                        },
-                    )
-                })
-                .collect(),
         }
     }
 
     fn show(&mut self, ui: &Ui, app: &mut App, bounds: Rect, rail: f32, c: &Palette) -> bool {
         let ctx = ui.ctx();
-        let items = self.entries(app);
+        let mut items = self.entries(app);
+        if let Target::Pane(id) = self.target {
+            // Right-click only offers context-specific actions and controls
+            // that may have been elided in a narrow split.
+            let narrow = app
+                .workspace_ui
+                .pane_rects
+                .iter()
+                .any(|(pane, area)| *pane == id && area.width() <= 440.);
+            items.retain(|(_, _, action)| match action {
+                Action::CopySelection | Action::Undock(_) | Action::Reconnect(_) => true,
+                Action::QuickSplit(..) | Action::Zoom(_) | Action::View(_) => narrow,
+                _ => false,
+            });
+        }
         if items.is_empty() {
             return true;
         }
         let n = items.len();
         self.index = self.index.min(n - 1);
-        let split = matches!(self.target, Target::Split(_));
-        let new = matches!(self.target, Target::New(_));
-        let pane = matches!(self.target, Target::Pane(_));
-        let mut selected = if new {
-            number(ctx)
-        } else if pane {
+        let pane = matches!(self.target, Target::Pane(_) | Target::Session(_));
+        let mut selected = if pane {
             app.state.settings.action(ctx).and_then(|key| {
                 items
                     .iter()
@@ -380,22 +402,6 @@ impl Menu {
         } else {
             None
         };
-        if let Target::New(id) = self.target
-            && app.state.settings.action(ctx) == Some("new")
-        {
-            if let Some(s) = app.state.spaces.iter().find(|s| s.id == id) {
-                if app.discovering(s.host) {
-                    app.notice(tr(app, "正在检测智能体…", "Detecting agents…"));
-                    return false;
-                }
-                if app.discovery_error(s.host).is_some() {
-                    app.workspace_ui.open_space(s.host);
-                } else {
-                    create(app, id, app.default_kind(s.host));
-                }
-            }
-            return true;
-        }
         ctx.input_mut(|i| {
             if i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
                 self.index = (self.index + 1) % n;
@@ -405,38 +411,47 @@ impl Menu {
                 self.index = (self.index + n - 1) % n;
                 self.keyboard = true;
             }
-            if split {
-                if i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft) {
-                    self.axis = Axis::X;
-                    self.keyboard = true;
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::ArrowRight) {
-                    self.axis = Axis::Y;
-                    self.keyboard = true;
-                }
-            }
             if i.consume_key(egui::Modifiers::NONE, Key::Enter) {
                 selected = Some(self.index);
             }
         });
         let screen = ctx.content_rect();
-        let row_height = if pane { sp::HIT } else { sp::MENU_ROW };
-        let w = if split || (pane && !app.state.settings.zh()) {
-            256.
-        } else {
-            236.
+        let row_height = sp::MENU_ROW;
+        let measure = |name: &str, size| {
+            ui.painter()
+                .layout_no_wrap(name.to_owned(), FontId::proportional(size), c.ink)
+                .size()
+                .x
         };
-        let gaps = items
+        let preferred = if n <= 2 {
+            sp::SESSION_MENU_MIN
+        } else {
+            sp::SESSION_MENU_WIDTH
+        };
+        let base = 2. * (sp::MENU_INSET + sp::ROW_INSET) + sp::SESSION_MENU_ICON + sp::ITEM_GAP;
+        let needed = items
             .iter()
-            .enumerate()
-            .filter(|(i, (_, _, item))| item.divider(*i))
-            .count();
-        let h = 2. * sp::MENU_INSET + n as f32 * row_height + gaps as f32 * sp::CONTROL_GAP;
-        let origin = self.anchor.origin(
-            screen,
-            vec2(w, h),
-            new || matches!(self.target, Target::Folder(_)),
-        );
+            .map(|(_, title, action)| {
+                let key = action
+                    .shortcut()
+                    .map(|binding| app.state.settings.key(binding))
+                    .unwrap_or_default();
+                base + measure(title, 14.)
+                    + if key.is_empty() {
+                        0.
+                    } else {
+                        sp::GROUP_GAP + measure(&key, 12.)
+                    }
+            })
+            .fold(preferred, f32::max);
+        let w = sp::ceil_to_grid(needed).min(screen.width() - 2. * sp::OVERLAY_GAP);
+        let divider = |i: usize| i > 0 && items[i - 1].2.group() != items[i].2.group();
+        let gaps = (0..n).filter(|i| divider(*i)).count();
+        let h =
+            2. * sp::MENU_INSET + n as f32 * row_height + gaps as f32 * sp::SESSION_MENU_DIVIDER;
+        let origin =
+            self.anchor
+                .origin(screen, vec2(w, h), matches!(self.target, Target::Folder(_)));
         let mut preview = None;
         let area = egui::Area::new(Id::new("workspace-menu"))
             .order(egui::Order::Foreground)
@@ -449,7 +464,7 @@ impl Menu {
             .backdrop_color(Color32::TRANSPARENT)
             .frame(
                 crate::visual::popup_frame(&ctx.style(), sp::MENU_INSET)
-                    .corner_radius(16)
+                    .corner_radius(sp::SESSION_MENU_RADIUS)
                     .fill(c.surface),
             )
             .show(ctx, |ui| {
@@ -457,18 +472,18 @@ impl Menu {
                 ui.set_min_size(vec2(w - 2. * sp::MENU_INSET, h - 2. * sp::MENU_INSET));
                 let mut y = start.y;
                 for (index, (glyph, title, item)) in items.iter().enumerate() {
-                    if item.divider(index) {
+                    if divider(index) {
                         ui.painter().rect_filled(
                             rect(
                                 start.x + sp::CONTROL_GAP,
-                                y + sp::DETAIL_GAP,
-                                w - 4. * sp::CONTROL_GAP,
+                                y + sp::SESSION_MENU_DIVIDER / 2.,
+                                w - 2. * (sp::MENU_INSET + sp::CONTROL_GAP),
                                 1.,
                             ),
                             0,
                             c.line,
                         );
-                        y += sp::CONTROL_GAP;
+                        y += sp::SESSION_MENU_DIVIDER;
                     }
                     let row = rect(start.x, y, w - 2. * sp::MENU_INSET, row_height);
                     let response = hit(ui, row, ("item", index, glyph));
@@ -479,11 +494,11 @@ impl Menu {
                     }
                     let highlighted = (response.hovered() && !self.keyboard)
                         || (self.keyboard && index == self.index);
-                    if highlighted && let Action::QuickSplit(id, axis, _) = *item {
+                    if highlighted && let Action::QuickSplit(id, axis) = *item {
                         preview = Some((id, axis));
                     }
                     let p = ui.painter();
-                    let destructive = matches!(item, Action::Close(_));
+                    let destructive = matches!(item, Action::Remove(_));
                     let tint = if destructive {
                         c.negative.gamma_multiply(0.12)
                     } else {
@@ -494,18 +509,15 @@ impl Menu {
                         8,
                         tint.gamma_multiply(crate::visual::fade(ctx, response.id, highlighted)),
                     );
-                    let center = row.left_center() + vec2(sp::ROW_INSET + sp::TREE_ICON / 2., 0.);
-                    if new || split {
-                        agent(p, center, glyph, 20., true);
-                    } else {
-                        icon(
-                            p,
-                            center,
-                            glyph,
-                            16.,
-                            if destructive { c.negative } else { c.muted },
-                        );
-                    }
+                    let center =
+                        row.left_center() + vec2(sp::ROW_INSET + sp::SESSION_MENU_ICON / 2., 0.);
+                    icon(
+                        p,
+                        center,
+                        glyph,
+                        sp::SESSION_MENU_ICON,
+                        if destructive { c.negative } else { c.muted },
+                    );
                     let mut end = row.right() - sp::ROW_INSET;
                     if let Some(binding) = item.shortcut() {
                         let key = app.state.settings.key(binding);
@@ -517,76 +529,17 @@ impl Menu {
                                 FontId::proportional(12.),
                                 c.muted,
                             );
-                            end = hint.left() - sp::ITEM_GAP;
+                            end = hint.left() - sp::GROUP_GAP;
                         }
                     }
-                    let left = row.left() + sp::ROW_INSET + sp::TREE_ICON + sp::CONTROL_GAP;
+                    let left = row.left() + sp::ROW_INSET + sp::SESSION_MENU_ICON + sp::ITEM_GAP;
                     label(
                         p,
-                        rect(
-                            left,
-                            y,
-                            if split {
-                                row.width() - 124.
-                            } else {
-                                end - left
-                            },
-                            row_height,
-                        ),
+                        rect(left, y, end - left, row_height),
                         title,
                         14.,
                         if destructive { c.negative } else { c.ink },
                     );
-                    if new && highlighted {
-                        p.text(
-                            row.right_center() - vec2(12., 0.),
-                            Align2::RIGHT_CENTER,
-                            index + 1,
-                            FontId::proportional(12.),
-                            c.muted,
-                        );
-                    }
-                    if split {
-                        for (axis, glyph, offset, hint) in [
-                            (
-                                Axis::X,
-                                "columns-2",
-                                72.,
-                                tr(app, "向右分屏", "Split right"),
-                            ),
-                            (Axis::Y, "rows", 36., tr(app, "向下分屏", "Split down")),
-                        ] {
-                            let area = rect(row.right() - offset, y + 2., 32., 32.);
-                            let r = hit(ui, area, (glyph, index)).on_hover_text(hint);
-                            if r.hovered() {
-                                self.axis = axis;
-                                self.index = index;
-                                self.keyboard = false;
-                            }
-                            let focus = r.hovered()
-                                || (self.keyboard && self.index == index && self.axis == axis);
-                            p.rect_filled(
-                                area,
-                                8,
-                                c.selected
-                                    .gamma_multiply(crate::visual::fade(ctx, r.id, focus)),
-                            );
-                            if focus && let Target::Split(id) = self.target {
-                                preview = Some((id, axis));
-                            }
-                            icon(
-                                p,
-                                area.center(),
-                                glyph,
-                                18.,
-                                if focus { c.accent } else { c.muted },
-                            );
-                            if r.clicked() {
-                                self.axis = axis;
-                                selected = Some(index);
-                            }
-                        }
-                    }
                     if response.clicked() {
                         selected = Some(index);
                     }
@@ -600,11 +553,16 @@ impl Menu {
                 .iter()
                 .any(|(pane, _)| *pane == id)
             && let Some((plan, pane)) = app.state.split_preview(id, axis)
-            && let Some(area) = dock::slot(ui, app, &plan, pane, bounds, rail)
+            && let Some(area) = dock::slot(app, &plan, pane, bounds, rail)
         {
             let p = ctx.layer_painter(egui::LayerId::background());
-            p.rect_filled(area, 12, c.accent.gamma_multiply(0.1));
-            p.rect_stroke(area, 12, Stroke::new(1.0_f32, c.accent), StrokeKind::Inside);
+            p.rect_filled(area, sp::RADIUS_PANEL, c.accent.gamma_multiply(0.1));
+            p.rect_stroke(
+                area,
+                sp::RADIUS_PANEL,
+                Stroke::new(1.0_f32, c.accent),
+                StrokeKind::Inside,
+            );
         }
         if modal.backdrop_response.secondary_clicked() {
             if let Some(point) = modal.backdrop_response.interact_pointer_pos()
@@ -637,6 +595,7 @@ impl Menu {
                     ctx.copy_text(text);
                 }
             }
+            Action::Open(id) => app.activate(id),
             Action::Close(id) => app.close(id),
             Action::Reconnect(host) => app.reconnect(host),
             Action::Rename => rename(app, self.target),
@@ -655,13 +614,13 @@ impl Menu {
                 app.workspace_ui.close_tree();
                 app.toggle_zoom(id);
             }
-            Action::QuickSplit(id, axis, kind) => {
+            Action::QuickSplit(id, axis) => app.split(id, axis),
+            Action::New(id) => app.new_chat(Some(id), None, None),
+            Action::Remove(id) => {
                 app.workspace_ui.close_tree();
-                app.split(id, axis, kind);
+                app.workspace_ui.removal = Some(removal::Pending::new(id));
+                ctx.request_repaint();
             }
-            Action::Tab(id, kind) => create(app, id, kind),
-            Action::New(id) => open(app, self.anchor, Target::New(id)),
-            Action::Divide(id, kind) => app.split(id, self.axis, kind),
         }
         true
     }
@@ -690,7 +649,11 @@ impl Dialog {
         if ui.is_enabled() {
             guard_ime(ui.ctx(), Id::new("workspace-dialog-ime"), first);
         }
-        let width = if inline { ui.available_width() } else { 368. };
+        let width = if inline {
+            ui.available_width()
+        } else {
+            sp::DIALOG_WIDTH
+        };
         ui.set_width(width);
         ui.spacing_mut().item_spacing = vec2(sp::CONTROL_GAP, 0.);
         let mut submit = false;
@@ -700,10 +663,7 @@ impl Dialog {
                 !value.trim().is_empty()
             }
             Dialog::Open {
-                host,
-                path,
-                kind,
-                first,
+                host, path, first, ..
             } => {
                 if *first && path.is_empty() {
                     *path = inherited_path(app, *host);
@@ -721,7 +681,6 @@ impl Dialog {
                     let old = *host;
                     crate::settings::choose(ui, area, "space-host", host, &hosts);
                     if old != *host {
-                        *kind = None;
                         *path = inherited_path(app, *host);
                     }
                     ui.add_space(sp::FIELD_GAP);
@@ -752,59 +711,19 @@ impl Dialog {
                         }
                     }
                 });
-                ui.add_space(sp::FIELD_GAP);
-                let agents = app.agents(*host);
-                let detecting = app.discovering(*host);
-                let selected = kind.unwrap_or_else(|| {
-                    if detecting || !app.online(*host) {
-                        app.host(*host).and_then(|h| h.agent).unwrap_or(Kind::Codex)
-                    } else {
-                        app.default_kind(*host)
-                    }
-                });
-                ui.label(tr(app, "打开方式", "Open with"));
-                ui.add_space(sp::CONTROL_GAP);
-                let (area, _) =
-                    ui.allocate_exact_size(vec2(width, sp::FORM_HEIGHT), Sense::hover());
-                if let Some(chosen) = crate::settings::agent_selector(
-                    ui,
-                    area,
-                    ("space-kind", *host),
-                    selected,
-                    agents,
-                    Some(kind_label(app, Kind::Terminal)),
-                ) {
-                    *kind = Some(chosen);
-                }
-                let ready = app.online(*host)
-                    && (!detecting || *kind == Some(Kind::Terminal))
-                    && (selected == Kind::Terminal || agents.contains(&selected));
-                if let Some(hint) = app.discovery_hint(*host) {
-                    ui.horizontal(|ui| {
-                        let label = ui.label(hint);
-                        if let Some(error) = app.discovery_error(*host) {
-                            label.on_hover_text(error);
-                        }
-                        if !detecting && ui.link(tr(app, "重试", "Retry")).clicked() {
-                            app.reconnect(*host);
-                        }
-                    });
-                }
-                ready
+                !path.trim().is_empty()
             }
         };
-        ui.add_space(sp::GROUP_GAP);
+        ui.add_space(sp::DIALOG_ACTION_GAP);
         let title = if matches!(self, Dialog::Rename { .. }) {
             tr(app, "保存", "Save")
-        } else if inline {
-            tr(app, "打开工作空间", "Open workspace")
         } else {
-            tr(app, "打开", "Open")
+            tr(app, "添加项目", "Add project")
         };
         let size = if inline {
             vec2(width, sp::FORM_HEIGHT)
         } else {
-            vec2(80., sp::FORM_HEIGHT)
+            vec2(104., sp::FORM_HEIGHT)
         };
         let primary = |ui: &mut Ui| {
             let area = ui.allocate_space(size).1;
@@ -838,7 +757,7 @@ impl Dialog {
             .backdrop_color(Color32::from_black_alpha(48))
             .frame(
                 crate::visual::popup_frame(&ctx.style(), sp::DIALOG_INSET)
-                    .corner_radius(16)
+                    .corner_radius(sp::RADIUS_DIALOG)
                     .fill(c.surface),
             )
             .show(ctx, |ui| {
@@ -846,12 +765,15 @@ impl Dialog {
                 let title = if matches!(self, Dialog::Rename { .. }) {
                     tr(app, "重命名", "Rename")
                 } else {
-                    tr(app, "新建工作空间", "New workspace")
+                    tr(app, "添加项目", "Add project")
                 };
-                let (header, _) = ui.allocate_exact_size(vec2(368., 24.), Sense::hover());
+                let (header, _) = ui
+                    .allocate_exact_size(vec2(sp::DIALOG_WIDTH, sp::DIALOG_HEADER), Sense::hover());
                 label(ui.painter(), header, title, 16., c.ink);
-                let close =
-                    Rect::from_center_size(header.right_center() - vec2(12., 0.), vec2(32., 32.));
+                let close = Rect::from_center_size(
+                    header.right_center() - vec2(sp::DIALOG_HEADER / 2., 0.),
+                    egui::Vec2::splat(sp::HIT),
+                );
                 if tool(ui, close, "x", tr(app, "关闭", "Close"), 16., c).clicked() {
                     ui.close();
                 }
@@ -866,27 +788,35 @@ impl Dialog {
         if !submit {
             return false;
         }
-        self.apply(app);
-        true
+        self.apply(app)
     }
 
-    fn apply(&self, app: &mut App) {
+    fn apply(&self, app: &mut App) -> bool {
         match self {
             Dialog::Rename { id, value, .. } => app.rename(*id, value.trim().to_owned()),
             Dialog::Open {
-                host, path, kind, ..
+                host, path, after, ..
             } => {
-                let kind = kind.unwrap_or_else(|| app.default_kind(*host));
-                remember_choice(app, *host, kind);
-                app.open(*host, path.trim().to_owned(), kind);
+                let selector = match *after {
+                    AfterAdd::Select(id) => Some(id),
+                    _ => None,
+                };
+                if !app.add_project(*host, path.trim().to_owned(), selector) {
+                    return false;
+                }
+                app.workspace_ui.folder_cursor = None;
+                if let AfterAdd::Chat(kind) = *after {
+                    app.new_chat(None, kind, None);
+                }
             }
         }
         app.workspace_ui.close_tree();
         app.focus = app.state.auto_focus_target();
+        true
     }
 }
 
-/// With no sessions open, show the same form directly in the workspace.
+/// With no projects, show the same form directly in the workspace.
 /// Sidebar actions and shortcuts focus it instead of opening a second copy.
 pub(super) fn welcome(ui: &mut Ui, app: &mut App, stage: Rect, c: &Palette) {
     let mut form = app
@@ -895,30 +825,15 @@ pub(super) fn welcome(ui: &mut Ui, app: &mut App, stage: Rect, c: &Palette) {
         .take()
         .filter(|dialog| matches!(dialog, Dialog::Open { host, .. } if app.host(*host).is_some()))
         .unwrap_or_else(|| Dialog::new(0));
-    if matches!(app.workspace_ui.dialog, Some(Dialog::Open { .. }))
-        && let Some(Dialog::Open { host, kind, .. }) = app.workspace_ui.dialog.take()
-    {
-        match &mut form {
-            Dialog::Open {
-                host: current,
-                kind: selected,
-                first,
-                ..
-            } if host == *current => {
-                if kind.is_some() {
-                    *selected = kind;
-                }
-                *first = true;
-            }
-            _ => form = Dialog::for_kind(host, kind),
-        }
+    if matches!(app.workspace_ui.dialog, Some(Dialog::Open { .. })) {
+        form = app.workspace_ui.dialog.take().unwrap();
     }
     let multi = app.state.settings.hosts.len() > 1;
-    let width = 376_f32.min(stage.width() - 48.);
-    let height = if multi { 420. } else { 332. };
+    let width = sp::DIALOG_WIDTH.min(stage.width() - 2. * sp::GUTTER);
+    let height = if multi { 332. } else { 244. };
     let mut area = Rect::from_center_size(stage.center(), vec2(width, height));
     area.min.y = area.top().max(stage.top() + BAR);
-    area.max.y = stage.bottom() - 8.;
+    area.max.y = stage.bottom() - sp::GUTTER;
     let mut body = within(ui, area, "workspace-start");
     body.spacing_mut().item_spacing.y = 0.;
     if app.workspace_ui.blocked() {
@@ -942,7 +857,7 @@ pub(super) fn welcome(ui: &mut Ui, app: &mut App, stage: Rect, c: &Palette) {
             ui.painter().text(
                 header.center_bottom(),
                 Align2::CENTER_BOTTOM,
-                tr(app, "新建工作空间", "New workspace"),
+                tr(app, "添加项目", "Add project"),
                 FontId::proportional(20.),
                 c.ink,
             );
@@ -951,7 +866,7 @@ pub(super) fn welcome(ui: &mut Ui, app: &mut App, stage: Rect, c: &Palette) {
                 form.apply(app);
             }
         });
-    app.workspace_ui.welcome = Some(form);
+    app.workspace_ui.welcome = app.state.current_project().is_none().then_some(form);
 }
 
 pub(super) fn show(ui: &Ui, app: &mut App, bounds: Rect, rail: f32, c: &Palette) {

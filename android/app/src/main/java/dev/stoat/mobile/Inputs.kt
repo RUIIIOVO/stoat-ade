@@ -1,7 +1,5 @@
 package dev.stoat.mobile
 
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -14,7 +12,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.compositeOver
@@ -311,7 +308,6 @@ private fun ChoiceMenu(
     var expanded by remember(options, enabled, selected) { mutableStateOf(false) }
     val label = options.firstOrNull { it.first == selected }?.second ?: selected.ifBlank { title }
     val tint = if (expanded) colors.accent else if (enabled) colors.muted else colors.subtle
-    val rotation by animateFloatAsState(if (expanded) 180f else 0f, tween(120), label = "picker")
     Box(modifier) {
         Row(
             Modifier.heightIn(min = 48.dp)
@@ -331,7 +327,7 @@ private fun ChoiceMenu(
                 color = if (enabled && !expanded) colors.ink else tint,
             )
             Spacer(Modifier.width(Spacing.detailGap))
-            Box(Modifier.rotate(rotation)) { Glyph(R.drawable.ic_chevron_down, 14, tint) }
+            DisclosureArrow(expanded, 14, tint)
         }
         DropdownMenu(expanded, { expanded = false }, shape = RoundedCornerShape(Spacing.composerRadius)) {
             Text(

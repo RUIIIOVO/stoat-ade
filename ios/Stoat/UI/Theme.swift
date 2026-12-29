@@ -197,6 +197,19 @@ struct AgentMenuLabel: View {
     }
 }
 
+struct DisclosureArrow: View {
+    let expanded: Bool
+    let size: CGFloat
+    var sideways = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        StoatIcon("chevron-down", size: size)
+            .rotationEffect(.degrees(sideways ? (expanded ? 0 : -90) : (expanded ? 180 : 0)))
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: expanded)
+    }
+}
+
 struct AgentMark: View {
     let kind: String
     var selected = true

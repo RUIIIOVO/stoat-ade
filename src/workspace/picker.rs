@@ -4,9 +4,7 @@ use std::collections::HashMap;
 
 pub(super) struct Picker {
     query: String,
-    commands: bool,
-    compact: bool,
-    source: Option<u64>,
+    pub(super) source: Option<u64>,
     host: Option<u64>,
     cursor: usize,
     first: bool,
@@ -18,6 +16,8 @@ pub(super) struct Picker {
 #[derive(Clone, Copy)]
 enum Choice {
     Pane(u64),
+    Selector(u64),
+    Project(u64),
     Action(&'static str),
 }
 
@@ -32,7 +32,7 @@ fn matches_all(terms: &[&str], text: String) -> bool {
     terms.iter().all(|term| text.contains(term))
 }
 
-fn action_icon(id: &str) -> &'static str {
+fn action_icon(app: &App, id: &str) -> &'static str {
     match id {
         "codex" => "codex",
         "claude" => "claude",
@@ -46,6 +46,7 @@ fn action_icon(id: &str) -> &'static str {
         "right" | "split" => "columns-2",
         "resize" => "sliders",
         "down" => "rows",
+        "zoom" if app.state.zoom.is_some() => "shrink",
         "zoom" => "expand",
         "close" => "x",
         "toggle" | "focusTree" => "sidebar",
@@ -63,8 +64,8 @@ fn action_icon(id: &str) -> &'static str {
 
 fn key_hints(ui: &Ui, app: &App, footer: Rect, c: &Palette, empty: bool) {
     let p = ui.painter();
-    let mut x = footer.right() - 12.;
-    let y = footer.center().y + 4.;
+    let mut x = footer.right() - sp::ROW_INSET;
+    let y = footer.center().y;
     for (name, keys) in [
         (tr(app, "确认", "Confirm"), &["Enter"][..]),
         (tr(app, "选择", "Select"), &["arrow-down", "arrow-up"][..]),
@@ -80,10 +81,11 @@ fn key_hints(ui: &Ui, app: &App, footer: Rect, c: &Palette, empty: bool) {
             FontId::proportional(12.),
             c.muted,
         );
-        x = r.left() - 8.;
+        x = r.left() - sp::CONTROL_GAP;
         for &key in keys {
-            let w = if key == "Enter" { 40. } else { 20. };
-            let area = rect(x - w, y - 10., w, 20.);
+            let h = sp::PICKER_KEY_HEIGHT;
+            let w = if key == "Enter" { 2. * h } else { h };
+            let area = rect(x - w, y - h / 2., w, h);
             p.rect(area, 4, c.soft, (1., c.line), StrokeKind::Inside);
             if key == "Enter" {
                 p.text(
@@ -96,18 +98,16 @@ fn key_hints(ui: &Ui, app: &App, footer: Rect, c: &Palette, empty: bool) {
             } else {
                 icon(p, area.center(), key, 14., c.muted);
             }
-            x -= w + 4.;
+            x -= w + sp::DETAIL_GAP;
         }
-        x -= 12.;
+        x -= sp::BLOCK_GAP - sp::DETAIL_GAP;
     }
 }
 
 impl Picker {
-    pub(super) fn new(commands: bool, source: Option<u64>, context: Option<sidebar::Row>) -> Self {
+    pub(super) fn new(source: Option<u64>, context: Option<sidebar::Row>) -> Self {
         Self {
             query: String::new(),
-            commands,
-            compact: commands,
             source,
             host: None,
             cursor: 0,
@@ -120,35 +120,17 @@ impl Picker {
     pub(super) fn panes(id: u64) -> Self {
         Self {
             tab: Some(id),
-            ..Self::new(false, None, None)
+            ..Self::new(None, None)
         }
     }
 
-    fn create(&self, app: &mut App, kind: Kind) {
-        let space = match self.context {
+    fn create(&self, app: &mut App, kind: Option<Kind>) {
+        let project = match self.context {
             Some(sidebar::Row::Folder(space) | sidebar::Row::More(space, _)) => Some(space),
-            _ => {
-                let pane = if let Some(sidebar::Row::Session(id)) = self.context {
-                    Some(id)
-                } else {
-                    app.state.active
-                };
-                pane.and_then(|id| app.state.locate(id))
-                    .map(|(index, _)| app.state.spaces[index].id)
-            }
+            Some(sidebar::Row::Session(id)) => app.state.project_of(id),
+            _ => None,
         };
-        app.workspace_ui.close_tree();
-        if let Some(space) = space
-            && app
-                .state
-                .spaces
-                .iter()
-                .any(|s| s.id == space && app.online(s.host))
-        {
-            popup::create(app, space, kind);
-        } else {
-            app.workspace_ui.open_kind(0, kind);
-        }
+        app.new_chat(project, kind, None);
     }
 
     fn items(&self, app: &App) -> Vec<Item> {
@@ -157,8 +139,8 @@ impl Picker {
         let mut results = Vec::new();
         let active = app.state.active;
         let tab = self.tab.and_then(|id| app.state.layout(id));
-        let mut spaces: Vec<_> = app.state.spaces.iter().collect();
-        if !self.commands {
+        let mut spaces: Vec<_> = app.state.projects().collect();
+        {
             let ranks: HashMap<_, _> = app
                 .workspace_ui
                 .recent
@@ -198,11 +180,39 @@ impl Picker {
                 } else {
                     folder.clone()
                 };
+                if self.source.is_none() {
+                    if self.tab.is_none()
+                        && (space.tabs.is_empty() || !terms.is_empty())
+                        && matches_all(&terms, format!("{group} {}", space.path))
+                    {
+                        results.push(Item {
+                            group: group.clone(),
+                            name: tr(app, "新对话", "New chat").into(),
+                            choice: Choice::Project(space.id),
+                        });
+                    }
+                    for id in space.tabs.iter().flat_map(Layout::leaves).filter(|id| {
+                        app.state.in_sidebar(*id)
+                            && app.state.selectors.contains_key(id)
+                            && tab.is_none_or(|t| t.contains(*id))
+                    }) {
+                        let name = app.state.selector_title(id);
+                        if matches_all(&terms, format!("{group} {name}")) {
+                            results.push(Item {
+                                group: group.clone(),
+                                name: name.into(),
+                                choice: Choice::Selector(id),
+                            });
+                        }
+                    }
+                }
                 let mut panes: Vec<_> = space
                     .tabs
                     .iter()
                     .flat_map(Layout::leaves)
-                    .filter(|id| tab.is_none_or(|tree| tree.contains(*id)))
+                    .filter(|id| {
+                        app.state.in_sidebar(*id) && tab.is_none_or(|tree| tree.contains(*id))
+                    })
                     .filter_map(|id| app.state.panes.get(&id))
                     .collect();
                 panes.sort_by_key(|p| Some(p.id) != active);
@@ -238,13 +248,12 @@ impl Picker {
         if self.source.is_none()
             && self.tab.is_none()
             && self.host.is_none()
-            && (self.commands || !terms.is_empty() || results.is_empty())
+            && (!terms.is_empty() || results.is_empty())
         {
             let actions = app.state.settings.commands().into_iter().chain([
                 ("hosts", tr(app, "远程主机", "Remote hosts")),
                 ("mobile", tr(app, "手机连接", "Mobile access")),
                 ("shortcuts", tr(app, "快捷键", "Keyboard shortcuts")),
-                ("split", tr(app, "选择分屏方式", "Choose split mode")),
                 ("resize", tr(app, "调整分屏比例", "Resize split")),
             ]);
             for (id, name) in actions {
@@ -254,13 +263,19 @@ impl Picker {
                 {
                     continue;
                 }
-                if matches!(id, "right" | "down" | "split" | "close" | "view" | "zoom")
-                    && app.state.active.is_none()
-                {
+                if matches!(id, "right" | "down" | "close" | "view") && app.state.active.is_none() {
                     continue;
                 }
-                let new = matches!(id, "codex" | "claude" | "pi" | "terminal");
-                if matches!(id, "commands" | "search" | "terminalKey") || self.commands && !new {
+                let name = if id == "zoom" {
+                    let Some((_, hint)) = app.state.active.and_then(|pane| zoom_action(app, pane))
+                    else {
+                        continue;
+                    };
+                    hint
+                } else {
+                    name
+                };
+                if matches!(id, "commands" | "search" | "terminalKey") {
                     continue;
                 }
                 if !terms.is_empty()
@@ -272,12 +287,7 @@ impl Picker {
                     continue;
                 }
                 results.push(Item {
-                    group: if self.commands {
-                        tr(app, "新建标签页", "New tab")
-                    } else {
-                        tr(app, "操作", "Actions")
-                    }
-                    .to_owned(),
+                    group: tr(app, "操作", "Actions").to_owned(),
                     name: name.to_owned(),
                     choice: Choice::Action(id),
                 });
@@ -343,7 +353,7 @@ impl Picker {
         c: &Palette,
     ) -> bool {
         let (area, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
+            ui.allocate_exact_size(vec2(ui.available_width(), sp::MENU_ROW), Sense::click());
         describe(ui, &response, &item.name);
         if !ui.is_rect_visible(area) {
             return false;
@@ -354,35 +364,49 @@ impl Picker {
         let p = ui.painter();
         p.rect_filled(
             area,
-            8,
+            sp::RADIUS,
             c.selected.gamma_multiply(crate::visual::fade(
                 ui.ctx(),
                 response.id,
                 index == self.cursor,
             )),
         );
-        let x = area.left() + 28.;
+        let x = area.left() + sp::ROW_INSET + sp::PICKER_INDENT;
         let y = area.center().y;
-        let center = pos2(x + 10., y);
+        let center = pos2(x + sp::TREE_ICON / 2., y);
+        let mut slot = area;
+        slot.min.x = x + sp::TREE_ICON + sp::CONTROL_GAP;
+        slot.max.x -= sp::ROW_INSET;
         match item.choice {
+            Choice::Project(_) | Choice::Selector(_) => {
+                icon(p, center, "square-pen", 18., c.muted);
+                if draw_label(p, slot, &item.name, 14., c.ink).1 {
+                    response.clone().on_hover_text(&item.name);
+                }
+            }
             Choice::Pane(id) => {
                 let pane = &app.state.panes[&id];
                 let selected = self.source.map_or(app.state.active, |source| {
                     app.state.panes.get(&source).and_then(|p| p.recipient)
                 }) == Some(id);
-                agent(p, center, pane.kind.icon(), 20., selected);
-                let w = label(
-                    p,
-                    rect(x + 28., y - 10., area.width() - 120., 20.),
-                    &item.name,
-                    14.,
-                    c.ink,
-                );
-                let marker = pos2(x + 28. + w + 16., y);
+                agent(p, center, pane.kind.icon(), sp::TREE_ICON, selected);
                 let detail = status_label(app, id);
-                let button = Rect::from_center_size(marker, vec2(24., 24.));
-                let over =
-                    self.source.is_none() && detail.is_some() && ui.rect_contains_pointer(button);
+                let extra = if selected && detail.is_some() {
+                    sp::ACTION_FACE
+                } else {
+                    0.
+                };
+                slot.max.x -= sp::DETAIL_GAP + sp::ACTION_FACE + extra;
+                let (w, clipped) = draw_label(p, slot, &item.name, 14., c.ink);
+                let marker = pos2(slot.left() + w + sp::DETAIL_GAP + sp::ACTION_FACE / 2., y);
+                let button = Rect::from_center_size(marker, egui::Vec2::splat(sp::ACTION_FACE));
+                let on_marker = detail.is_some() && ui.rect_contains_pointer(button);
+                let over = self.source.is_none() && on_marker;
+                if on_marker && let Some(status) = status_tip(app, id) {
+                    response.clone().on_hover_text(status);
+                } else if clipped {
+                    response.clone().on_hover_text(&item.name);
+                }
                 if self.source.is_none()
                     && (response.secondary_clicked() || (over && response.clicked()))
                 {
@@ -395,39 +419,31 @@ impl Picker {
                     return false;
                 }
                 let hover = crate::visual::fade(ui.ctx(), response.id.with("more"), over);
-                if hover > 0. {
+                let online = app.online(pane.host);
+                let pinned = online && keep_status_visible(pane);
+                if hover > 0. && !pinned {
                     crate::visual::row_action(p, marker, "more-horizontal", hover, hover, c);
-                } else if !app.online(pane.host) {
+                } else if !online {
                     icon(p, marker, "cloud-off", 16., c.muted);
                 } else {
                     mark(ui, marker, pane.status, pane.read, c);
                 }
                 if selected {
-                    let extra = if detail.is_some() { 22. } else { 0. };
                     icon(p, marker + vec2(extra, 0.), "check", 16., c.accent);
                 }
             }
             Choice::Action(id) => {
-                icon(p, center, action_icon(id), 18., c.muted);
-                label(
-                    p,
-                    rect(x + 28., y - 10., area.width() - 148., 20.),
-                    &item.name,
-                    14.,
-                    c.ink,
-                );
-                let key = if self.commands {
-                    (index + 1).to_string()
-                } else {
-                    app.state.settings.key(id)
-                };
-                p.text(
-                    area.right_center() - vec2(12., 0.),
+                icon(p, center, action_icon(app, id), 18., c.muted);
+                let key = app.state.settings.key(id);
+                let hint = p.text(
+                    slot.right_center(),
                     Align2::RIGHT_CENTER,
                     key,
                     FontId::proportional(12.),
                     c.muted,
                 );
+                slot.max.x = hint.left() - sp::ITEM_GAP;
+                label(p, slot, &item.name, 14., c.ink);
             }
         }
         response.on_hover_cursor(CursorIcon::PointingHand).clicked()
@@ -437,27 +453,17 @@ impl Picker {
         let composing = guard_ime(ctx, Id::new("workspace-picker-ime"), self.first);
         if self.source.is_none()
             && self.tab.is_none()
-            && !self.commands
+            && !composing
             && app.state.settings.action(ctx) == Some("commands")
         {
-            if let Some(Item {
-                choice: Choice::Pane(id),
-                ..
-            }) = self.items(app).get(self.cursor)
-            {
-                self.context = Some(sidebar::Row::Session(*id));
+            if let Some(item) = self.items(app).get(self.cursor) {
+                self.context = match item.choice {
+                    Choice::Pane(id) | Choice::Selector(id) => Some(sidebar::Row::Session(id)),
+                    Choice::Project(id) => Some(sidebar::Row::Folder(id)),
+                    _ => self.context,
+                };
             }
-            self.host = None;
-            self.commands = true;
-            self.query.clear();
-            self.cursor = 0;
-            self.first = true;
-        }
-        if !composing
-            && self.commands
-            && let Some(n) = popup::number(ctx)
-        {
-            self.create(app, KINDS[n]);
+            self.create(app, None);
             return true;
         }
         let mut cancel = false;
@@ -466,21 +472,14 @@ impl Picker {
         // anchored to their opening size, even when there are no matches.
         let available = ctx.content_rect().shrink(sp::GUTTER);
         let chrome = sp::BAR + sp::ROW + 2. * sp::MENU_INSET;
-        let preferred = if self.compact {
-            vec2(
-                480.,
-                chrome + sp::HIT + 4. * sp::MENU_ROW + 2. * sp::CONTROL_GAP,
-            )
-        } else {
-            vec2(sp::PICKER_WIDTH, sp::PICKER_HEIGHT)
-        };
+        let preferred = vec2(sp::PICKER_WIDTH, sp::PICKER_HEIGHT);
         let size = preferred.min(available.size());
         let w = size.x;
         let h = (size.y - chrome).max(sp::MENU_ROW);
         let modal = egui::Modal::new(Id::new("workspace-picker"))
             .frame(
                 crate::visual::popup_frame(&ctx.style(), sp::MENU_INSET)
-                    .corner_radius(16)
+                    .corner_radius(sp::MENU_RADIUS)
                     .fill(c.surface),
             )
             .backdrop_color(Color32::from_black_alpha(48))
@@ -493,8 +492,6 @@ impl Picker {
                     tr(app, "切换窗格", "Switch pane")
                 } else if source {
                     tr(app, "选择收件人", "Choose a recipient")
-                } else if self.commands {
-                    tr(app, "新建标签页", "New tab")
                 } else {
                     tr(
                         app,
@@ -504,18 +501,19 @@ impl Picker {
                 };
                 let (header, _) =
                     ui.allocate_exact_size(vec2(ui.available_width(), sp::BAR), Sense::hover());
-                let y = header.center().y - 4.;
+                // Count the frame inset once at the outer edges of the dialog.
+                let y = header.center().y - sp::MENU_INSET / 2.;
                 icon(
                     ui.painter(),
-                    pos2(header.left() + 20., y),
+                    pos2(header.left() + sp::ROW_INSET + sp::TREE_ICON / 2., y),
                     if source { "at-sign" } else { "search" },
-                    20.,
+                    sp::TREE_ICON,
                     c.muted,
                 );
-                let mut right = header.right() - 36.;
+                let mut right = header.right() - sp::DETAIL_GAP - sp::HIT;
                 if tool(
                     ui,
-                    rect(right, y - 16., 32., 32.),
+                    rect(right, y - sp::HIT / 2., sp::HIT, sp::HIT),
                     "x",
                     tr(app, "关闭", "Close"),
                     16.,
@@ -526,9 +524,9 @@ impl Picker {
                     cancel = true;
                 }
                 let mut reset = self.first;
-                if app.state.settings.hosts.len() > 1 && !self.commands && self.tab.is_none() {
-                    right -= 128. + sp::CONTROL_GAP;
-                    let filter = rect(right, y - sp::HIT / 2., 128., sp::HIT);
+                if app.state.settings.hosts.len() > 1 && self.tab.is_none() {
+                    right -= sp::PICKER_FILTER_WIDTH + sp::CONTROL_GAP;
+                    let filter = rect(right, y - sp::HIT / 2., sp::PICKER_FILTER_WIDTH, sp::HIT);
                     let mut options = vec![(None, tr(app, "全部主机", "All hosts"))];
                     options.extend(
                         app.state
@@ -542,10 +540,16 @@ impl Picker {
                     crate::settings::choose(ui, filter, "host-filter", &mut self.host, &options);
                     reset |= old != self.host;
                 }
-                let x = header.left() + 40.;
-                let mut field = within(ui, rect(x, y - 16., right - x - 8., 32.), "query");
+                let x = header.left() + sp::ROW_INSET + sp::TREE_ICON + sp::CONTROL_GAP;
+                let input = rect(
+                    x,
+                    y - sp::HIT / 2.,
+                    (right - x - sp::CONTROL_GAP).max(1.),
+                    sp::HIT,
+                );
+                let mut field = within(ui, input, "query");
                 let edit = field.add_sized(
-                    vec2(right - x - 8., 32.),
+                    input.size(),
                     egui::TextEdit::singleline(&mut self.query)
                         .hint_text(hint)
                         .frame(false)
@@ -558,7 +562,6 @@ impl Picker {
                 }
                 if edit.changed() {
                     reset = true;
-                    self.commands = false;
                 }
                 if reset {
                     self.cursor = 0;
@@ -593,17 +596,18 @@ impl Picker {
                     for (i, item) in rows.iter().enumerate() {
                         if i == 0 || item.group != rows[i - 1].group {
                             if i > 0 {
-                                ui.add_space(sp::CONTROL_GAP);
+                                ui.add_space(sp::PICKER_SECTION_GAP);
                             }
                             let (heading, _) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), 32.),
+                                vec2(ui.available_width(), sp::HIT),
                                 Sense::hover(),
                             );
                             let p = ui.painter();
                             icon(
                                 p,
-                                heading.left_center() + vec2(20., 0.),
-                                if matches!(item.choice, Choice::Pane(_)) {
+                                heading.left_center()
+                                    + vec2(sp::ROW_INSET + sp::TREE_ICON / 2., 0.),
+                                if !matches!(item.choice, Choice::Action(_)) {
                                     "folder-open"
                                 } else {
                                     "command"
@@ -611,18 +615,9 @@ impl Picker {
                                 16.,
                                 c.muted,
                             );
-                            label(
-                                p,
-                                rect(
-                                    heading.left() + 36.,
-                                    heading.top(),
-                                    heading.width() - 48.,
-                                    32.,
-                                ),
-                                &item.group,
-                                13.,
-                                c.muted,
-                            );
+                            let mut slot = heading.shrink2(vec2(sp::ROW_INSET, 0.));
+                            slot.min.x += sp::TREE_ICON + sp::CONTROL_GAP;
+                            label(p, slot, &item.group, 13., c.muted);
                         }
                         let y = ui.cursor().min.y;
                         if self.draw_item(ui, app, i, item, c) {
@@ -630,7 +625,7 @@ impl Picker {
                         }
                         if scroll && self.cursor == i {
                             ui.scroll_to_rect(
-                                rect(ui.cursor().min.x, y, ui.available_width(), 36.),
+                                rect(ui.cursor().min.x, y, ui.available_width(), sp::MENU_ROW),
                                 None,
                             );
                         }
@@ -650,7 +645,7 @@ impl Picker {
                     }
                     ui.add_space(sp::CONTROL_GAP);
                 });
-                let (footer, _) =
+                let (mut footer, _) =
                     ui.allocate_exact_size(vec2(ui.available_width(), sp::ROW), Sense::hover());
                 ui.painter().rect_filled(
                     rect(footer.left() - sp::MENU_INSET, footer.top(), w, 1.),
@@ -662,9 +657,10 @@ impl Picker {
                 } else {
                     format!("{n} results")
                 };
+                footer.max.y += sp::MENU_INSET;
                 label(
                     ui.painter(),
-                    rect(footer.left() + 12., footer.top() + 4., 100., 36.),
+                    footer.shrink2(vec2(sp::ROW_INSET, 0.)),
                     &count,
                     12.,
                     c.muted,
@@ -674,7 +670,7 @@ impl Picker {
                     app,
                     footer,
                     c,
-                    self.query.is_empty() && !self.commands && self.tab.is_none(),
+                    self.query.is_empty() && self.tab.is_none(),
                 );
             });
         if cancel || modal.should_close() {
@@ -682,7 +678,7 @@ impl Picker {
             return true;
         }
         if let Some((id, anchor)) = self.menu {
-            popup::open(app, anchor, popup::Target::Pane(id));
+            popup::open(app, anchor, popup::Target::Session(id));
             return true;
         }
         let Some(choice) = choice else {
@@ -704,27 +700,9 @@ impl Picker {
                 app.action("settings");
                 app.settings_ui.open_shortcuts();
             }
-            Choice::Action("split") => {
-                if let Some(id) = app.state.active
-                    && let Some((_, area)) =
-                        app.workspace_ui.pane_rects.iter().find(|(v, _)| *v == id)
-                {
-                    let anchor = app
-                        .workspace_ui
-                        .split_buttons
-                        .get(&id)
-                        .copied()
-                        .unwrap_or_else(|| {
-                            rect(
-                                area.right() - sp::HIT - sp::ITEM_GAP,
-                                area.top() + BAR / 2. - sp::HIT / 2.,
-                                sp::HIT,
-                                sp::HIT,
-                            )
-                        });
-                    popup::open(app, anchor, popup::Target::Split(id));
-                }
-            }
+            Choice::Project(id) => app.new_chat(Some(id), None, None),
+            Choice::Selector(id) => app.activate(id),
+            Choice::Action("new") => self.create(app, None),
             Choice::Action("resize") => {
                 if let Some(id) = app.state.active
                     && let Some(layout) = app.layout()
@@ -739,7 +717,7 @@ impl Picker {
             }
             Choice::Action(action) => {
                 if let Some(kind) = Kind::parse(action) {
-                    self.create(app, kind);
+                    self.create(app, Some(kind));
                 } else {
                     app.action(action)
                 }

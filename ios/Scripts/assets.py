@@ -43,10 +43,8 @@ def generate():
                                   'size': '1024x1024'}]})
     image('stoat', 'png', (ASSETS / 'stoat.png').read_bytes())
     names = {'stoat-stoat.imageset'}
-    sprite = (ASSETS / 'icons.js').read_text(encoding='utf-8')
+    sprite = (ASSETS / 'icons.svg').read_text(encoding='utf-8')
     for name, attributes in re.findall(r'<symbol id="i-([a-z0-9-]+)"(.*?)</symbol>', sprite, re.S):
-        if name == 'pair':
-            continue
         svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"{attributes}</svg>'
         if name == 'arrow-up':
             svg = svg.replace('stroke-width="2"', 'stroke-width="2.4"')

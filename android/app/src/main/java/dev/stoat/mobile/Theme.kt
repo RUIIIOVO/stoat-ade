@@ -1,6 +1,9 @@
 package dev.stoat.mobile
 
 import androidx.annotation.DrawableRes
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.draw.rotate
 import androidx.compose.foundation.border
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -98,6 +101,15 @@ internal fun Glyph(
     description: String? = null,
 ) {
     Icon(painterResource(icon), description, Modifier.size(size.dp), tint = tint)
+}
+
+@Composable
+internal fun DisclosureArrow(expanded: Boolean, size: Int, tint: Color = colors.muted, sideways: Boolean = false) {
+    val angle by animateFloatAsState(
+        if (sideways) { if (expanded) 0f else -90f } else if (expanded) 180f else 0f,
+        tween(120), label = "disclosure",
+    )
+    Box(Modifier.rotate(angle)) { Glyph(R.drawable.ic_chevron_down, size, tint) }
 }
 
 @Composable
@@ -258,7 +270,7 @@ internal fun ChoiceField(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ChoiceLabel(value, label, agents)
-            Glyph(if (expanded) R.drawable.ic_chevron_up else R.drawable.ic_chevron_down, 16)
+            DisclosureArrow(expanded, 16)
         }
         DropdownMenu(
             expanded = expanded,

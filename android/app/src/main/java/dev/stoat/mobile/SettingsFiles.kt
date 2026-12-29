@@ -111,7 +111,7 @@ internal fun SettingsFiles(
                 }) {
                     Text(t("粘贴 JSON", "Paste JSON"))
                     Spacer(Modifier.width(Spacing.detailGap))
-                    Glyph(if (expanded) R.drawable.ic_chevron_up else R.drawable.ic_chevron_down, 16)
+                    DisclosureArrow(expanded, 16)
                 }
                 if (expanded) {
                     val oversized = pasted.toByteArray().size > SettingsDocument.limit

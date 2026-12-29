@@ -124,7 +124,11 @@ pub fn selection_background(
     }
     ui.painter().set(
         layer,
-        egui::Shape::rect_filled(rect.translate(egui::vec2(0., offset)), 8, color),
+        egui::Shape::rect_filled(
+            rect.translate(egui::vec2(0., offset)),
+            sp::CHOICE_RADIUS,
+            color,
+        ),
     );
 }
 
@@ -136,6 +140,29 @@ pub fn fade(ctx: &Context, id: Id, active: bool) -> f32 {
 }
 pub fn hover(r: &egui::Response) -> f32 {
     fade(&r.ctx, r.id, r.enabled() && (r.hovered() || r.has_focus()))
+}
+
+pub enum Chevron {
+    Menu,
+    Disclosure,
+}
+
+/// Rotate the same stroke around the optical center, including on reversal.
+pub fn chevron(p: &Painter, id: Id, center: Pos2, kind: Chevron, open: bool, color: Color32) {
+    let progress = p.ctx().animate_bool_with_time_and_easing(
+        id.with("chevron"),
+        open,
+        p.ctx().style().animation_time,
+        |t| t * t * (3. - 2. * t),
+    );
+    let angle = match kind {
+        Chevron::Menu => progress * std::f32::consts::PI,
+        Chevron::Disclosure => (progress - 1.) * std::f32::consts::FRAC_PI_2,
+    };
+    let rot = egui::emath::Rot2::from_angle(angle);
+    let points =
+        [Vec2::new(-4., -2.), Vec2::new(0., 2.), Vec2::new(4., -2.)].map(|v| center + rot * v);
+    p.add(egui::Shape::line(points.to_vec(), (1.5, color)));
 }
 pub fn tint(r: &egui::Response, color: Color32) -> Color32 {
     color.gamma_multiply(hover(r))
@@ -149,8 +176,7 @@ pub fn popup_frame(style: &egui::Style, inset: f32) -> egui::Frame {
     frame.inner_margin(pad)
 }
 
-/// A compact icon sits inside the original hit area. All trailing row
-/// actions share the same hover face, tint and glyph scale.
+/// Brighten the glyph without painting a second background over the row.
 pub fn row_action(
     p: &Painter,
     center: Pos2,
@@ -159,11 +185,6 @@ pub fn row_action(
     visibility: f32,
     c: &Palette,
 ) {
-    p.circle_filled(
-        center,
-        sp::ACTION_FACE / 2.,
-        c.ink.gamma_multiply(0.09 * hover),
-    );
     if visibility <= 0. {
         return;
     }
@@ -202,8 +223,8 @@ pub fn apply(ctx: &Context) {
         let v = &mut s.visuals;
         v.panel_fill = p.panel;
         v.window_fill = p.surface;
-        v.window_corner_radius = 16.into();
-        v.menu_corner_radius = 16.into();
+        v.window_corner_radius = sp::RADIUS_DIALOG.into();
+        v.menu_corner_radius = sp::MENU_RADIUS.into();
         v.window_stroke = Stroke::new(1.0_f32, p.line);
         v.window_shadow = egui::epaint::Shadow {
             offset: [0, 4],
@@ -236,7 +257,7 @@ pub fn apply(ctx: &Context) {
             w.weak_bg_fill = fill;
             w.bg_stroke = Stroke::new(1.0_f32, border);
             w.fg_stroke = Stroke::new(1.0_f32, p.ink);
-            w.corner_radius = 8.into();
+            w.corner_radius = sp::RADIUS.into();
             w.expansion = 0.;
         }
     });
@@ -570,13 +591,50 @@ pub fn agent(painter: &Painter, center: Pos2, name: &str, size: f32, active: boo
     icon(painter, center, name, size, tint);
 }
 
+pub fn agent_option(
+    painter: &Painter,
+    id: Id,
+    center: Pos2,
+    name: &str,
+    size: f32,
+    selected: bool,
+) {
+    let weight = fade(painter.ctx(), id.with("agent-selected"), selected);
+    let p = palette(painter.ctx());
+    if name == "pi" {
+        icon(
+            painter,
+            center,
+            name,
+            size,
+            p.muted.gamma_multiply(1. - weight),
+        );
+        icon(
+            painter,
+            center,
+            "pi-active",
+            size,
+            Color32::WHITE.gamma_multiply(weight),
+        );
+    } else {
+        let accent = if name == "claude" { p.claude } else { p.accent };
+        icon(
+            painter,
+            center,
+            name,
+            size,
+            p.muted.lerp_to_gamma(accent, weight),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn native_symbols_have_visible_ink_at_both_scales() {
-        let sprite = include_str!("../design/assets/icons.js");
+        let sprite = include_str!("../design/assets/icons.svg");
         let symbols = sprite
             .split("<symbol id=\"i-")
             .skip(1)

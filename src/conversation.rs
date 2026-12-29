@@ -94,7 +94,7 @@ pub fn ingest(state: &mut ConversationUi, id: u64, bytes: &[u8]) {
 
 fn gutter(width: f32) -> f32 {
     if width <= 440. {
-        sp::BLOCK_GAP
+        sp::COMPACT_GUTTER
     } else {
         sp::GUTTER
     }
@@ -203,10 +203,11 @@ pub fn show(ui: &mut Ui, app: &mut App, id: u64, multi: bool) {
             }
         }
         let area = ui.available_rect_before_wrap();
-        let width = (area.width() - 2. * gutter(area.width())).clamp(1., 760.);
+        let width = (area.width() - 2. * gutter(area.width())).clamp(1., sp::THREAD_WIDTH);
         let mut body = Rect::from_center_size(area.center(), egui::vec2(width, area.height()));
-        body.max.y = composer::show(ui, app, id, body, &mut session, request, multi) - sp::ITEM_GAP;
-        body.min.y += sp::ITEM_GAP;
+        body.max.y =
+            composer::show(ui, app, id, body, &mut session, request, multi) - sp::THREAD_EDGE_GAP;
+        body.min.y += sp::THREAD_EDGE_GAP;
         if body.is_positive() {
             thread::show(ui, app, id, body, &mut session);
         }

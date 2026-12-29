@@ -17,6 +17,8 @@ enum Exit {
 
 impl Window {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        #[cfg(target_os = "macos")]
+        crate::macos::configure_titlebar(cc);
         Self {
             editor: App::from_context(&cc.egui_ctx),
             exit: Exit::Open,

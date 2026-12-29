@@ -32,6 +32,7 @@ pub struct App {
     pub phone: crate::phone::Phone,
     pub workspace_ui: WorkspaceUi,
     pub conversation_ui: ConversationUi,
+    pub launching: HashSet<u64>,
     pub configuring: HashSet<u64>,
     preserving: HashMap<u64, String>,
     pub focus: Option<u64>,
@@ -67,6 +68,7 @@ impl App {
         Ok(Self {
             state,
             storage,
+            launching: HashSet::new(),
             configuring: HashSet::new(),
             preserving: HashMap::new(),
             focus,
@@ -109,8 +111,15 @@ impl App {
         self.state.layout(id).cloned()
     }
     pub fn activate(&mut self, id: u64) {
-        if let Some(p) = self.state.panes.get_mut(&id) {
-            if matches!(p.status, Status::Done | Status::Error) {
+        if !self.state.in_sidebar(id) {
+            return;
+        }
+        if let Some(project) = self.state.project_of(id) {
+            self.state.project = Some(project);
+            self.state.closed.remove(&id);
+            if let Some(p) = self.state.panes.get_mut(&id)
+                && matches!(p.status, Status::Done | Status::Error)
+            {
                 p.read = true;
             }
             if self.state.zoom != Some(id) {
@@ -122,11 +131,10 @@ impl App {
         }
     }
     pub fn toggle_zoom(&mut self, id: u64) {
-        let enabled = self.state.zoom != Some(id)
-            && self
-                .state
-                .layout(id)
-                .is_some_and(|l| matches!(l, Layout::Split { .. }));
+        if !self.state.is_split(id) {
+            return;
+        }
+        let enabled = self.state.zoom != Some(id);
         self.activate(id);
         self.state.zoom = enabled.then_some(id);
     }
@@ -180,10 +188,13 @@ impl App {
             let p = self.state.panes.get_mut(&id).unwrap();
             p.title = title.to_owned();
             p.renamed = true;
+        } else if self.state.selectors.contains_key(&id) {
+            self.state.selector_titles.insert(id, title.to_owned());
         } else if let Some(s) = self.state.spaces.iter_mut().find(|s| s.id == id) {
             s.name = title.to_owned();
             s.name_locked = true;
         }
+        self.save_workspace();
     }
     pub fn set_ratio(&mut self, id: u64, value: f32) {
         self.state.resize_split(id, value);
@@ -199,110 +210,213 @@ impl App {
                 .and_then(|name| self.host(p.host).map(|h| (name, ssh_target(h)))),
         }
     }
-    pub fn close(&mut self, id: u64) {
+    pub fn empty_chat(&self, id: u64) -> bool {
         let Some(p) = self.state.panes.get(&id) else {
-            return;
+            return self.state.selectors.contains_key(&id);
         };
-        let target = self.target(p);
-        if !p.draft.trim().is_empty() {
-            let task = matches!(p.status, Status::Running | Status::Waiting);
-            self.close_pending = Some(close::Pending {
-                id,
-                target,
-                warning: stoat_herdr::CloseWarning::Draft { task },
-            });
-        } else {
-            self.close_terminal(
-                id,
-                target,
-                stoat_herdr::CloseIntent::Check {
-                    confirm_task: self.state.settings.confirm,
-                },
-            );
-        }
+        !p.shell
+            && p.kind != Kind::Terminal
+            && p.status == Status::Idle
+            && p.draft.is_empty()
+            && p.recipient.is_none()
+            && !p.mirror.pending
+            && p.mirror.original.is_none()
+            && !self.state.conversations.contains(&id)
+            && !self.configuring.contains(&id)
+            && !self.preserving.contains_key(&id)
+            && !self
+                .state
+                .panes
+                .values()
+                .any(|other| other.recipient == Some(id))
+            && !self
+                .state
+                .unsent
+                .iter()
+                .chain(self.state.pending_messages.values())
+                .any(|m| m.source == id || m.recipient == Some(id))
     }
-    fn close_terminal(
-        &mut self,
-        id: u64,
-        target: backend::Target,
-        intent: stoat_herdr::CloseIntent,
-    ) {
-        let Some(p) = self
-            .state
-            .panes
-            .get(&id)
-            .filter(|p| self.target(p) == target)
-        else {
+
+    fn finish_close(&mut self, id: u64) {
+        if self.state.closing_empty.contains(&id) {
             return;
-        };
-        if self.online(p.host) {
-            self.backend.request(Request::Close(id, target, intent));
-        } else {
-            self.notice(
-                self.state
-                    .settings
-                    .t("请先重连主机。", "Reconnect the host first."),
-            );
         }
+        if self.state.selectors.contains_key(&id) && !self.launching.contains(&id) {
+            self.state.forget(id);
+        } else {
+            // Preserve the draft (including whitespace) in the same persisted
+            // pane. A later terminal echo must not replace edits made in chat.
+            if let Some(p) = self.state.panes.get_mut(&id)
+                && !p.draft.is_empty()
+            {
+                p.mirror.pending = false;
+            }
+            self.state.close_view(id);
+            if self.empty_chat(id)
+                && let Some(p) = self.state.panes.get(&id)
+                && self.online(p.host)
+            {
+                let target = self.target(p);
+                self.state.closing_empty.insert(id);
+                self.backend.request(Request::CloseEmpty(id, target));
+            }
+        }
+        self.focus = self.state.auto_focus_target();
+        self.save_workspace();
+    }
+    // The confirmation covers only the sessions belonging to this sidebar
+    // entry. Do not follow a layout branch into a different project.
+    pub fn remove_confirmed(&mut self, id: u64) -> bool {
+        let ids = if let Some(s) = self.state.projects().find(|s| s.id == id) {
+            s.tabs.iter().flat_map(Layout::leaves).collect::<Vec<_>>()
+        } else {
+            vec![id]
+        };
+        if ids.iter().any(|item| {
+            self.launching.contains(item)
+                || self.configuring.contains(item)
+                || self.preserving.contains_key(item)
+                || self
+                    .state
+                    .pending_messages
+                    .values()
+                    .any(|m| m.source == *item || m.recipient == Some(*item))
+        }) {
+            self.notice(self.state.settings.t(
+                "会话正在启动、切换或发送消息，请稍后再移除。",
+                "A session is starting, switching or sending. Try again shortly.",
+            ));
+            return false;
+        }
+        let mut targets = Vec::new();
+        for item in ids {
+            if let Some(pane) = self.state.panes.get(&item) {
+                if !self.online(pane.host) {
+                    self.notice(self.state.settings.t(
+                        "主机已断开，无法结束会话。请重连后再移除。",
+                        "Reconnect the host before removing its sessions.",
+                    ));
+                    return false;
+                }
+                targets.push((item, self.target(pane)));
+            }
+        }
+        if targets.is_empty() {
+            if self.state.selectors.contains_key(&id) {
+                self.state.forget(id);
+            } else {
+                self.state.remove_project(id);
+            }
+            self.focus = self.state.auto_focus_target();
+            self.save_workspace();
+            return false;
+        }
+        self.backend.request(Request::Remove(id, targets));
+        true
     }
     pub fn close_settings(&mut self) {
         self.settings_open = false;
         self.focus = self.state.auto_focus_target();
     }
-    pub fn open_space(&mut self, host: u64) {
-        self.close_settings();
-        self.workspace_ui.open_space(host);
+    pub fn show_host_names(&self) -> bool {
+        self.state.settings.hosts.len() > 1
     }
-    pub fn open(&mut self, host: u64, path: String, kind: Kind) {
-        self.launch(
-            host,
-            path,
-            kind,
-            None,
-            None,
-            self.state.settings.start_terminal,
-        );
-    }
-    pub fn new_tab(&mut self, space: u64, kind: Kind) {
-        if let Some(s) = self.state.spaces.iter().find(|v| v.id == space) {
-            let active = self
-                .state
-                .active
-                .filter(|id| s.tabs.iter().any(|l| l.contains(*id)));
-            let path = active
-                .and_then(|id| self.state.panes.get(&id))
-                .map(|p| p.cwd.clone())
-                .unwrap_or_else(|| s.path.clone());
-            self.launch(
-                s.host,
-                path,
-                kind,
-                Some(space),
-                None,
-                self.state.settings.start_terminal,
-            );
+    pub fn project_path_label(&self, host: u64, path: &str) -> String {
+        if self.show_host_names()
+            && let Some(host) = self.host(host)
+        {
+            format!("{} · {path}", host.label(&self.state.settings))
+        } else {
+            path.to_owned()
         }
     }
-    pub fn split(&mut self, id: u64, axis: Axis, kind: Kind) {
-        let Some(p) = self.state.panes.get(&id) else {
+    pub fn open_space(&mut self, host: u64) {
+        let selector = self.state.active.filter(|id| {
+            !self.settings_open
+                && self.state.selectors.contains_key(id)
+                && !self.launching.contains(id)
+        });
+        self.close_settings();
+        self.workspace_ui.open_space(host, selector);
+    }
+    pub fn add_project(&mut self, host: u64, mut path: String, selector: Option<u64>) -> bool {
+        if host == 0 {
+            if path == "~" {
+                path = model::home();
+            } else if let Some(rest) = path.strip_prefix("~/") {
+                path = std::path::PathBuf::from(model::home())
+                    .join(rest)
+                    .to_string_lossy()
+                    .into_owned();
+            }
+            if !std::path::Path::new(&path).is_dir() {
+                self.notice(
+                    self.state
+                        .settings
+                        .t("目录不存在。", "Directory not found."),
+                );
+                return false;
+            }
+            if let Ok(absolute) = std::path::absolute(&path) {
+                path = absolute.to_string_lossy().into_owned();
+            }
+        }
+        let project = self.state.add_project(host, path);
+        if let Some(id) = selector.filter(|id| self.state.selectors.contains_key(id)) {
+            if self.state.project_of(id) != Some(project) {
+                self.state.move_entry(id, project, None);
+            }
+            self.activate(id);
+        } else {
+            self.state.project = Some(project);
+            self.state.active = None;
+            self.state.zoom = None;
+            self.focus = None;
+        }
+        self.workspace_ui.reveal_project(host, project);
+        self.save_workspace();
+        true
+    }
+    pub fn new_chat(
+        &mut self,
+        project: Option<u64>,
+        preferred: Option<Kind>,
+        split: Option<(u64, Axis)>,
+    ) {
+        let Some(project) = project.or_else(|| self.state.current_project()) else {
+            self.workspace_ui.create_for_chat(0, preferred);
             return;
         };
-        let cli = if kind == p.kind {
-            p.cli
-        } else {
-            self.state.settings.start_terminal
-        };
-        self.launch(p.host, p.cwd.clone(), kind, None, Some((id, axis)), cli);
+        if !self.state.projects().any(|s| s.id == project) {
+            return;
+        }
+        let kind = preferred.unwrap_or(Kind::Codex);
+        let id = self.state.new_selector(project, kind, split);
+        self.activate(id);
     }
-    fn launch(
-        &mut self,
-        host: u64,
-        mut path: String,
-        kind: Kind,
-        space: Option<u64>,
-        split: Option<(u64, Axis)>,
-        cli: bool,
-    ) {
+    pub fn move_entry(&mut self, id: u64, project: u64, anchor: Option<(u64, bool)>) {
+        if self.launching.contains(&id) {
+            return;
+        }
+        if self.state.move_entry(id, project, anchor) {
+            if let Some(s) = self.state.spaces.iter().find(|s| s.id == project) {
+                self.workspace_ui.reveal_project(s.host, project);
+            }
+            self.workspace_ui.reveal_active();
+        }
+    }
+    pub fn split(&mut self, id: u64, axis: Axis) {
+        if let Some(project) = self.state.project_of(id) {
+            self.activate(id);
+            self.new_chat(Some(project), None, Some((id, axis)));
+        }
+    }
+    pub fn start_session(&mut self, id: u64, kind: Kind) {
+        let Some((index, _)) = self.state.locate(id) else {
+            return;
+        };
+        let space = &self.state.spaces[index];
+        let host = space.host;
         if !self.online(host) {
             self.reconnect(host);
             self.notice(
@@ -312,26 +426,30 @@ impl App {
             );
             return;
         }
-        if host == 0 {
-            if path.is_empty() || path == "~" {
-                path = model::home();
-            } else if let Some(rest) = path.strip_prefix("~/") {
-                path = std::path::PathBuf::from(model::home())
-                    .join(rest)
-                    .to_string_lossy()
-                    .into_owned();
-            }
+        if !self.state.selectors.contains_key(&id) || !self.launching.insert(id) {
+            return;
         }
-        let target = machine(host);
+        let path = space.path.clone();
+        if kind != Kind::Terminal
+            && let Some(h) = self.state.settings.hosts.iter_mut().find(|h| h.id == host)
+            && h.agent.is_none()
+        {
+            h.agent = Some(kind);
+        }
         self.backend.request(Request::Launch(Launch {
             host,
-            target,
+            target: machine(host),
             path,
             kind,
-            space,
-            split,
-            cli,
+            selector: id,
+            cli: self.state.settings.start_terminal,
         }));
+    }
+    #[cfg(all(test, unix))]
+    fn open(&mut self, host: u64, path: String, kind: Kind) {
+        let project = self.state.add_project(host, path);
+        self.new_chat(Some(project), Some(kind), None);
+        self.start_session(self.state.active.unwrap(), kind);
     }
     pub fn default_kind(&self, host: u64) -> Kind {
         let agents = self.agents(host);
@@ -340,33 +458,6 @@ impl App {
             .filter(|k| agents.contains(k))
             .or_else(|| agents.first().copied())
             .unwrap_or(Kind::Terminal)
-    }
-    fn quick_new(&mut self, kind: Option<Kind>) {
-        let Some(p) = self
-            .state
-            .active
-            .and_then(|id| self.state.panes.get(&id))
-            .filter(|p| self.online(p.host))
-        else {
-            if let Some(k) = kind {
-                self.workspace_ui.open_kind(0, k);
-            } else {
-                self.open_space(0);
-            }
-            return;
-        };
-        let host = p.host;
-        let Some((s, _)) = self.state.locate(p.id) else {
-            return;
-        };
-        if kind.is_none() && self.agents(host).is_empty() {
-            self.open_space(host);
-            return;
-        }
-        self.new_tab(
-            self.state.spaces[s].id,
-            kind.unwrap_or_else(|| self.default_kind(host)),
-        );
     }
     pub fn write(&mut self, id: u64, bytes: Vec<u8>) {
         if self.attached.contains(&id) {
@@ -465,12 +556,14 @@ impl App {
                 .collect(),
             _ => self
                 .state
-                .spaces
-                .iter()
+                .projects()
                 .flat_map(|s| s.tabs.iter().flat_map(Layout::leaves))
                 .map(|id| vec![id])
                 .collect(),
         };
+        if tabs.is_empty() {
+            return;
+        }
         let index = tabs
             .iter()
             .position(|v| v.contains(&active))
@@ -481,8 +574,12 @@ impl App {
         }
         for tab in &tabs[1..] {
             if let Some(id) = tab.iter().find(|id| {
-                let p = &self.state.panes[id];
-                !action.ends_with("Agent") || (p.kind != Kind::Terminal && self.online(p.host))
+                !action.ends_with("Agent")
+                    || self
+                        .state
+                        .panes
+                        .get(id)
+                        .is_some_and(|p| p.kind != Kind::Terminal && self.online(p.host))
             }) {
                 self.activate(*id);
                 break;
@@ -518,17 +615,19 @@ impl App {
                 self.settings_ui.open_mobile();
             }
             "search" => self.workspace_ui.open_search(),
-            "commands" => self.workspace_ui.open_commands(),
+            "commands" => self.new_chat(self.workspace_ui.tree_project(&self.state), None, None),
             "space" => self.open_space(
-                active
-                    .and_then(|id| self.state.panes.get(&id))
-                    .map_or(0, |p| p.host),
+                self.state
+                    .current_project()
+                    .and_then(|id| self.state.projects().find(|s| s.id == id))
+                    .map_or(0, |s| s.host),
             ),
             "toggle" => {
                 self.workspace_ui.toggle_rail(&mut self.state.collapsed);
             }
-            "new" => self.quick_new(None),
-            "codex" | "claude" | "pi" | "terminal" => self.quick_new(Kind::parse(name)),
+            "new" | "codex" | "claude" | "pi" | "terminal" => {
+                self.new_chat(None, Kind::parse(name), None)
+            }
             "prev" | "next" | "prevAgent" | "nextAgent" | "nextPane" => self.cycle(name),
             "focusTree" | "focusSwitch" | "focusEditor" => {
                 if name == "focusEditor"
@@ -544,11 +643,9 @@ impl App {
             _ => {
                 let Some(id) = active else { return };
                 match name {
-                    "right" | "down" => self.split(
-                        id,
-                        if name == "right" { Axis::X } else { Axis::Y },
-                        self.state.panes[&id].kind,
-                    ),
+                    "right" | "down" => {
+                        self.split(id, if name == "right" { Axis::X } else { Axis::Y })
+                    }
                     "zoom" => self.toggle_zoom(id),
                     "view" => self.toggle_view(id),
                     "close" => self.close(id),
@@ -678,17 +775,20 @@ impl App {
                     });
             }
         }
-        if let Some(pending) = &self.close_pending
-            && let Some(decision) = close::dialog(ctx, self, pending)
-            && let Some(pending) = self.close_pending.take()
-        {
-            self.focus = self.state.auto_focus_target();
-            if decision {
-                self.close_terminal(
-                    pending.id,
-                    pending.target,
-                    stoat_herdr::CloseIntent::Confirmed,
-                );
+        if let Some(pending) = &self.close_pending {
+            let decision = close::dialog(ctx, self, pending);
+            if let Some(pending) = &mut self.close_pending
+                && matches!(pending.phase, close::Phase::Confirm { .. })
+            {
+                pending.first = false;
+            }
+            match decision {
+                Some(true) => self.confirm_close(),
+                Some(false) => {
+                    self.close_pending = None;
+                    self.focus = self.state.auto_focus_target();
+                }
+                None => {}
             }
         }
         if self

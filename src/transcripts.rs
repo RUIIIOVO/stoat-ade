@@ -17,6 +17,42 @@ const MAX_LINE: u64 = 2 * 1024 * 1024;
 const MAX_BATCH: u64 = 4 * 1024 * 1024;
 const MAX_HISTORY: usize = 4 * 1024 * 1024;
 
+// A hidden pane has no visible transcript cache. Re-read only its own native
+// log before disposing of an unused agent. A partial read is not proof of emptiness.
+pub(crate) fn unused_launch(t: &stoat_herdr::Terminal) -> bool {
+    let (Some(launch), Some(agent)) = (t.labels.get("stoat-log"), t.agent.as_deref()) else {
+        return false;
+    };
+    if t.address.contains('/')
+        || t.codex_resume.is_some()
+        || t.argv
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "resume" | "--resume" | "--continue"))
+    {
+        return false;
+    }
+    let Some(path) = t.transcript_path() else {
+        // Codex creates its rollout lazily, after the first submission.
+        return agent == "codex" && t.previous().is_none();
+    };
+    let metadata = match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_BATCH => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        _ => return false,
+    };
+    let mut cursor = Cursor {
+        path,
+        agent: agent.into(),
+        launch: launch.clone(),
+        thread: t.thread.clone(),
+        ..Default::default()
+    };
+    cursor.read_updates().is_ok()
+        && cursor.offset == metadata.len()
+        && !cursor.oversized
+        && cursor.log.entries.is_empty()
+}
+
 #[derive(Default)]
 pub struct Transcripts {
     cursors: HashMap<String, Cursor>,

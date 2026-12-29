@@ -41,16 +41,10 @@ pub(super) fn general(ui: &mut Ui, s: &mut Settings) {
             &[(false, "Enter"), (true, modified)],
         );
         let label = s.t(
-            "关闭运行中的任务前确认",
-            "Confirm before closing running tasks",
-        );
-        let rect = row(ui, label, true);
-        toggle(ui, rect, "confirm", label, &mut s.confirm);
-        let label = s.t(
             "选中会话时自动聚焦输入框",
             "Focus input when selecting a conversation",
         );
-        let rect = row(ui, label, false);
+        let rect = row(ui, label, true);
         toggle(ui, rect, "auto-focus-input", label, &mut s.auto_focus_input);
     });
 }
@@ -252,7 +246,12 @@ pub(super) fn agents(ui: &mut Ui, app: &mut App) {
                 } else if button(ui, right_box(rect, 68.), ("terminal", id), term, false).clicked()
                 {
                     app.close_settings();
-                    app.workspace_ui.open_kind(id, Kind::Terminal);
+                    let project = app.state.projects().find(|s| s.host == id).map(|s| s.id);
+                    if let Some(project) = project {
+                        app.new_chat(Some(project), Some(Kind::Terminal), None);
+                    } else {
+                        app.workspace_ui.create_for_chat(id, Some(Kind::Terminal));
+                    }
                 } else if !app.discovering(id)
                     && button(
                         ui,
@@ -408,7 +407,7 @@ mod tests {
         assert!(egui::Popup::is_any_open(&ctx));
         render(click(516., 136.));
         assert!(!s.restore);
-        assert!(!s.confirm);
+        assert!(!s.auto_focus_input);
         assert_eq!(s.language, Language::Chinese);
     }
 

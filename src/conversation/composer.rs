@@ -13,7 +13,7 @@ const CONTROL_RADIUS: u8 = sp::COMPOSER_CONTROL_RADIUS as u8;
 const METER: f32 = 16.;
 
 fn menu_frame(ui: &Ui) -> egui::Frame {
-    crate::visual::popup_frame(ui.style(), sp::MENU_INSET)
+    crate::visual::popup_frame(ui.style(), sp::MENU_INSET).corner_radius(sp::MENU_RADIUS)
 }
 
 // egui puts explicit line-height padding below the glyphs and stretches the
@@ -219,6 +219,15 @@ fn action(ui: &Ui, rect: Rect, id: Id, hint: &str, enabled: bool) -> egui::Respo
     }
 }
 
+fn round_button_face(painter: &egui::Painter, button: &egui::Response, bg: Color32, c: Palette) {
+    let center = button.rect.center();
+    let radius = sp::SEND_FACE / 2.;
+    painter.circle_filled(center, radius, bg);
+    if button.has_focus() {
+        painter.circle_stroke(center, radius + 2., (1.5, c.accent));
+    }
+}
+
 fn add_menu(ui: &mut Ui, app: &mut App, id: u64, rect: Rect, c: Palette) {
     let prefs = &app.state.settings;
     let button = action(
@@ -296,15 +305,12 @@ fn add_menu(ui: &mut Ui, app: &mut App, id: u64, rect: Rect, c: Palette) {
         });
     let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&button));
     let hot = crate::visual::hover(&button);
-    ui.painter().rect_filled(
-        rect,
-        CONTROL_RADIUS,
-        if open {
-            c.selected
-        } else {
-            mix(c.surface, c.muted, 0.08 + hot * 0.06)
-        },
-    );
+    let bg = if open {
+        c.selected
+    } else {
+        mix(c.surface, c.muted, 0.08 + hot * 0.06)
+    };
+    round_button_face(ui.painter(), &button, bg, c);
     icon(
         ui.painter(),
         rect.center(),
@@ -373,11 +379,12 @@ fn recipient(ui: &Ui, app: &mut App, id: u64, target: u64, rect: Rect, c: Palett
         sp::MENU_TRAILING,
         c.accent,
     );
-    icon(
+    crate::visual::chevron(
         p,
+        Id::new(("recipient-chevron", id)),
         change.right_center() - vec2(sp::DETAIL_GAP + sp::MENU_TRAILING / 2., 0.),
-        "chevron-down",
-        14.,
+        crate::visual::Chevron::Menu,
+        app.workspace_ui.choosing_recipient(id),
         c.accent,
     );
     icon(p, remove.center(), "x", 16., c.muted);
@@ -589,14 +596,15 @@ fn picker_face(
             c.hover.gamma_multiply(hot)
         },
     );
-    let amount = ui
-        .ctx()
-        .animate_bool_with_time(button.id.with("expanded"), open, 0.12);
-    let rotation = egui::emath::Rot2::from_angle(amount * std::f32::consts::PI);
     let center = rect.right_center() - vec2(inset + sp::MENU_TRAILING / 2., 0.);
-    let points = [vec2(-4., -2.), vec2(0., 2.), vec2(4., -2.)].map(|v| center + rotation * v);
-    ui.painter()
-        .add(egui::Shape::line(points.to_vec(), (1.5, arrow)));
+    crate::visual::chevron(
+        ui.painter(),
+        button.id,
+        center,
+        crate::visual::Chevron::Menu,
+        open,
+        arrow,
+    );
     (open, color)
 }
 
@@ -628,7 +636,7 @@ fn choice_controls(
         let text = ui
             .painter()
             .layout_no_wrap(s.to_owned(), FontId::proportional(13.), c.muted);
-        (text.size().x / sp::DETAIL_GAP).ceil() * sp::DETAIL_GAP + button_padding
+        sp::ceil_to_grid(text.size().x) + button_padding
     };
     let natural = width_for(label);
     let room = bounds.width() - sp::CONTROL_GAP;
@@ -941,14 +949,17 @@ pub(super) fn show(
     let target = pane.recipient;
     let waiting = pane.status == Status::Waiting || session.terminal.interactive_prompt();
     let size = app.state.settings.chat_size;
-    let peer_height = if target.is_some() {
-        sp::COMPOSER_INSET + sp::BAR + sp::COMPOSER_ROW_GAP - sp::BLOCK_GAP
+    // The recipient and draft share one card. Only the first row pays the
+    // top inset, and the bottom gutter matches the pane's horizontal gutters.
+    let gutter = super::gutter(ui.max_rect().width());
+    let field_top = if target.is_some() {
+        sp::COMPOSER_INSET + sp::RECIPIENT_HEIGHT + sp::COMPOSER_ROW_GAP
     } else {
-        0.
+        sp::COMPOSER_TEXT_INSET
     };
     let field_width = (body.width() - 2. * sp::COMPOSER_TEXT_INSET).max(1.);
-    let chrome = sp::BLOCK_GAP + sp::COMPOSER_ROW_GAP + sp::HIT + sp::COMPOSER_INSET + peer_height;
-    let max = (body.height() - sp::GUTTER - chrome - sp::SECTION_GAP)
+    let chrome = field_top + sp::COMPOSER_ROW_GAP + sp::HIT + sp::COMPOSER_INSET;
+    let max = (body.height() - gutter - chrome - sp::SECTION_GAP)
         .clamp(sp::COMPOSER_LINE, sp::COMPOSER_LIMIT);
     let field_height = draft_layout(ui, &pane.draft, size, field_width, c.ink)
         .size()
@@ -956,8 +967,8 @@ pub(super) fn show(
         .clamp(sp::COMPOSER_LINE, max);
     let height = chrome + field_height;
     let card = Rect::from_min_max(
-        pos2(body.left(), body.bottom() - sp::GUTTER - height),
-        pos2(body.right(), body.bottom() - sp::GUTTER),
+        pos2(body.left(), body.bottom() - gutter - height),
+        pos2(body.right(), body.bottom() - gutter),
     );
     let painter = ui.painter().clone();
     let shadow = egui::epaint::Shadow {
@@ -977,13 +988,13 @@ pub(super) fn show(
             peer,
             Rect::from_min_size(
                 card.min + egui::Vec2::splat(sp::COMPOSER_INSET),
-                vec2(card.width() - 2. * sp::COMPOSER_INSET, sp::BAR),
+                vec2(card.width() - 2. * sp::COMPOSER_INSET, sp::RECIPIENT_HEIGHT),
             ),
             c,
         );
     }
     let field = Rect::from_min_size(
-        card.min + vec2(sp::COMPOSER_TEXT_INSET, sp::BLOCK_GAP + peer_height),
+        card.min + vec2(sp::COMPOSER_TEXT_INSET, field_top),
         vec2(field_width, field_height),
     );
     // Let clicks in the padding focus the draft. The editor handles selection itself.
@@ -1078,16 +1089,7 @@ pub(super) fn show(
     } else {
         mix(c.surface, c.muted, 0.14)
     };
-    let face = Rect::from_center_size(right.center(), egui::Vec2::splat(sp::SEND_FACE));
-    painter.rect_filled(face, CONTROL_RADIUS, bg);
-    if button.has_focus() {
-        painter.rect_stroke(
-            face.expand(2.),
-            CONTROL_RADIUS + 2,
-            (1.5, c.accent),
-            StrokeKind::Outside,
-        );
-    }
+    round_button_face(&painter, &button, bg, c);
     if stop {
         icon(&painter, right.center(), "stop", 16., fg);
         if button.clicked() {

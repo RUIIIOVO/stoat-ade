@@ -190,7 +190,7 @@ impl Terminal {
 
     pub(super) fn show(&mut self, ui: &mut Ui, app: &mut App, id: u64, request: bool) {
         let rect = ui.available_rect_before_wrap();
-        let body = rect.shrink2(vec2(super::gutter(rect.width()), 16.));
+        let body = rect.shrink(super::gutter(rect.width()));
         if body.width() < 8. || body.height() < 8. {
             return;
         }

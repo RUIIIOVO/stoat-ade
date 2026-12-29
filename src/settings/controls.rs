@@ -91,6 +91,13 @@ pub(super) fn icon_button(
     } else {
         0.
     };
+    if glyph != "more-horizontal" && hover > 0. {
+        ui.painter().circle_filled(
+            rect.center(),
+            sp::ACTION_FACE / 2.,
+            p.ink.gamma_multiply(0.09 * hover),
+        );
+    }
     crate::visual::row_action(
         ui.painter(),
         rect.center(),
@@ -132,7 +139,7 @@ pub(super) fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     let margin = egui::Margin::symmetric(sp::SETTINGS_INSET as i8, 0);
     Frame::new()
         .fill(p.soft)
-        .corner_radius(12)
+        .corner_radius(sp::RADIUS_PANEL)
         .inner_margin(margin)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -299,12 +306,10 @@ pub(super) fn button(ui: &Ui, rect: Rect, id: impl Hash, label: &str, primary: b
     resp
 }
 
-const OPTION_INSET: f32 = sp::DETAIL_GAP;
-
 pub(super) fn popup(ui: &Ui, resp: &Response, width: f32, body: impl FnOnce(&mut Ui)) {
     let p = palette(ui.ctx());
-    let frame = crate::visual::popup_frame(ui.style(), OPTION_INSET)
-        .corner_radius(12)
+    let frame = crate::visual::popup_frame(ui.style(), sp::MENU_INSET)
+        .corner_radius(sp::MENU_RADIUS)
         .fill(p.panel);
     let inner = width - frame.total_margin().sum().x;
     let align = if width > resp.rect.width() {
@@ -336,7 +341,11 @@ fn selector_content(
     marker: Option<&str>,
 ) {
     let p = palette(ui.ctx());
-    let inset = sp::FIELD_INSET - if option { OPTION_INSET } else { 0. };
+    let inset = if option {
+        sp::OPTION_INSET
+    } else {
+        sp::FIELD_INSET
+    };
     let mut x = area.left() + inset;
     if let Some(kind) = kind {
         agent(
@@ -410,19 +419,19 @@ fn selector<'a>(
             crate::visual::hover(&resp)
         },
     );
-    selector_content(
-        ui,
-        area,
-        kind,
-        title,
-        true,
-        false,
-        Some(if open { "chevron-up" } else { "chevron-down" }),
+    selector_content(ui, area, kind, title, true, false, None);
+    crate::visual::chevron(
+        ui.painter(),
+        resp.id,
+        area.right_center() - vec2(sp::FIELD_INSET + sp::MENU_TRAILING / 2., 0.),
+        crate::visual::Chevron::Menu,
+        open,
+        p.muted,
     );
 
-    let screen = ui.ctx().content_rect().shrink(sp::CONTROL_GAP);
+    let screen = ui.ctx().content_rect().shrink(sp::OVERLAY_GAP);
     let room = (screen.bottom() - area.bottom()).max(area.top() - screen.top())
-        - 2. * OPTION_INSET
+        - 2. * sp::MENU_INSET
         - sp::MENU_GAP;
     let row_height = area.height().clamp(sp::HIT, sp::MENU_ROW);
     let max_height = row_height * (room / row_height).floor().clamp(1., 8.);
@@ -580,7 +589,7 @@ pub(super) fn switch(ui: &mut Ui, row: Rect, id: &str, label: &str, checked: boo
     resp.widget_info(|| {
         WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), checked, label)
     });
-    let switch = hitbox.shrink2(vec2(0., 4.));
+    let switch = hitbox.shrink2(vec2(0., sp::DETAIL_GAP));
     let amount = ui
         .ctx()
         .animate_bool_with_time(resp.id.with("on"), checked, 0.14);
@@ -610,7 +619,7 @@ pub(super) fn stepper(
     field(ui, rect, 0.);
     if icon_button(
         ui,
-        left_box(rect, 32.),
+        left_box(rect, sp::HIT),
         (id, "-"),
         "minus",
         if zh { "减小" } else { "Decrease" },
@@ -622,7 +631,7 @@ pub(super) fn stepper(
     }
     if icon_button(
         ui,
-        right_box(rect, 32.),
+        right_box(rect, sp::HIT),
         (id, "+"),
         "plus",
         if zh { "增大" } else { "Increase" },
@@ -651,7 +660,7 @@ pub(super) fn modal(
 ) -> bool {
     let p = palette(ctx);
     let frame = crate::visual::popup_frame(&ctx.style(), sp::DIALOG_INSET)
-        .corner_radius(16)
+        .corner_radius(sp::RADIUS_DIALOG)
         .fill(p.surface)
         .stroke((1., p.line));
     let resp = Modal::new(Id::new(id))
@@ -662,13 +671,14 @@ pub(super) fn modal(
             p.ink.gamma_multiply(0.2)
         })
         .show(ctx, |ui| {
-            ui.set_width(368.);
+            ui.set_width(sp::DIALOG_WIDTH);
             ui.spacing_mut().item_spacing.y = 0.;
-            let title_row = row_rect(ui, 24.);
+            let title_row = row_rect(ui, sp::DIALOG_HEADER);
             heading(ui, title_row, title, 16.);
             let cancel = icon_button(
                 ui,
-                right_box(title_row, 32.).translate(vec2(4., 0.)),
+                right_box(title_row, sp::HIT)
+                    .translate(vec2((sp::HIT - sp::DIALOG_HEADER) / 2., 0.)),
                 "dismiss",
                 "x",
                 close,
@@ -682,7 +692,7 @@ pub(super) fn modal(
 }
 
 pub(super) fn actions(ui: &mut Ui, cancel: &str, ok: &str) -> Option<bool> {
-    ui.add_space(sp::SETTINGS_GAP);
+    ui.add_space(sp::DIALOG_ACTION_GAP);
     let rect = row_rect(ui, sp::FORM_HEIGHT);
     let p = palette(ui.ctx());
     let width = |value: &str| {
@@ -692,7 +702,7 @@ pub(super) fn actions(ui: &mut Ui, cancel: &str, ok: &str) -> Option<bool> {
             .size()
             .x
             + 2. * sp::BLOCK_GAP;
-        (measured / sp::DETAIL_GAP).ceil() * sp::DETAIL_GAP
+        sp::ceil_to_grid(measured)
     };
     let ok_box = Rect::from_min_max(egui::pos2(rect.right() - width(ok), rect.top()), rect.max);
     let cancel_box = Rect::from_min_size(

@@ -1,18 +1,15 @@
 use std::{env, fs, io, path::PathBuf};
 
 fn main() -> io::Result<()> {
-    println!("cargo:rerun-if-changed=design/assets/icons.js");
+    println!("cargo:rerun-if-changed=design/assets/icons.svg");
     println!("cargo:rerun-if-changed=assets/logo/windows/stoat.ico");
 
-    // Use only the vector symbols from the design. No JS is shipped or evaluated.
-    let sprite = fs::read_to_string("design/assets/icons.js")?;
+    // Use only the vector symbols from the design. Keep symbol geometry shared with iOS.
+    let sprite = fs::read_to_string("design/assets/icons.svg")?;
     let mut icons =
         String::from("fn svg(name: &str) -> Option<&'static str> { Some(match name {\n");
     for symbol in sprite.split("<symbol id=\"i-").skip(1) {
         let (name, body) = symbol.split_once('"').expect("symbol id");
-        if name == "pair" {
-            continue; // Prototype-only pairing code.
-        }
         let (body, _) = body.split_once("</symbol>").expect("end of SVG symbol");
         let mut data = format!("<svg xmlns=\"http://www.w3.org/2000/svg\"{body}</svg>");
         match name {

@@ -2,7 +2,12 @@
 mod dock;
 mod picker;
 mod popup;
+mod removal;
+mod selector;
 mod sidebar;
+mod title;
+
+pub(crate) use sidebar::Columns as SidebarColumns;
 
 use crate::app::{App, Kind, Pane, Status};
 use crate::layout::{Axis, Layout};
@@ -17,7 +22,6 @@ use std::collections::{HashMap, HashSet};
 const GAP: f32 = sp::PANE_GAP;
 const BAR: f32 = sp::BAR;
 const ROW: f32 = sp::ROW;
-const KINDS: [Kind; 4] = [Kind::Codex, Kind::Claude, Kind::Pi, Kind::Terminal];
 
 // Only the top-left corner overlaps native window controls in full-size mode.
 pub(crate) fn window_controls(_ui: &Ui) -> f32 {
@@ -66,6 +70,7 @@ pub struct WorkspaceUi {
     rail_fraction: f32,
     pub(crate) stacked: bool,
     tree: Option<sidebar::Row>,
+    title_edit: Option<title::Edit>,
     scroll_to_tree: bool,
     folded_hosts: HashSet<u64>,
     folded_spaces: HashSet<u64>,
@@ -75,6 +80,7 @@ pub struct WorkspaceUi {
     duplicates: HashMap<u64, usize>,
     menu: Option<popup::Menu>,
     dialog: Option<popup::Dialog>,
+    removal: Option<removal::Pending>,
     welcome: Option<popup::Dialog>,
     picker: Option<picker::Picker>,
     // Capture the whole pointer gesture, even after Escape cancels the
@@ -84,7 +90,8 @@ pub struct WorkspaceUi {
     pane_viewport: Option<Rect>,
     last_view: Option<(u64, egui::Vec2, egui::Vec2)>,
     focus_on_click: Option<u64>,
-    split_buttons: HashMap<u64, Rect>,
+    folder_cursor: Option<(u64, usize)>,
+    pending_project: Option<u64>,
     resize: Option<u64>,
 }
 
@@ -132,36 +139,57 @@ impl WorkspaceUi {
     pub fn open_search(&mut self) {
         let context = self.tree;
         self.close_tree();
-        self.picker = Some(picker::Picker::new(false, None, context));
+        self.picker = Some(picker::Picker::new(None, context));
     }
-    pub fn open_commands(&mut self) {
-        let context = self.tree;
-        self.close_tree();
-        self.picker = Some(picker::Picker::new(true, None, context));
+    pub fn tree_project(&self, state: &crate::app::State) -> Option<u64> {
+        match self.tree {
+            Some(sidebar::Row::Folder(id) | sidebar::Row::More(id, _)) => Some(id),
+            Some(sidebar::Row::Session(id)) => state.project_of(id),
+            _ => None,
+        }
+    }
+    pub fn reveal_project(&mut self, host: u64, id: u64) {
+        self.folded_hosts.remove(&host);
+        self.folded_spaces.remove(&id);
+        self.pending_project = Some(id);
     }
     pub fn select_recipient(&mut self, id: u64) {
         self.close_tree();
-        self.picker = Some(picker::Picker::new(false, Some(id), None));
+        self.picker = Some(picker::Picker::new(Some(id), None));
     }
-    pub fn open_space(&mut self, host: u64) {
-        self.close_tree();
-        self.dialog = Some(popup::Dialog::new(host));
+    pub fn choosing_recipient(&self, id: u64) -> bool {
+        self.picker
+            .as_ref()
+            .is_some_and(|picker| picker.source == Some(id))
     }
-    pub fn open_kind(&mut self, host: u64, kind: Kind) {
+    pub fn open_space(&mut self, host: u64, selector: Option<u64>) {
         self.close_tree();
-        self.dialog = Some(popup::Dialog::for_kind(host, Some(kind)));
+        let after = selector.map_or(popup::AfterAdd::Project, popup::AfterAdd::Select);
+        self.dialog = Some(popup::Dialog::adding(host, after));
+    }
+    pub fn create_for_chat(&mut self, host: u64, preferred: Option<Kind>) {
+        self.close_tree();
+        self.dialog = Some(popup::Dialog::adding(
+            host,
+            popup::AfterAdd::Chat(preferred),
+        ));
     }
     pub fn focus_tree(&mut self) {
         self.tree = Some(sidebar::Row::Current);
         self.scroll_to_tree = true;
     }
+    pub(crate) fn finish_removal(&mut self) {
+        self.removal = None;
+    }
     pub fn tree_focused(&self) -> bool {
         self.tree.is_some() && !self.modal_open()
     }
     pub fn modal_open(&self) -> bool {
-        self.menu.is_some()
+        self.title_edit.is_some()
+            || self.menu.is_some()
             || self.picker.is_some()
             || self.dialog.is_some()
+            || self.removal.is_some()
             || self.resize.is_some()
     }
     pub fn sidebar_open(&self) -> bool {
@@ -305,9 +333,40 @@ fn draw_label(p: &Painter, area: Rect, content: &str, size: f32, color: Color32)
     metrics
 }
 
+// A new-chat title and its sidebar shortcut share the same icon box,
+// label gap, typeface and optical baseline, even in narrow panes.
+fn navigation_label(
+    p: &Painter,
+    area: Rect,
+    glyph: &str,
+    name: &str,
+    color: Color32,
+    c: &Palette,
+) -> bool {
+    let lead = sp::TREE_ICON + sp::ITEM_GAP;
+    icon(
+        p,
+        area.left_center() + vec2(sp::TREE_ICON / 2., 0.),
+        glyph,
+        sp::TREE_ICON,
+        c.muted,
+    );
+    let slot = Rect::from_min_max(area.min + vec2(lead, 0.), area.max);
+    draw_label(p, slot, name, 14., color).1
+}
+
 fn hit(ui: &Ui, area: Rect, id: impl std::hash::Hash) -> Response {
     ui.interact(area, ui.make_persistent_id(id), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn add_project_button(ui: &Ui, app: &App, area: Rect, c: &Palette) -> Response {
+    let response = hit(ui, area, "new-workspace");
+    let title = tr(app, "添加项目", "Add project");
+    describe(ui, &response, title);
+    let hover = crate::visual::hover(&response);
+    crate::visual::row_action(ui.painter(), area.center(), "plus", hover, 1., c);
+    response.on_hover_text(title)
 }
 
 fn tool(ui: &Ui, area: Rect, glyph: &str, hint: &str, size: f32, c: &Palette) -> Response {
@@ -342,11 +401,62 @@ fn status_label(app: &App, id: u64) -> Option<&'static str> {
     }
     match p.status {
         Status::Running => Some(tr(app, "执行中", "Running")),
-        Status::Waiting => Some(tr(app, "等待输入", "Waiting for input")),
+        Status::Waiting => Some(tr(app, "正在等待你操作", "Waiting for your input")),
         Status::Done if !p.read => Some(tr(app, "已完成", "Completed")),
         Status::Error if !p.read => Some(tr(app, "报错", "Error")),
         _ => None,
     }
+}
+
+fn status_tip(app: &App, id: u64) -> Option<String> {
+    let label = status_label(app, id)?;
+    let pane = app.state.panes.get(&id)?;
+    let Some(prompt) = pane
+        .waiting
+        .as_ref()
+        .filter(|_| pane.status == Status::Waiting && app.online(pane.host))
+    else {
+        return Some(label.to_owned());
+    };
+    let message = prompt.msg.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = message.to_ascii_lowercase();
+    let kind = prompt.kind.as_deref().unwrap_or("");
+    if text.contains("trust this folder")
+        || text.contains("trust the contents of this directory")
+        || kind == "trust"
+    {
+        return Some(
+            tr(
+                app,
+                "等待你确认是否信任当前文件夹",
+                "Waiting for you to confirm whether you trust this folder",
+            )
+            .into(),
+        );
+    }
+    let reason = match kind {
+        "permission" | "approval" => tr(app, "等待你授权", "Waiting for your approval"),
+        "login" | "auth" => tr(app, "等待你完成登录", "Waiting for you to sign in"),
+        "question" | "input" => tr(app, "等待你输入", "Waiting for your input"),
+        "choice" | "select" => tr(app, "等待你选择", "Waiting for your selection"),
+        _ => label,
+    };
+    if message.is_empty()
+        || message == reason
+        || matches!(
+            text.as_str(),
+            "blocked" | "waiting" | "waiting for input" | "waiting for user input" | "permission"
+        )
+    {
+        return Some(reason.to_owned());
+    }
+    Some(format!("{reason}\n{message}"))
+}
+
+// The status dot and the menu share a hit target. Keep alerts visible
+// even when the pointer or keyboard focus is on the menu button.
+fn keep_status_visible(pane: &Pane) -> bool {
+    pane.status == Status::Waiting || (pane.status == Status::Error && !pane.read)
 }
 
 fn mark(ui: &Ui, center: Pos2, status: Status, read: bool, c: &Palette) {
@@ -405,15 +515,20 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     if let Some(id) = app.state.active
         && app.workspace_ui.recent.last() != Some(&id)
     {
-        app.workspace_ui
-            .recent
-            .retain(|old| *old != id && app.state.panes.contains_key(old));
+        app.workspace_ui.recent.retain(|old| {
+            *old != id
+                && (app.state.panes.contains_key(old) || app.state.selectors.contains_key(old))
+        });
         app.workspace_ui.recent.push(id);
     }
     let c = palette(ui.ctx());
     let bounds = ui.available_rect_before_wrap();
     ui.painter().rect_filled(bounds, 0, c.panel);
-    let rail = if bounds.width() <= 1160. { 244. } else { 268. };
+    let rail = if bounds.width() <= 1160. {
+        sp::RAIL_COMPACT
+    } else {
+        sp::RAIL
+    };
     let mut layout = app.layout();
     // Opening a tab or splitting a pane never changes sidebar visibility.
     let narrow = bounds.width() <= 760.;
@@ -439,21 +554,27 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     if app.workspace_ui.tree_focused() && !permanent {
         app.workspace_ui.drawer = true;
     }
-    // Slide a full-width rail under the left clip. The tree keeps the same
-    // text widths, scroll position and hit targets throughout the transition.
+    // Only the rail and pane contents slide. The toggle belongs to the window.
     let fraction = slide(ui.ctx(), "workspace-rail", permanent);
     app.workspace_ui.rail_fraction = fraction;
-    let mut stage = bounds;
-    stage.min.x += rail * fraction;
+    let toggle = sidebar_toggle_rect(ui);
+    let first_action = bounds.left() + sp::WINDOW_INSET + sp::TITLE_INSET;
+    let leading = (toggle.right() + sp::CONTROL_GAP - first_action) * (1. - fraction);
+    let stage = content_frame(bounds, rail, fraction);
     if fraction > 0. {
-        let area = rect(stage.left() - rail, bounds.top(), rail, stage.height());
+        let area = rect(
+            bounds.left() - rail * (1. - fraction),
+            bounds.top(),
+            rail,
+            bounds.height(),
+        );
         sliding_sidebar(ui, app, area, fraction, permanent, &c);
     }
     if ui.input(|i| i.pointer.primary_pressed() || !i.focused) {
         app.workspace_ui.focus_on_click = None;
     }
     app.workspace_ui.pane_rects.clear();
-    app.workspace_ui.split_buttons.clear();
+
     if app.workspace_ui.tree_focused()
         && permanent
         && ui.rect_contains_pointer(stage)
@@ -464,9 +585,6 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     if let Some(layout) = layout {
         app.workspace_ui.welcome = None;
         let multi = matches!(layout, Layout::Split { .. });
-        if multi {
-            stage = split_stage(ui, stage, fraction);
-        }
         let mut body = within(ui, stage, "panes");
         app.workspace_ui.pane_viewport = Some(stage);
         let size = grid_size(&layout, stage);
@@ -484,7 +602,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
             .show(&mut body, |ui| {
                 let area = Rect::from_min_size(ui.cursor().min, size);
                 ui.allocate_rect(area, Sense::hover());
-                split(ui, app, &layout, area, 1. - fraction, multi, &c);
+                split(ui, app, &layout, area, leading, multi, &c);
                 if reveal_active
                     && size != stage.size()
                     && let Some((_, active)) = app
@@ -497,19 +615,18 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 }
             });
     } else {
-        ui.painter().rect_filled(stage, 0, c.canvas);
-        let drag_left = stage.left() + (window_controls(ui) + 56.) * (1. - fraction);
+        ui.painter().rect_filled(stage, sp::PANE_RADIUS, c.canvas);
+        let drag_left = stage.left().max(toggle.right());
         drag_title(
             ui,
             rect(drag_left, stage.top(), stage.right() - drag_left, BAR),
         );
-        unfold(ui, app, stage, 1. - fraction, &c);
-        popup::welcome(ui, app, stage, &c);
+        selector::empty(ui, app, stage, &c);
     }
     let drawer = app.workspace_ui.drawer;
     let reveal = slide(ui.ctx(), "workspace-drawer", drawer);
     if reveal > 0. {
-        let width = 320.;
+        let width = sp::DRAWER_WIDTH;
         let area = rect(
             bounds.left() - width * (1. - reveal),
             bounds.top(),
@@ -533,6 +650,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 .show(ui.ctx(), |ui| {
                     ui.set_min_size(area.size());
                     sliding_sidebar(ui, app, area, reveal, true, &c);
+                    sidebar_toggle(ui, app, toggle, true, &c);
                 });
             if modal.should_close() {
                 app.workspace_ui.close_tree();
@@ -546,10 +664,17 @@ pub fn show(ui: &mut Ui, app: &mut App) {
             sliding_sidebar(ui, app, area, reveal, false, &c);
         }
     }
+    // A modal drawer owns all pointer events. In every other state the same
+    // control stays on the workspace layer, outside the scrolling pane grid.
+    if !drawer || reveal == 0. {
+        sidebar_toggle(ui, app, toggle, permanent, &c);
+    }
+    title::finish(ui, app);
     dock::show(ui, app, bounds, stage, rail, &c);
     if !ui.input(|i| i.pointer.primary_down() && i.focused) {
         app.workspace_ui.session_pointer = false;
     }
+    removal::show(ui.ctx(), app, &c);
     popup::show(ui, app, bounds, rail, &c);
     picker::show(ui.ctx(), app, &c);
     // A pane activates on press, but egui drops editor focus on release.
@@ -572,43 +697,65 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     }
 }
 
-fn unfold(ui: &mut Ui, app: &mut App, area: Rect, reveal: f32, c: &Palette) {
-    if reveal <= 0.5 {
-        return;
-    }
-    let mut control = ui.new_child(UiBuilder::new().id_salt("unfold"));
-    control.multiply_opacity(2. * reveal - 1.);
-    let inset = window_controls(ui) * reveal + pane_inset(area);
-    if tool(
-        &control,
-        rect(
-            area.left() + inset,
-            area.top() + (BAR - sp::HIT) / 2.,
-            sp::HIT,
-            sp::HIT,
-        ),
-        "sidebar",
-        tr(app, "展开侧栏", "Show sidebar"),
-        18.,
-        c,
-    )
-    .clicked()
+// The shell supplies one outer inset. An open rail already includes its own
+// trailing margin, so its selected rows have equal space on the left and right.
+pub(crate) fn content_frame(bounds: Rect, rail: f32, fraction: f32) -> Rect {
+    let mut frame = bounds.shrink(sp::WINDOW_INSET);
+    frame.min.x += (rail - sp::WINDOW_INSET) * fraction;
+    frame
+}
+
+// Keep the full title strip for dragging. Only compensate if AppKit could
+// not place its buttons at the design center (e.g. at high interface zoom).
+fn title_row(_ui: &Ui, mut area: Rect) -> Rect {
+    area.set_height(BAR);
+    #[cfg(target_os = "macos")]
+    if (area.top() - _ui.ctx().content_rect().top() - sp::WINDOW_INSET).abs() < 0.5
+        && let Some(center) = crate::macos::controls(_ui.ctx()).center_y
     {
-        app.workspace_ui.toggle_rail(&mut app.state.collapsed);
+        area.set_height((2. * (center - sp::WINDOW_INSET)).clamp(sp::TITLE_HIT, BAR));
+    }
+    area
+}
+
+fn sidebar_toggle_rect(ui: &Ui) -> Rect {
+    let bounds = ui.ctx().content_rect();
+    let row = title_row(ui, bounds.shrink(sp::WINDOW_INSET));
+    let native = window_controls(ui);
+    let left = if native > 0. {
+        bounds.left() + native + sp::TITLE_CLUSTER_GAP
+    } else {
+        row.left() + sp::TITLE_INSET
+    };
+    rect(
+        left,
+        row.center().y - sp::TITLE_HIT / 2.,
+        sp::TITLE_HIT,
+        sp::TITLE_HIT,
+    )
+}
+
+fn sidebar_toggle(ui: &Ui, app: &mut App, button: Rect, open: bool, c: &Palette) {
+    let hint = if open {
+        tr(app, "收起侧栏", "Hide sidebar")
+    } else {
+        tr(app, "展开侧栏", "Show sidebar")
+    };
+    if tool(ui, button, "sidebar", hint, 18., c).clicked() {
+        if app.workspace_ui.drawer {
+            app.workspace_ui.close_tree();
+        } else {
+            app.workspace_ui.toggle_rail(&mut app.state.collapsed);
+        }
+        if open {
+            app.focus = app.state.auto_focus_target();
+        }
         ui.ctx().request_repaint();
     }
 }
 
-// Keep drag targets and rendered panes on the same canvas, including
-// the insets for the focus border and macOS window controls.
-fn split_stage(ui: &Ui, area: Rect, rail_fraction: f32) -> Rect {
-    let mut stage = area.shrink(GAP);
-    // The expanded rail already supplies the left gutter.
-    stage.min.x -= GAP * rail_fraction;
-    if window_controls(ui) > 0. {
-        stage.min -= vec2(GAP, GAP) * (1. - rail_fraction);
-    }
-    stage
+fn pane_contains_pointer(ui: &Ui, area: Rect) -> bool {
+    ui.rect_contains_pointer(area) && !ui.rect_contains_pointer(sidebar_toggle_rect(ui))
 }
 
 // Rendering and the drag preview must agree on minimum sizes and dividers.
@@ -652,7 +799,7 @@ fn split(
     app: &mut App,
     node: &Layout,
     area: Rect,
-    unfold: f32,
+    leading: f32,
     multi: bool,
     c: &Palette,
 ) {
@@ -660,7 +807,11 @@ fn split(
         Layout::Pane(id) => {
             app.workspace_ui.pane_rects.push((*id, area));
             let mut child = within(ui, area, ("pane", id));
-            pane(&mut child, app, *id, area, unfold, multi, c);
+            if app.state.selectors.contains_key(id) {
+                selector::show(&mut child, app, *id, area, leading, multi, c);
+            } else {
+                pane(&mut child, app, *id, area, leading, multi, c);
+            }
         }
         Layout::Split {
             id,
@@ -678,7 +829,7 @@ fn split(
                 cut,
                 span,
             } = divide(area, *axis, *ratio, a, b);
-            split(ui, app, a, first, unfold, multi, c);
+            split(ui, app, a, first, leading, multi, c);
             split(ui, app, b, second, 0., multi, c);
             let handle = if x {
                 rect(first.right(), area.top(), GAP, area.height())
@@ -748,12 +899,25 @@ fn split(
     }
 }
 
-fn pane_inset(area: Rect) -> f32 {
-    if area.width() <= 440. {
-        sp::CONTROL_GAP
-    } else {
-        sp::ITEM_GAP
+fn title_action(row: Rect, right: f32) -> Rect {
+    rect(
+        right - sp::TITLE_HIT,
+        row.center().y - sp::TITLE_HIT / 2.,
+        sp::TITLE_HIT,
+        sp::TITLE_HIT,
+    )
+}
+
+// The underlying split stays intact while App::layout shows only the zoomed pane.
+fn zoom_action(app: &App, id: u64) -> Option<(&'static str, &'static str)> {
+    if !app.state.is_split(id) {
+        return None;
     }
+    Some(if app.state.zoom == Some(id) {
+        ("shrink", tr(app, "还原窗格", "Restore pane"))
+    } else {
+        ("expand", tr(app, "放大窗格", "Zoom pane"))
+    })
 }
 
 fn view_button(ui: &Ui, app: &mut App, id: u64, button: Rect, cli: bool, c: &Palette) {
@@ -797,23 +961,19 @@ fn view_button(ui: &Ui, app: &mut App, id: u64, button: Rect, cli: bool, c: &Pal
     }
 }
 
-fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, reveal: f32, multi: bool, c: &Palette) {
+fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, leading: f32, multi: bool, c: &Palette) {
     let Some(p) = app.state.panes.get(&id) else {
         return;
     };
-    let (kind, host, title, cli) = (p.kind, p.host, app.workspace_ui.title(p), p.cli);
-    let generic = p.title.trim().eq_ignore_ascii_case(p.kind.name());
+    let (kind, host, cli) = (p.kind, p.host, p.cli);
     let online = app.online(host);
     let active = app.state.active == Some(id);
-    let compact = area.width() <= 440.;
-    let inset = pane_inset(area);
-    let x = area.left() + inset + (window_controls(ui) + sp::HIT + sp::CONTROL_GAP) * reveal;
-    let top = area.top();
-    let mid = top + BAR / 2.;
+    let x = area.left() + sp::TITLE_INSET + leading;
+    let row = title_row(ui, area);
     let mut body = area;
     body.min.y += BAR;
     let painter = ui.painter();
-    let radius = if multi { sp::PANE_RADIUS as u8 } else { 0 };
+    let radius = sp::PANE_RADIUS as u8;
     painter.rect_filled(area, radius, c.canvas);
     let emphasis = if multi {
         let emphasis = ui.ctx().animate_bool_with_time_and_easing(
@@ -835,24 +995,19 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, reveal: f32, multi: boo
     } else {
         1.
     };
-    let title_color = c.muted.lerp_to_gamma(c.ink, emphasis);
-    let context_color = if multi { title_color } else { c.muted };
-    unfold(ui, app, area, reveal, c);
-    let painter = ui.painter();
-    let mut right = area.right() - inset;
-    let stride = sp::HIT + sp::DETAIL_GAP;
-    let can_switch = kind != Kind::Terminal && online;
-    let zoomed = app.state.zoom == Some(id);
-    // Always retain the pane menu and view toggle. In very narrow splits the
-    // pane menu also offers zoom, split and close.
-    let min_name = 2. * sp::CONTROL_GAP + sp::TREE_ICON + sp::DETAIL_GAP + sp::MENU_TRAILING;
-    let slots = ((right - x - min_name - sp::CONTROL_GAP) / stride).floor() as usize;
-    let required = usize::from(can_switch) + usize::from(app.workspace_ui.stacked);
-    let show_split = online && slots > required;
-    let show_zoom = (multi || zoomed) && slots > required + usize::from(show_split);
-    let show_close = slots > required + usize::from(show_split) + usize::from(show_zoom);
+    let mut right = area.right() - sp::TITLE_INSET;
+    let stride = sp::TITLE_HIT + sp::TITLE_ACTION_GAP;
+    // Keep close accessible even in the smallest split. The sidebar and
+    // right-click menu still provide any controls that do not fit here.
+    let slots = ((right - x - sp::TITLE_HIT - sp::CONTROL_GAP) / stride).floor() as usize;
+    let show_close = slots > 0;
+    let required = usize::from(show_close) + usize::from(app.workspace_ui.stacked);
+    let can_switch = kind != Kind::Terminal && online && slots > required;
+    let required = required + usize::from(can_switch);
+    let zoom = zoom_action(app, id).filter(|_| !app.workspace_ui.stacked && slots > required);
+    let show_split = online && slots >= required + usize::from(zoom.is_some()) + 2;
     let mut next_button = || {
-        let button = rect(right - sp::HIT, mid - sp::HIT / 2., sp::HIT, sp::HIT);
+        let button = title_action(row, right);
         right -= stride;
         button
     };
@@ -861,7 +1016,7 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, reveal: f32, multi: boo
             ui,
             next_button(),
             "x",
-            tr(app, "关闭窗格", "Close pane"),
+            tr(app, "关闭会话窗口", "Close session window"),
             16.,
             c,
         )
@@ -879,196 +1034,35 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, reveal: f32, multi: boo
     {
         app.workspace_ui.picker = Some(picker::Picker::panes(id));
     }
-    let zoom = show_zoom
-        && if zoomed {
-            tool(
-                ui,
-                next_button(),
-                "shrink",
-                tr(app, "还原窗格", "Restore pane"),
-                16.,
-                c,
-            )
-            .clicked()
-        } else {
-            tool(
-                ui,
-                next_button(),
-                "expand",
-                tr(app, "放大窗格", "Zoom pane"),
-                16.,
-                c,
-            )
-            .clicked()
-        };
+    let zoom =
+        zoom.is_some_and(|(glyph, hint)| tool(ui, next_button(), glyph, hint, 16., c).clicked());
     if show_split {
-        let anchor = next_button();
-        app.workspace_ui.split_buttons.insert(id, anchor);
-        if tool(
-            ui,
-            anchor,
-            "columns-2",
-            tr(app, "分屏", "Split pane"),
-            18.,
-            c,
-        )
-        .clicked()
-        {
-            popup::open(app, anchor, popup::Target::Split(id));
+        for (axis, glyph, text) in [
+            (Axis::Y, "rows", tr(app, "向下分屏", "Split down")),
+            (Axis::X, "columns-2", tr(app, "向右分屏", "Split right")),
+        ] {
+            if tool(ui, next_button(), glyph, text, 18., c).clicked() {
+                app.split(id, axis);
+                ui.ctx().request_repaint();
+                return;
+            }
         }
     }
     if can_switch {
         view_button(ui, app, id, next_button(), cli, c);
     }
-    let name = if kind == Kind::Terminal || generic {
-        title.as_str()
-    } else {
-        kind.name()
-    };
-    let host_name = if host != 0 { host_label(app, host) } else { "" };
-    let subtitle = compact && host != 0;
-    let context = [
-        host_name,
-        if kind != Kind::Terminal && !generic {
-            title.as_str()
-        } else {
-            ""
-        },
-    ]
-    .into_iter()
-    .filter(|s| !s.is_empty())
-    .collect::<Vec<_>>()
-    .join(" · ");
-    let measure = |s: &str, size| {
-        painter
-            .layout_no_wrap(s.to_owned(), FontId::proportional(size), c.ink)
-            .size()
-            .x
-    };
-    let title_size = 14.;
-    let text_width = measure(name, title_size).max(if subtitle {
-        measure(host_name, 12.)
-    } else {
-        0.
-    });
-    let text_width = (text_width / sp::DETAIL_GAP).ceil() * sp::DETAIL_GAP;
-    let padding = if compact {
-        sp::CONTROL_GAP
-    } else {
-        sp::ROW_INSET
-    };
-    let fixed = 2. * padding + sp::TREE_ICON + 2. * sp::CONTROL_GAP + sp::MENU_TRAILING;
-    let room = (right - x - sp::CONTROL_GAP).max(0.);
-    let symbols_only = room < fixed + sp::GROUP_GAP;
-    let cap = if !compact && !context.is_empty() {
-        (room * 0.35).min(120.)
-    } else {
-        0.
-    };
-    let w = if symbols_only {
-        min_name.min(room)
-    } else {
-        (fixed + text_width)
-            .min((room - cap).max(fixed + sp::GROUP_GAP))
-            .min(room)
-    };
-    let height = if subtitle && !symbols_only {
-        44.
-    } else {
-        sp::ROW
-    };
-    let button = rect(x, mid - height / 2., w, height);
-    if right > button.right() {
-        drag_title(ui, rect(button.right(), top, right - button.right(), BAR));
-    }
-    let hint = [name, &context]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
-    let response = hit(ui, button, "pane-options");
-    describe(ui, &response, &hint);
-    let hovered = crate::visual::hover(&response);
-    let open = app
-        .workspace_ui
-        .menu
-        .as_ref()
-        .is_some_and(|menu| menu.target == popup::Target::Pane(id));
-    let hot = if open { 1. } else { hovered };
-    let pad = if symbols_only {
-        sp::CONTROL_GAP
-    } else {
-        padding
-    };
-    let content = painter.with_clip_rect(button.intersect(ui.clip_rect()));
-    agent(
-        &content,
-        button.left_center() + vec2(pad + sp::TREE_ICON / 2., 0.),
-        kind.icon(),
-        sp::TREE_ICON,
-        active,
+    let slot = Rect::from_min_max(
+        pos2(x, row.top()),
+        pos2(right - sp::CONTROL_GAP, row.bottom()),
     );
-    let start = button.left() + pad + sp::TREE_ICON + sp::CONTROL_GAP;
-    let available = w - fixed;
-    let mut clipped = symbols_only;
-    if !symbols_only {
-        clipped = draw_label(
-            &content,
-            rect(
-                start,
-                mid - if subtitle { 18. } else { 10. },
-                available,
-                20.,
-            ),
-            name,
-            title_size,
-            title_color,
-        )
-        .1;
-        if subtitle {
-            clipped |= draw_label(
-                &content,
-                rect(start, mid + 2., available, 16.),
-                host_name,
-                12.,
-                context_color,
-            )
-            .1;
-        }
-    }
-    icon(
-        &content,
-        button.right_center() - vec2(pad + sp::MENU_TRAILING / 2., 0.),
-        if open { "chevron-up" } else { "chevron-down" },
-        sp::MENU_TRAILING,
-        c.muted.lerp_to_gamma(c.ink, hot),
-    );
-    let subtitle_left = button.right() + sp::DETAIL_GAP;
-    let subtitle_width = right - subtitle_left - sp::CONTROL_GAP;
-    if !context.is_empty() && !compact && subtitle_width >= sp::GROUP_GAP {
-        let slot = rect(subtitle_left, mid - 10., subtitle_width, 20.);
-        if draw_label(painter, slot, &context, 14., context_color).1 {
-            ui.interact(
-                slot,
-                ui.make_persistent_id(("pane-subtitle", id)),
-                Sense::hover(),
-            )
-            .on_hover_text(&context);
-        }
-    } else if !generic && kind != Kind::Terminal {
-        clipped = true;
-    }
-    if response.clicked() {
-        popup::open(app, button, popup::Target::Pane(id));
-    } else if clipped {
-        response.on_hover_text(hint);
-    }
+    title::show(ui, app, id, slot, emphasis, c);
     if close {
         app.close(id);
         return;
     }
     if zoom {
         app.toggle_zoom(id);
+        ui.ctx().request_repaint();
     }
     // Handle the press before the PTY sees it. Alt + right click is reserved
     // for native terminal mouse reporting, including its matching release.
@@ -1078,7 +1072,7 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, reveal: f32, multi: boo
         && !app.workspace_ui.session_pointer
         && !app.workspace_ui.modal_open()
         && !egui::Popup::is_any_open(ui.ctx())
-        && ui.rect_contains_pointer(area)
+        && pane_contains_pointer(ui, area)
         && let Some(point) = ui.input(|i| {
             i.events.iter().find_map(|event| match event {
                 egui::Event::PointerButton {
@@ -1100,11 +1094,10 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, reveal: f32, multi: boo
             ui.ctx().request_repaint();
         }
     }
-    // A short click can press and release in one frame. Do not dismiss
-    // the drawer just opened by this very click.
+    // Window controls must not activate a pane or mark a session as read.
     if ui.is_enabled()
         && !app.workspace_ui.drawer
-        && ui.rect_contains_pointer(area)
+        && pane_contains_pointer(ui, area)
         && ui.input(|i| i.pointer.primary_pressed())
     {
         if !active {
@@ -1175,6 +1168,7 @@ mod tests {
                 title: "shell".into(),
                 kind: Kind::Terminal,
                 status: Status::Idle,
+                waiting: None,
                 cli: true,
                 read: false,
                 renamed: false,

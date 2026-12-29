@@ -3,7 +3,10 @@ use crate::{
     settings::Settings,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -62,6 +65,9 @@ pub struct Pane {
     pub title: String,
     pub kind: Kind,
     pub status: Status,
+    // Program prompts are transient and may contain private command details.
+    #[serde(skip)]
+    pub waiting: Option<stoat_herdr::Status>,
     pub cli: bool,
     pub read: bool,
     pub renamed: bool,
@@ -129,6 +135,19 @@ pub struct State {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     docked: Vec<Layout>,
     pub panes: BTreeMap<u64, Pane>,
+    // A selection page occupies a real layout slot, but has no Herdr terminal.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub selectors: BTreeMap<u64, Kind>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub selector_titles: BTreeMap<u64, String>,
+    // History can outlive the visible transcript cache, even across restarts.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub conversations: BTreeSet<u64>,
+    #[serde(skip)]
+    pub closing_empty: BTreeSet<u64>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub closed: BTreeSet<u64>,
+    pub project: Option<u64>,
     pub active: Option<u64>,
     pub zoom: Option<u64>,
     #[serde(skip)]
@@ -175,6 +194,16 @@ impl State {
     // Do not replay an uncertain submission. The process may have stopped
     // between Core accepting the message and the UI receiving its reply.
     pub fn recover_messages(&mut self) {
+        // Older versions kept closed pickers as tabs without a terminal.
+        let stale: Vec<_> = self
+            .selectors
+            .keys()
+            .copied()
+            .filter(|id| self.closed.contains(id))
+            .collect();
+        for id in stale {
+            self.forget(id);
+        }
         self.unsent
             .extend(std::mem::take(&mut self.pending_messages).into_values());
         for message in &mut self.unsent {
@@ -229,6 +258,103 @@ impl State {
             .enumerate()
             .find_map(|(s, v)| v.tabs.iter().position(|t| t.contains(id)).map(|t| (s, t)))
     }
+    pub fn project_of(&self, id: u64) -> Option<u64> {
+        self.locate(id).map(|(s, _)| self.spaces[s].id)
+    }
+    pub fn projects(&self) -> impl Iterator<Item = &Space> {
+        self.spaces.iter()
+    }
+    pub fn current_project(&self) -> Option<u64> {
+        self.active
+            .and_then(|id| self.project_of(id))
+            .or_else(|| {
+                self.project
+                    .filter(|id| self.projects().any(|s| s.id == *id))
+            })
+            .or_else(|| self.projects().next().map(|s| s.id))
+    }
+    pub fn add_project(&mut self, host: u64, path: String) -> u64 {
+        if let Some(space) = self
+            .spaces
+            .iter()
+            .find(|s| s.host == host && s.path == path)
+        {
+            return space.id;
+        }
+        let id = self.next_id();
+        self.spaces.push(Space {
+            id,
+            host,
+            name: directory_name(&path),
+            name_locked: false,
+            path,
+            tabs: Vec::new(),
+        });
+        id
+    }
+    pub fn new_selector(&mut self, project: u64, kind: Kind, split: Option<(u64, Axis)>) -> u64 {
+        let id = self.next_id();
+        self.selectors.insert(id, kind);
+        self.spaces
+            .iter_mut()
+            .find(|s| s.id == project)
+            .unwrap()
+            .tabs
+            .push(Layout::Pane(id));
+        if let Some((target, axis)) = split {
+            self.dock_pane(id, target, axis, false);
+        }
+        id
+    }
+    pub fn selector_title(&self, id: u64) -> &str {
+        self.selector_titles
+            .get(&id)
+            .map(String::as_str)
+            .unwrap_or_else(|| self.settings.t("新对话", "New chat"))
+    }
+
+    pub fn in_sidebar(&self, id: u64) -> bool {
+        !self.closing_empty.contains(&id)
+            && !(self.selectors.contains_key(&id) && self.closed.contains(&id))
+    }
+    // Reorder sidebar leaves independently from the split tree. Only unstarted
+    // sessions can change project, since a running shell owns its directory.
+    pub fn move_entry(&mut self, id: u64, project: u64, anchor: Option<(u64, bool)>) -> bool {
+        let Some(source) = self.project_of(id) else {
+            return false;
+        };
+        if (source != project && !self.selectors.contains_key(&id))
+            || !self.projects().any(|s| s.id == project)
+            || anchor
+                .is_some_and(|(other, _)| other == id || self.project_of(other) != Some(project))
+        {
+            return false;
+        }
+        self.promote(id);
+        if let Some((other, _)) = anchor {
+            self.promote(other);
+        }
+        let (s, t) = self.locate(id).unwrap();
+        let item = self.spaces[s].tabs.remove(t);
+        let tabs = &mut self
+            .spaces
+            .iter_mut()
+            .find(|s| s.id == project)
+            .unwrap()
+            .tabs;
+        let position = anchor
+            .and_then(|(other, after)| {
+                tabs.iter()
+                    .position(|l| l.contains(other))
+                    .map(|i| i + usize::from(after))
+            })
+            .unwrap_or(tabs.len());
+        tabs.insert(position, item);
+        if self.active == Some(id) {
+            self.project = Some(project);
+        }
+        true
+    }
     fn dock(&self, id: u64) -> Option<usize> {
         self.docked.iter().position(|layout| layout.contains(id))
     }
@@ -239,12 +365,21 @@ impl State {
         let (s, t) = self.locate(id)?;
         Some(&self.spaces[s].tabs[t])
     }
+    pub fn is_split(&self, id: u64) -> bool {
+        matches!(self.layout(id), Some(Layout::Split { .. }))
+    }
     fn layouts_mut(&mut self) -> impl Iterator<Item = &mut Layout> {
         self.docked
             .iter_mut()
             .chain(self.spaces.iter_mut().flat_map(|s| &mut s.tabs))
     }
     pub(super) fn move_conversation(&mut self, old: u64, new: u64) {
+        if self.conversations.remove(&old) {
+            self.conversations.insert(new);
+        }
+        if self.closed.contains(&old) {
+            self.closed.insert(new);
+        }
         for layout in self.layouts_mut() {
             layout.replace_pane(old, new);
         }
@@ -281,6 +416,9 @@ impl State {
         let mut tabs: Vec<Vec<u64>> = Vec::new();
         let mut positions = BTreeMap::new();
         for tab in &self.spaces[space].tabs {
+            if matches!(tab, Layout::Pane(id) if self.closed.contains(id)) {
+                continue;
+            }
             if let Layout::Pane(id) = tab
                 && let Some(group) = self.dock(*id)
             {
@@ -313,8 +451,8 @@ impl State {
         before: bool,
     ) -> Option<Layout> {
         if source == target
-            || !self.panes.contains_key(&source)
-            || !self.panes.contains_key(&target)
+            || !(self.panes.contains_key(&source) || self.selectors.contains_key(&source))
+            || !(self.panes.contains_key(&target) || self.selectors.contains_key(&target))
         {
             return None;
         }
@@ -351,7 +489,7 @@ impl State {
     /// Detach the original pane without closing its terminal or moving
     /// its sidebar entry to a different folder or host.
     pub fn undock_pane(&mut self, id: u64) -> bool {
-        if !matches!(self.layout(id), Some(Layout::Split { .. })) {
+        if !self.is_split(id) {
             return false;
         }
         self.promote(id);
@@ -364,6 +502,7 @@ impl State {
         let Some(new) = self.drop_layout(source, target, axis, before) else {
             return false;
         };
+        self.closed.remove(&source);
         self.promote(source);
         self.promote(target);
         self.detach_from_dock(source);
@@ -378,7 +517,11 @@ impl State {
         let host = pane.host;
         let path = pane.cwd.clone();
         self.panes.insert(id, pane);
+        if self.selectors.remove(&id).is_some() {
+            return;
+        }
         if let Some((target, axis)) = split
+            && !self.closed.contains(&target)
             && let Some((s, t)) = self.locate(target)
         {
             let branch = self.next_id();
@@ -390,21 +533,74 @@ impl State {
             }
             return;
         }
-        if let Some(space) = self.spaces.iter_mut().find(|s| {
-            s.host == host && (parent == Some(s.id) || (parent.is_none() && s.path == path))
-        }) {
-            space.tabs.push(Layout::Pane(id));
-        } else {
-            let space_id = self.next_id();
-            self.spaces.push(Space {
-                id: space_id,
-                host,
-                name: directory_name(&path),
-                name_locked: false,
-                path,
-                tabs: vec![Layout::Pane(id)],
+        let project = parent
+            .or_else(|| split.and_then(|(source, _)| self.project_of(source)))
+            .filter(|id| self.spaces.iter().any(|s| s.host == host && s.id == *id))
+            .unwrap_or_else(|| self.add_project(host, path));
+        self.spaces
+            .iter_mut()
+            .find(|s| s.id == project)
+            .unwrap()
+            .tabs
+            .push(Layout::Pane(id));
+    }
+
+    pub fn close_view(&mut self, id: u64) {
+        let Some((s, _)) = self.locate(id) else {
+            return;
+        };
+        let neighbor = self.layout(id).and_then(|old| {
+            old.neighbor(id, Axis::X, true)
+                .or_else(|| old.neighbor(id, Axis::X, false))
+                .or_else(|| old.neighbor(id, Axis::Y, true))
+                .or_else(|| old.neighbor(id, Axis::Y, false))
+        });
+        self.undock_pane(id);
+        self.closed.insert(id);
+        if self.active == Some(id) {
+            self.project = Some(self.spaces[s].id);
+            let tabs: Vec<_> = self.spaces[s]
+                .tabs
+                .iter()
+                .flat_map(Layout::leaves)
+                .collect();
+            let pos = tabs.iter().position(|v| *v == id).unwrap();
+            self.active = neighbor.or_else(|| {
+                tabs[pos + 1..]
+                    .iter()
+                    .chain(tabs[..pos].iter().rev())
+                    .copied()
+                    .chain(
+                        self.spaces
+                            .iter()
+                            .flat_map(|s| &s.tabs)
+                            .flat_map(Layout::leaves),
+                    )
+                    .find(|v| !self.closed.contains(v))
             });
         }
+        if self.zoom == Some(id) {
+            self.zoom = None;
+        }
+    }
+    // Never discard a project while it still owns a live terminal. A split
+    // on screen can contain panes owned by other projects or other hosts.
+    pub fn remove_project(&mut self, project: u64) -> bool {
+        let Some(space) = self.spaces.iter().find(|s| s.id == project) else {
+            return false;
+        };
+        let ids: Vec<_> = space.tabs.iter().flat_map(Layout::leaves).collect();
+        if ids.iter().any(|id| !self.selectors.contains_key(id)) {
+            return false;
+        }
+        for id in ids {
+            self.forget(id);
+        }
+        self.spaces.retain(|s| s.id != project);
+        if self.project == Some(project) {
+            self.project = None;
+        }
+        true
     }
     pub fn forget(&mut self, id: u64) {
         for message in self
@@ -416,31 +612,15 @@ impl State {
                 message.remember_hosts(&self.panes);
             }
         }
-        let neighbor = self.layout(id).and_then(|old| {
-            old.neighbor(id, Axis::X, true)
-                .or_else(|| old.neighbor(id, Axis::X, false))
-                .or_else(|| old.neighbor(id, Axis::Y, true))
-                .or_else(|| old.neighbor(id, Axis::Y, false))
-        });
-        self.detach_from_dock(id);
+        self.close_view(id);
         self.panes.remove(&id);
+        self.selectors.remove(&id);
+        self.selector_titles.remove(&id);
+        self.conversations.remove(&id);
+        self.closing_empty.remove(&id);
+        self.closed.remove(&id);
         if let Some((s, t)) = self.locate(id) {
-            let tabs = &mut self.spaces[s].tabs;
-            let old = tabs.remove(t);
-            if let Some(rem) = old.remove(id) {
-                tabs.insert(t, rem);
-            }
-            if self.active == Some(id) {
-                self.active = neighbor
-                    .or_else(|| tabs.get(t).or_else(|| tabs.last()).map(|v| v.leaves()[0]))
-                    .or_else(|| self.panes.keys().next().copied());
-            }
-            if tabs.is_empty() {
-                self.spaces.remove(s);
-            }
-        }
-        if self.zoom == Some(id) {
-            self.zoom = None;
+            self.spaces[s].tabs.remove(t);
         }
     }
 }
@@ -462,6 +642,7 @@ mod tests {
             cwd: "/work".into(),
             title: "sh".into(),
             status: Status::Idle,
+            waiting: None,
             cli: true,
             read: false,
             renamed: false,
@@ -496,7 +677,7 @@ mod tests {
         assert_eq!(state.active, Some(other));
         state.forget(other);
         assert_eq!(state.active, Some(remote));
-        assert_eq!(state.spaces.len(), 1);
+        assert_eq!(state.spaces.len(), 2);
     }
 
     #[test]

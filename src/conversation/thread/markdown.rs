@@ -159,14 +159,16 @@ fn code(
 ) {
     Frame::new()
         .fill(c.panel)
-        .corner_radius(12)
-        .inner_margin(sp::ROW_INSET as i8)
+        .corner_radius(sp::RADIUS_PANEL)
+        .inner_margin(sp::CODE_INSET as i8)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let (header, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 24.), Sense::hover());
-            let copy =
-                Rect::from_center_size(header.right_center() - vec2(12., 0.), vec2(24., 24.));
+                ui.allocate_exact_size(vec2(ui.available_width(), sp::ACTION_FACE), Sense::hover());
+            let copy = Rect::from_center_size(
+                header.right_center() - vec2(sp::ACTION_FACE / 2., 0.),
+                egui::Vec2::splat(sp::ACTION_FACE),
+            );
             let r = ui
                 .interact(copy, ui.next_auto_id().with("copy-code"), Sense::click())
                 .on_hover_text(prefs.t("复制代码", "Copy code"));
@@ -182,8 +184,9 @@ fn code(
                 .unwrap_or_else(|| prefs.t("代码", "Code"));
             let mut title =
                 LayoutJob::simple_singleline(language.into(), FontId::monospace(12.), c.muted);
-            title.wrap =
-                egui::text::TextWrapping::truncate_at_width((header.width() - 32.).max(1.));
+            title.wrap = egui::text::TextWrapping::truncate_at_width(
+                (header.width() - copy.width() - sp::CONTROL_GAP).max(1.),
+            );
             let galley = ui.painter().layout_job(title);
             ui.painter().galley(
                 header.left_center() - vec2(0., galley.size().y * 0.5),
@@ -221,8 +224,8 @@ fn table(
                 let mut height: f32 = 20.;
                 for (j, cell) in row.into_iter().enumerate() {
                     let region = Rect::from_min_size(
-                        pos + vec2(width * j as f32, sp::CONTROL_GAP),
-                        vec2(width - sp::ITEM_GAP, 0.),
+                        pos + vec2(width * j as f32 + sp::CONTROL_GAP, sp::CONTROL_GAP),
+                        vec2(width - 2. * sp::CONTROL_GAP, 0.),
                     );
                     let mut child = ui.new_child(UiBuilder::new().max_rect(region));
                     let align = match columns.get(j) {
@@ -340,9 +343,11 @@ pub(super) fn show(
                 } else {
                     "•  ".to_owned()
                 };
-                paragraph
-                    .job
-                    .append(&marker, (lists.len().min(6) as f32 - 1.) * 20., format);
+                paragraph.job.append(
+                    &marker,
+                    (lists.len().min(6) as f32 - 1.) * sp::LIST_INDENT,
+                    format,
+                );
                 paragraph.chars += marker.chars().count();
             }
             Event::TaskListMarker(done) => {

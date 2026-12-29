@@ -291,7 +291,7 @@ private fun ActivityDetail(entry: Entry, size: Int) {
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        Glyph(if (expanded) R.drawable.ic_chevron_down else R.drawable.ic_chevron_right, 14)
+        DisclosureArrow(expanded, 14, sideways = true)
     }
     if (expanded) {
         if (thinking) {

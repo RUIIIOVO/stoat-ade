@@ -41,6 +41,13 @@ pub(super) fn state_of(t: &Terminal) -> Status {
         _ => Status::Idle,
     }
 }
+fn waiting_status(t: &Terminal) -> Option<stoat_herdr::Status> {
+    t.status
+        .as_ref()
+        .filter(|s| matches!(s.state.as_str(), "blocked" | "waiting"))
+        .cloned()
+}
+
 fn terminal_host(t: &Terminal) -> Option<u64> {
     match t.address.split_once('/') {
         None => Some(0),
@@ -222,6 +229,16 @@ impl App {
         for id in ids {
             self.forget(id);
         }
+        let projects: Vec<_> = self
+            .state
+            .spaces
+            .iter()
+            .filter(|s| s.host == id)
+            .map(|s| s.id)
+            .collect();
+        for project in projects {
+            self.state.remove_project(project);
+        }
         self.state.settings.hosts.retain(|h| h.id != id);
         self.save_workspace();
     }
@@ -281,16 +298,20 @@ impl App {
         if host != 0 && !self.online(host) {
             return None;
         }
-        let id = self.state.next_id();
+        let id = if let Some(spec) = &launch {
+            if !self.state.selectors.contains_key(&spec.selector) {
+                return None;
+            }
+            spec.selector
+        } else {
+            self.state.next_id()
+        };
         let kind = launch
             .as_ref()
             .map(|s| s.kind)
             .or_else(|| t.agent.as_deref().and_then(Kind::parse))
             .unwrap_or(Kind::Terminal);
-        let split = launch
-            .as_ref()
-            .and_then(|s| s.split)
-            .or_else(|| self.split_source(&t, host));
+        let split = self.split_source(&t, host);
         let inherited = split
             .and_then(|(id, _)| self.state.panes.get(&id))
             .filter(|p| p.kind == kind)
@@ -320,6 +341,7 @@ impl App {
             read: false,
             renamed: false,
             status: state_of(&t),
+            waiting: waiting_status(&t),
             draft: String::new(),
             mirror: Default::default(),
             recipient: None,
@@ -327,9 +349,18 @@ impl App {
         };
         self.sizes
             .insert(id, (t.cols.clamp(1, 1000), t.rows.clamp(1, 500)));
-        self.state
-            .place(pane, launch.as_ref().and_then(|s| s.space), split);
-        if launch.is_some() {
+        self.state.place(pane, None, split);
+        if let Some(title) = self.state.selector_titles.remove(&id) {
+            self.rename(id, title);
+        }
+        if t.codex_resume.is_some() {
+            self.state.conversations.insert(id);
+        }
+        if launch.is_some() && self.state.closed.contains(&id) {
+            self.finish_close(id);
+            return Some(id);
+        }
+        if launch.is_some() && self.state.active == Some(id) {
             self.workspace_ui.close_tree();
             self.activate(id);
         }
@@ -366,10 +397,12 @@ impl App {
             .or_else(|| original.labels.get("stoat-thread").cloned());
         prior.mirror = Default::default();
         prior.status = state_of(&original);
+        prior.waiting = waiting_status(&original);
         if !prior.renamed && prior.codex_thread.is_none() {
             prior.title = Kind::Codex.name().to_owned();
         }
         self.state.move_conversation(id, prior.id);
+        self.state.conversations.insert(id);
         self.sizes
             .insert(prior.id, (original.cols.max(1), original.rows.max(1)));
         self.state.panes.insert(prior.id, prior);
@@ -378,6 +411,8 @@ impl App {
         resumed.launch_id = live.launch_id().map(str::to_owned);
         resumed.cwd = history.cwd.clone();
         resumed.title = pane_title(&live, Kind::Codex);
+        resumed.status = state_of(&live);
+        resumed.waiting = waiting_status(&live);
         resumed.renamed = false;
         resumed.recipient = None;
         resumed.draft.clear();
@@ -486,6 +521,8 @@ impl App {
                 p.cli = true;
             }
             let status = state_of(&t);
+            // A second prompt can replace the first without leaving Waiting.
+            p.waiting = waiting_status(&t);
             // A replacement can start idle. Do not erase an unacknowledged
             // completion/error until the pane is read or a new task starts.
             let unread = !p.read && matches!(p.status, Status::Done | Status::Error);
@@ -534,22 +571,17 @@ impl App {
         for message in drafts {
             self.reject(message);
         }
-        for s in &mut self.state.spaces {
-            if let Some(pane) = s
-                .tabs
-                .first()
-                .and_then(|l| l.leaves().first().copied())
-                .and_then(|id| self.state.panes.get(&id))
-                && s.path != pane.cwd
-            {
-                s.path = pane.cwd.clone();
-                if !s.name_locked {
-                    s.name = model::directory_name(&s.path);
-                }
-            }
-        }
-        if self.state.active.is_none() && self.state.settings.restore {
-            self.state.active = self.state.panes.keys().next().copied();
+        if self.state.active.is_none()
+            && self.state.project.is_none()
+            && self.state.settings.restore
+        {
+            let active = self
+                .state
+                .projects()
+                .flat_map(|s| &s.tabs)
+                .flat_map(Layout::leaves)
+                .find(|id| !self.state.closed.contains(id));
+            self.state.active = active;
             self.focus = self.state.auto_focus_target();
         }
     }
@@ -559,6 +591,11 @@ impl App {
         let Some(mut message) = self.state.pending_messages.remove(&ticket) else {
             return;
         };
+        if result.is_ok() {
+            self.state
+                .conversations
+                .insert(message.recipient.unwrap_or(message.source));
+        }
         match result {
             Ok(Some(created)) => {
                 if let Some(p) = self.state.panes.get_mut(&message.source)
@@ -624,15 +661,22 @@ impl App {
                     }
                 }
                 Event::Transcript(address, created, entries) => {
-                    if let Some(p) = self.state.panes.values().find(|p| {
-                        self.visible.contains(&p.id)
-                            && p.address == address
-                            && p.created_ms == created
-                    }) {
-                        conversation::transcript(&mut self.conversation_ui, p.id, entries);
+                    if let Some(p) = self
+                        .state
+                        .panes
+                        .values()
+                        .find(|p| p.address == address && p.created_ms == created)
+                    {
+                        if !entries.is_empty() {
+                            self.state.conversations.insert(p.id);
+                        }
+                        if self.visible.contains(&p.id) {
+                            conversation::transcript(&mut self.conversation_ui, p.id, entries);
+                        }
                     }
                 }
                 Event::Created(spec, t) => {
+                    self.launching.remove(&spec.selector);
                     self.created(*t, Some(spec));
                 }
                 Event::CodexPreserved {
@@ -656,7 +700,11 @@ impl App {
                         ));
                     }
                 }
+                Event::Kept(id) => {
+                    self.state.closing_empty.remove(&id);
+                }
                 Event::Closed(id, target) => {
+                    self.state.closing_empty.remove(&id);
                     if self
                         .state
                         .panes
@@ -664,13 +712,36 @@ impl App {
                         .is_some_and(|p| self.target(p) == target)
                     {
                         self.forget(id);
+                        self.save_workspace();
                     }
                 }
-                Event::ConfirmClose(pending) => {
-                    if self.close_pending.is_none() && pending.current(self) {
-                        self.close_pending = Some(pending);
+                Event::RemovalFinished(id, result) => {
+                    self.workspace_ui.finish_removal();
+                    let chinese = self.state.settings.zh();
+                    let t = |zh: &'static str, en: &'static str| if chinese { zh } else { en };
+                    if let Err(error) = result {
+                        let msg = t(
+                            "未能结束全部会话，未完成的条目已保留。",
+                            "Could not end all sessions. Remaining entries were kept.",
+                        );
+                        self.notice(format!("{msg} {error}"));
+                    } else if self.state.spaces.iter().any(|p| p.id == id)
+                        && !self.state.remove_project(id)
+                    {
+                        self.notice(t(
+                            "项目中还有会话，已保留项目。",
+                            "Project kept because it still contains sessions.",
+                        ));
+                    } else if self.state.panes.contains_key(&id) {
+                        self.notice(t(
+                            "会话已变化，未移除当前条目。",
+                            "Session changed. The current entry was kept.",
+                        ));
                     }
+                    self.focus = self.state.auto_focus_target();
+                    self.save_workspace();
                 }
+                Event::WindowClose(id, target, result) => self.close_result(id, target, result),
                 Event::Agents(host, result) => {
                     if self.online(host)
                         && let Some(h) = self.state.settings.hosts.iter_mut().find(|h| h.id == host)
@@ -687,10 +758,25 @@ impl App {
                     }
                     self.attaching.clear();
                 }
-                Event::InvalidPath(path) => self.notice(format!(
-                    "{} {path}",
-                    self.state.settings.t("目录不存在", "Directory not found")
-                )),
+                Event::LaunchFailed(id, error) => {
+                    self.launching.remove(&id);
+                    if self.state.closed.contains(&id) {
+                        self.state.forget(id);
+                        self.save_workspace();
+                    }
+                    self.notice(error);
+                }
+                Event::InvalidPath(id, path) => {
+                    self.launching.remove(&id);
+                    if self.state.closed.contains(&id) {
+                        self.state.forget(id);
+                        self.save_workspace();
+                    }
+                    self.notice(format!(
+                        "{} {path}",
+                        self.state.settings.t("目录不存在", "Directory not found")
+                    ));
+                }
                 Event::Failed(e) if e.starts_with("configure:") && self.state.settings.zh() => {
                     self.notice(match e.trim_start_matches("configure: ") {
                         "Codex conversation still in use" => {
@@ -743,11 +829,14 @@ impl App {
                 break;
             }
         }
-        let visible = if self.workspace_ui.stacked {
+        let mut visible = if self.workspace_ui.stacked {
             self.state.active.into_iter().collect()
         } else {
             self.layout().map(|l| l.leaves()).unwrap_or_default()
         };
+        // A selector keeps its ID on launch. Subscribe only once the slot
+        // represents a live terminal, even when the layout itself is unchanged.
+        visible.retain(|id| self.state.panes.contains_key(id));
         if visible != self.visible {
             for id in &self.visible {
                 if !visible.contains(id) {
@@ -778,7 +867,9 @@ impl App {
         let focus = if self.blocked() || !ctx.input(|i| i.focused) {
             None
         } else {
-            self.state.active
+            self.state
+                .active
+                .filter(|id| self.state.panes.contains_key(id))
         };
         if self.last_focus != focus {
             self.last_focus = focus;
@@ -844,6 +935,7 @@ mod continuity_tests {
                     title: kind.name().into(),
                     kind,
                     status: Status::Idle,
+                    waiting: None,
                     cli: false,
                     read: false,
                     renamed: false,

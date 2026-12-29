@@ -97,10 +97,12 @@ fn desktop_lifecycle() {
     key(&mut app, &ctx, Key::E, cmd);
     assert!(!app.workspace_ui.tree_focused());
     key(&mut app, &ctx, Key::D, cmd);
+    key(&mut app, &ctx, Key::Num0, Modifiers::NONE);
     until(&mut app, &ctx, |a| a.attached.len() == 2);
     let right = app.state.active.unwrap();
     assert_ne!(original, right);
     app.action("down");
+    key(&mut app, &ctx, Key::Num0, Modifiers::NONE);
     until(&mut app, &ctx, |a| a.attached.len() == 3);
     let bottom = app.state.active.unwrap();
     app.action("paneUp");
@@ -115,13 +117,14 @@ fn desktop_lifecycle() {
         vec![original, right, bottom]
     );
     app.action("terminal");
+    key(&mut app, &ctx, Key::Enter, Modifiers::NONE);
     until(&mut app, &ctx, |a| {
         a.state.panes.len() == 4 && a.attached.len() == 1
     });
     let fourth = app.state.active.unwrap();
     app.action("prev");
     until(&mut app, &ctx, |a| a.attached.len() == 3);
-    app.close(fourth);
+    app.remove_confirmed(fourth);
     until(&mut app, &ctx, |a| a.state.panes.len() == 3);
     app.rename(original, "workspace terminal".into());
     app.action("settings");
@@ -152,19 +155,14 @@ fn desktop_lifecycle() {
     until(&mut app, &ctx, |a| {
         a.close_pending
             .as_ref()
-            .is_some_and(|p| p.id == original && p.warning == stoat_herdr::CloseWarning::Task)
+            .is_some_and(|p| p.id == original && matches!(p.phase, close::Phase::Confirm { .. }))
     });
-    let pending = app.close_pending.take().unwrap();
-    app.close_terminal(
-        pending.id,
-        pending.target,
-        stoat_herdr::CloseIntent::Confirmed,
-    );
-    until(&mut app, &ctx, |a| !a.state.panes.contains_key(&original));
-    for id in [right, bottom] {
-        app.close(id);
+    app.confirm_close();
+    until(&mut app, &ctx, |a| a.state.closed.contains(&original));
+    for id in [original, right, bottom] {
+        app.remove_confirmed(id);
         until(&mut app, &ctx, |a| !a.state.panes.contains_key(&id));
     }
-    assert!(app.state.spaces.is_empty());
+    assert_eq!(app.state.spaces.len(), 1);
     assert!(core.list().unwrap().terminals.is_empty());
 }

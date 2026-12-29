@@ -19,13 +19,24 @@ def values(section):
     return dict(re.findall(r"--([\w-]+):\s*([^;]+);", section))
 
 
-def resolve(table, key):
+def resolve(table, key, parents=()):
+    """Resolve lengths, aliases and sums of named lengths shared with CSS."""
+    if key in parents:
+        raise ValueError(f"circular spacing reference: {' -> '.join((*parents, key))}")
     value = table[key]
-    if ref := re.fullmatch(r"var\(--([\w-]+)\)", value):
-        return resolve(table, ref[1])
-    units = int(value.removesuffix("px"))
-    if units % 4:
-        raise ValueError(f"{key} must use the 4-point grid")
+    if re.fullmatch(r"\d+px", value):
+        units = int(value[:-2])
+    else:
+        # Only integer multiples of named lengths, e.g. 2 * var(--title-inset).
+        terms = value[5:-1].split("+") if value.startswith("calc(") and value.endswith(")") else [value]
+        units = 0
+        for term in terms:
+            ref = re.fullmatch(r"(?:(\d+)\s*\*\s*)?var\(--([\w-]+)\)", term.strip())
+            if not ref:
+                raise ValueError(f"unsupported spacing expression for {key}: {value}")
+            units += int(ref[1] or 1) * resolve(table, ref[2], (*parents, key))
+    if units % 4 or (re.fullmatch(r"s\d+", key) and units != 4 * int(key[1:])):
+        raise ValueError(f"{key} must use the 4-point grid, got {units}")
     return units
 
 
@@ -45,7 +56,23 @@ mobile = desktop | values(PHONE.split("@media", 1)[0])
 rust = HEADER
 swift = HEADER + "import CoreGraphics\n\nenum Spacing {\n"
 kotlin = HEADER + "package dev.stoat.mobile\n\nimport androidx.compose.ui.unit.dp\n\ninternal object Spacing {\n"
-for name in ["picker-width", "picker-height", "pane-gap", "pane-radius", "pane-min-width", "pane-min-height"]:
+desktop_tokens = """grid-unit window-inset window-controls-width pane-gap pane-radius pane-min-width pane-min-height
+title-inset title-hit title-action-gap title-cluster-gap title-label-inset title-stack-height
+title-icon title-trailing rail rail-compact rail-narrow drawer-width rail-brand-size
+rail-shortcut-row rail-shortcut-gap rail-row-gap rail-divider-gap rail-project-gap rail-host-gap rail-footer-row
+radius radius-panel radius-dialog menu-radius option-inset compact-gutter overlay-gap
+dialog-width dialog-header dialog-action-gap settings-header
+picker-width picker-height picker-filter-width picker-key-height picker-indent picker-section-gap
+choice-width choice-inset choice-row choice-radius project-row project-compact-row project-row-gap
+project-radius choice-key-width choice-key-height choice-status-height session-menu-width
+session-menu-min session-menu-radius session-menu-icon session-menu-divider
+session-dialog-width session-dialog-radius thread-width thread-edge-gap welcome-icon message-icon message-action
+message-time-width message-meta-gap code-inset list-indent bubble-radius recipient-height""".split()
+
+# The first icon column, top controls and footer share the same center inset.
+if resolve(desktop, "rail-footer") != resolve(desktop, "bar") + 2 * resolve(desktop, "window-inset"):
+    raise ValueError("rail and title bar must have equal optical center insets")
+for name in desktop_tokens:
     rust += f"pub const {name.upper().replace('-', '_')}: f32 = {resolve(desktop, name)}.;\n"
 for name in TOKENS:
     pt = resolve(desktop, name)
@@ -53,6 +80,12 @@ for name in TOKENS:
     rust += f"pub const {name.upper().replace('-', '_')}: f32 = {pt}.;\n"
     swift += f"    static let {camel(name)}: CGFloat = {dp}\n"
     kotlin += f"    val {camel(name)} = {dp}.dp\n"
+rust += """
+/// Reserve whole spacing units without rounding glyph or stroke positions.
+pub fn ceil_to_grid(value: f32) -> f32 {
+    (value / GRID_UNIT).ceil() * GRID_UNIT
+}
+"""
 write("src/spacing.rs", rust)
 write("ios/Stoat/UI/Spacing.swift", swift + "}\n")
 write("android/app/src/main/java/dev/stoat/mobile/Spacing.kt", kotlin + "}\n")
