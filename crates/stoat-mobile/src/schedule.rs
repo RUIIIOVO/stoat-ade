@@ -10,6 +10,11 @@ impl Mobile {
         }
         let now = Instant::now();
         let delay = |at: Instant| at.saturating_duration_since(now).as_millis().max(1) as u64;
+        // A retired worker may still acknowledge the last send. Drain its
+        // local channel even after manual disconnect, without redialling.
+        if self.awaiting_receipt() && self.worker.is_none() {
+            return Some(self.reconnect_at.map_or(250, |at| delay(at).min(250)));
+        }
         if let Some(at) = self.reconnect_at {
             return Some(delay(at));
         }

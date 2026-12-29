@@ -42,9 +42,13 @@ fn late_receipt_after_disconnect_does_not_leave_a_resendable_draft() {
     let mut app = Mobile::new(dir.path().into(), "Phone");
     let (events, tasks) = connected(&mut app);
     let send = stage_forward(&mut app, &tasks);
-    invoke(&mut app, json!({"op":"disconnect"}));
-    events.send(Reply::Data(send, Ok(Response::Ok))).ok();
+    let offline = invoke(&mut app, json!({"op":"disconnect"}));
+    assert_eq!(offline["link_wake_ms"], 250);
+    assert!(app.worker.is_none() && app.reconnect_at.is_none());
+    events.send(Reply::Data(send, Ok(Response::Ok))).unwrap();
     let view = invoke(&mut app, json!({"op":"poll"}));
+    assert_eq!(view["link_wake_ms"], 0);
+    assert!(app.local.deliveries.is_empty());
     assert_eq!(view["draft"], "");
     assert_eq!(view["recipient"], "");
     assert!(view["delivery"].is_null());

@@ -3,6 +3,7 @@
 use crate::model::{Delivery, Preferences};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     fs,
     io::{self, Write},
@@ -96,11 +97,11 @@ impl Local {
 enum WriteRequest {
     Draft,
     Latest,
-    Flush(mpsc::Sender<bool>),
     Checkpoint(Vec<u8>, mpsc::Sender<bool>),
 }
 
 pub struct Store {
+    dirty: Cell<bool>,
     pending: Arc<Mutex<Option<Vec<u8>>>>,
     signal: Option<SyncSender<WriteRequest>>,
     errors: Receiver<()>,
@@ -141,14 +142,12 @@ impl Store {
                     request = next;
                 }
                 match request {
-                    WriteRequest::Latest | WriteRequest::Draft | WriteRequest::Flush(_) => {
+                    WriteRequest::Latest | WriteRequest::Draft => {
                         let next = slot.lock().ok().and_then(|mut d| d.take());
-                        let durable = matches!(request, WriteRequest::Flush(_));
-                        let saved = next
-                            .is_none_or(|bytes| writable && save(&file, &bytes, durable).is_ok());
-                        if let WriteRequest::Flush(ack) = request {
-                            let _ = ack.send(saved);
-                        } else if !saved && writable {
+                        if let Some(bytes) = next
+                            && writable
+                            && save(&file, &bytes, false).is_err()
+                        {
                             let _ = err.try_send(());
                         }
                     }
@@ -165,6 +164,7 @@ impl Store {
         });
         (
             Self {
+                dirty: Cell::new(false),
                 pending,
                 signal: Some(signal),
                 errors,
@@ -182,17 +182,14 @@ impl Store {
         self.enqueue(data, WriteRequest::Draft);
     }
 
-    /// Queue a barrier even if the writer has already taken the bytes.
-    /// The native lifecycle callback runs on a private serial queue.
-    pub fn flush_edits(&self) -> bool {
-        let Some(signal) = &self.signal else {
-            return false;
-        };
-        let (tx, rx) = mpsc::channel();
-        signal.send(WriteRequest::Flush(tx)).is_ok() && rx.recv() == Ok(true)
+    /// The worker may already have taken the last edit for an unsynced
+    /// write, or that write may have failed. Acknowledge the actual state.
+    pub fn flush_edits(&self, data: &Local) -> bool {
+        !self.dirty.get() || self.checkpoint(data)
     }
 
     fn enqueue(&self, data: &Local, request: WriteRequest) {
+        self.dirty.set(true);
         if let Ok(mut pending) = self.pending.lock() {
             *pending = serde_json::to_vec(data).ok();
             if let Some(signal) = &self.signal {
@@ -208,7 +205,10 @@ impl Store {
             return false;
         };
         let (tx, rx) = mpsc::channel();
-        signal.send(WriteRequest::Checkpoint(bytes, tx)).is_ok() && rx.recv() == Ok(true)
+        let saved =
+            signal.send(WriteRequest::Checkpoint(bytes, tx)).is_ok() && rx.recv() == Ok(true);
+        self.dirty.set(!saved);
+        saved
     }
 
     pub fn failed(&self) -> bool {
@@ -319,6 +319,22 @@ mod tests {
     }
 
     #[test]
+    fn a_background_flush_retries_an_edit_already_taken_by_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mobile-v1.json");
+        let (store, mut data) = Store::load(dir.path().into());
+        fs::create_dir(&path).unwrap();
+        data.active = "edited".into();
+        store.changed(&data);
+        store.errors.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!store.flush_edits(&data));
+        fs::remove_dir(&path).unwrap();
+        assert!(store.flush_edits(&data));
+        let saved: Local = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved.active, "edited");
+    }
+
+    #[test]
     fn draft_bursts_never_undo_checkpoints_or_lose_the_final_edit() {
         let dir = tempfile::tempdir().unwrap();
         let (store, mut data) = Store::load(dir.path().into());
@@ -336,7 +352,7 @@ mod tests {
         assert_eq!(read(), "submitted");
         data.panes.get_mut("pane").unwrap().draft = "background".into();
         store.draft(&data);
-        assert!(store.flush_edits());
+        assert!(store.flush_edits(&data));
         assert_eq!(read(), "background");
         data.panes.get_mut("pane").unwrap().draft = "last".into();
         store.draft(&data);

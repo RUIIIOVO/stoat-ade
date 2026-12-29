@@ -1147,7 +1147,7 @@ impl Mobile {
             ReviewDraft { id, discard } => self.review_draft(id, discard),
             SyncForeground { active, suspend } => {
                 self.sync_foreground(active);
-                if !active && !self.store.flush_edits() {
+                if !active && !self.store.flush_edits(&self.local) {
                     self.error("未能保存本机偏好。", "Could not save local preferences.");
                 }
                 if active {
