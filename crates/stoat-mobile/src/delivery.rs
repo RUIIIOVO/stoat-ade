@@ -185,6 +185,10 @@ impl Mobile {
         }
     }
 
+    pub(super) fn awaiting_receipt(&self) -> bool {
+        !self.receipts.late.is_empty()
+    }
+
     pub(super) fn late_receipts(&mut self) {
         let mut changed = false;
         self.receipts.late.retain(|replies| {

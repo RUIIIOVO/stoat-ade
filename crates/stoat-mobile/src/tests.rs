@@ -1,3 +1,4 @@
+mod private_relay;
 mod receipts;
 
 use super::*;
@@ -93,14 +94,36 @@ fn relay_configuration_and_expiry_never_echo_private_settings() {
     );
     assert!(!state.to_string().contains(&token));
     app.data.connection = "connected".into();
+    app.secret = Zeroizing::new("paired-device".into());
+    app.local.panes.entry("pane".into()).or_default().draft = "unsent".into();
+    app.local.deliveries.push(model::Delivery {
+        ticket: 42,
+        target: "pane".into(),
+        caption: "Terminal".into(),
+        text: "uncertain".into(),
+    });
+    app.save();
     app.failed("expired: private relay expired");
-    let cleared = invoke(&mut app, json!({"op":"poll"}));
-    assert_eq!(cleared["forget_secret"], true);
-    assert_eq!(cleared["connection"], "revoked");
-    assert_eq!(cleared["relay_url"], "");
+    let preserved = invoke(&mut app, json!({"op":"poll"}));
+    assert_eq!(preserved["forget_secret"], false);
+    assert_eq!(preserved["connection"], "relay_expired");
+    assert_eq!(preserved["relay_url"], state["relay_url"]);
+    assert_eq!(preserved["link_wake_ms"], 0);
+    assert!(app.worker.is_none() && app.reconnect_at.is_none());
+    assert_eq!(app.local.panes["pane"].draft, "unsent");
+    assert_eq!(app.local.deliveries.len(), 1);
+    assert!(!preserved.to_string().contains(&token));
+    assert!(!preserved.to_string().contains("paired-device"));
     drop(app);
     let stored = std::fs::read_to_string(dir.path().join("mobile-v1.json")).unwrap();
     assert!(!stored.contains(&token) && !stored.contains("relay.example.test"));
+    assert!(stored.contains("unsent") && stored.contains("uncertain"));
+    let mut next = Mobile::new(dir.path().into(), "Phone");
+    next.failed("revoked");
+    let removed = invoke(&mut next, json!({"op":"poll"}));
+    assert_eq!(removed["forget_secret"], true);
+    assert_eq!(removed["connection"], "revoked");
+    assert!(next.local.panes.is_empty() && next.local.deliveries.is_empty());
 }
 
 #[test]
@@ -416,4 +439,24 @@ fn account_storage_and_pairing_do_not_reset_each_other() {
     let bytes = std::fs::read_to_string(dir.path().join("mobile-v1.json")).unwrap();
     assert!(!bytes.contains(fake));
     assert!(!bytes.contains("paired-secret-fixture"));
+}
+
+#[test]
+fn automatic_retry_is_inline_and_manual_disconnect_is_sticky() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Mobile::new(dir.path().into(), "Phone");
+    app.data.connection = "connected".into();
+    app.secret = Zeroizing::new("fixture".into());
+    app.failed("offline: closed");
+    let now = invoke(&mut app, json!({"op":"poll"}));
+    assert_eq!(now["error"], "");
+    assert_eq!(now["connection"], "offline");
+    assert!(now["retry_at_ms"].as_u64().unwrap() > 0);
+    assert!(now["link_wake_ms"].as_u64().unwrap() <= 2000);
+    let stopped = invoke(&mut app, json!({"op":"disconnect"}));
+    assert!(stopped["retry_at_ms"].is_null());
+    assert_eq!(stopped["link_wake_ms"], 0);
+    let network = invoke(&mut app, json!({"op":"network_change"}));
+    assert_eq!(network["connection"], "offline");
+    assert!(app.reconnect_at.is_none() && app.worker.is_none());
 }

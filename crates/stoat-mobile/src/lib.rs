@@ -6,6 +6,7 @@ mod delivery;
 mod ffi;
 pub mod model;
 mod recovery;
+mod renewal;
 mod schedule;
 mod storage;
 mod sync;
@@ -83,6 +84,8 @@ pub struct Mobile {
     name: String,
     chinese: bool,
     pending_relay: Option<Zeroizing<String>>,
+    renewal: Option<renewal::Pending>,
+    relay_expiry: Option<u64>,
     relay_config: Option<Zeroizing<String>>,
     worker: Option<Worker>,
     monitor: stoat_link::LinkMonitor,
@@ -147,6 +150,8 @@ impl Mobile {
             account,
             sync: sync::Sync::new(local.sync.clone()),
             pending_relay: None,
+            renewal: None,
+            relay_expiry: None,
             relay_config: None,
             worker: None,
             monitor: Default::default(),
@@ -272,6 +277,17 @@ impl Mobile {
         }
         self.observe_link();
         self.data.link_wake_ms = self.link_wake();
+        if self.renewal.is_none()
+            && self.data.connection != "relay_expired"
+            && let Some(ms) = self.data.link_wake_ms.filter(|t| *t > 0)
+            && let Some(deadline) = self.relay_expiry
+        {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            let remaining = Duration::from_secs(deadline).saturating_sub(now);
+            self.data.link_wake_ms = Some((ms as u128).min(remaining.as_millis()).max(1) as u64);
+        }
         if revision == Some(self.data.revision)
             && self.account.request().is_none()
             && self.data.secret.is_empty()
@@ -283,6 +299,19 @@ impl Mobile {
                 None => r#"{"unchanged":true}"#.into(),
             };
         }
+        self.data.retry_at_ms = self.reconnect_at.map(|at| {
+            let now = std::time::SystemTime::now();
+            let time = now + at.saturating_duration_since(Instant::now());
+            time.duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64
+        });
+        self.data.official_relay = stoat_link::STOAT_RELAY.is_none();
+        self.data.retrying = self.reconnect_at.is_some()
+            || (self.failures > 0
+                && self.data.connection == "connecting"
+                && self.renewal.is_none());
+        self.data.relay_updating = self.renewal.is_some();
         self.data.account = self.account.view(self.chinese_ui());
         self.data.account_vault = self.account.request();
         self.data.sync_signed_in = self.account.account().is_some();
@@ -311,6 +340,7 @@ impl Mobile {
         }
         let output = serde_json::to_string(&self.data).expect("view contains JSON primitives");
         self.data.secret.zeroize();
+        self.data.relay_save = None;
         self.data.forget_secret = false;
         self.data.confirm_close.clear();
         self.data.close_prompt = None;
@@ -432,6 +462,10 @@ impl Mobile {
         self.data.preview = None;
         self.worker = None;
         self.monitor = Default::default();
+        if self.renewal.take().is_some() {
+            self.data.secret.zeroize();
+            self.data.relay_save = None;
+        }
         self.reconnect_at = None;
         self.attached.clear();
         self.refresh_pending = false;
@@ -451,6 +485,7 @@ impl Mobile {
         }
         self.stop_worker();
         self.pending_relay = None;
+        self.relay_expiry = None;
         self.relay_config = None;
         self.secret.zeroize();
         self.data.secret.zeroize();
@@ -474,6 +509,14 @@ impl Mobile {
     }
     fn failed(&mut self, reason: &str) {
         let code = reason.split(':').next().unwrap_or("");
+        if self.renewal.is_some() && code != "revoked" {
+            self.cancel_renewal();
+            self.error(
+                "未能更新中继。请核对电脑、令牌和证书，原配对已保留。",
+                "Relay update failed. Check the computer, token and certificate. Your pairing is unchanged.",
+            );
+            return;
+        }
         match code {
             "revoked" => {
                 self.unpair(true);
@@ -501,18 +544,16 @@ impl Mobile {
                 }
             }
             "expired" => {
-                self.unpair(true);
-                self.error(
-                    "中继授权已过期，请重新导入配置并配对。",
-                    "Relay credentials expired. Import a new configuration and pair again.",
-                );
+                // Private relay expiry is not a desktop revocation. Keep the
+                // device identity, drafts, and unconfirmed delivery records.
+                self.stop_worker();
+                self.data.connection = "relay_expired".into();
+                self.changed();
             }
             "invalid" | "denied" if self.data.connection == "connecting" => {
-                self.unpair(true);
-                self.error(
-                    "设备授权无效，请重新配对。",
-                    "Authorization invalid. Pair again.",
-                );
+                self.stop_worker();
+                self.data.connection = "unavailable".into();
+                self.changed();
             }
             "configure" => self.error(
                 "未能更改模型或推理强度。请确保当前会话空闲且终端没有草稿。",
@@ -536,10 +577,8 @@ impl Mobile {
                 self.failures = self.failures.saturating_add(1);
                 self.reconnect_at =
                     Some(Instant::now() + Duration::from_secs(1 << self.failures.min(5)));
-                self.error(
-                    "电脑连接已断开，正在等待重连。",
-                    "Computer offline. Waiting to reconnect.",
-                );
+                // A retrying connection is a persistent status, not a modal error.
+                self.changed();
             }
             _ => {
                 self.next_read = Instant::now() + Duration::from_secs(2);
@@ -579,36 +618,7 @@ impl Mobile {
                     self.failed(&reason);
                     return;
                 }
-                Reply::Open {
-                    computer,
-                    secret,
-                    relay_url,
-                    scope,
-                    monitor,
-                } => {
-                    self.monitor = monitor;
-                    self.next_observation = Instant::now();
-                    self.data.relay_url = relay_url;
-                    self.data.relay_target.clear();
-                    self.relay_config = None;
-                    let owner_changed = self.local.bind(&scope, &[&self.secret, &secret]);
-                    if *self.secret != *secret {
-                        self.data.secret.clone_from(&secret);
-                    }
-                    self.secret = secret;
-                    self.data.computer = computer;
-                    self.data.verification.clear();
-                    self.data.connection = "connected".into();
-                    self.idle_polls = 0;
-                    self.next_list = Instant::now();
-                    self.next_read = Instant::now();
-                    self.input_until = Instant::now();
-                    if owner_changed {
-                        self.save()
-                    } else {
-                        self.changed()
-                    }
-                }
+                opened @ Reply::Open { .. } => self.opened(opened),
                 Reply::Deferred(task) => {
                     if matches!(task, Task::Refresh) {
                         self.refresh_pending = false;
@@ -679,6 +689,16 @@ impl Mobile {
         }
     }
     fn tick(&mut self) {
+        if self.renewal.is_none()
+            && self.relay_expired()
+            && matches!(
+                self.data.connection.as_str(),
+                "connected" | "connecting" | "offline"
+            )
+        {
+            self.failed("expired");
+            return;
+        }
         let now = Instant::now();
         if self.suspended || self.worker.as_ref().is_some_and(Worker::draining) {
             return;
@@ -1147,7 +1167,7 @@ impl Mobile {
             ReviewDraft { id, discard } => self.review_draft(id, discard),
             SyncForeground { active, suspend } => {
                 self.sync_foreground(active);
-                if !active && !self.store.flush_edits() {
+                if !active && !self.store.flush_edits(&self.local) {
                     self.error("未能保存本机偏好。", "Could not save local preferences.");
                 }
                 if active {
@@ -1157,7 +1177,9 @@ impl Mobile {
                     self.receive();
                     // An in-flight pair still belongs to the approval dialog.
                     // Do not revoke it merely because a camera or picker hid us.
-                    if self.data.connection == "connecting" {
+                    if self.renewal.is_some() {
+                        self.cancel_renewal();
+                    } else if self.data.connection == "connecting" {
                         // No input can be queued before welcome. Drop to cancel
                         // this dial now, rather than waiting for its timeout.
                         self.stop_worker();
@@ -1200,6 +1222,8 @@ impl Mobile {
                     ),
                 }
             }
+            RenewRelay { config } => self.renew_relay(Zeroizing::new(config)),
+            RelaySaved { id, success } => self.relay_saved(id, success),
             ClearRelay => {
                 if self.worker.is_some() || !self.secret.is_empty() {
                     self.error("请先解除现有配对。", "Remove the current pairing first.");
@@ -1278,26 +1302,57 @@ impl Mobile {
                     self.error("请先解除现有配对。", "Remove the current pairing first.");
                     return;
                 }
-                if secret.len() > 16384 {
-                    self.unpair(true);
-                    return;
-                }
                 self.secret = Zeroizing::new(secret);
+                match stoat_link::Client::private_relay(&self.secret) {
+                    Ok(Some((url, expiry))) => {
+                        self.data.relay_url = url;
+                        self.relay_expiry = expiry;
+                        if self.relay_expired() {
+                            self.failed("expired");
+                            return;
+                        }
+                    }
+                    Ok(None) => {
+                        self.data.relay_url.clear();
+                        self.relay_expiry = None;
+                    }
+                    Err(_) => {
+                        self.stop_worker();
+                        self.data.connection = "unavailable".into();
+                        self.changed();
+                        return;
+                    }
+                }
                 self.start(Start::Restore(self.secret.clone()));
             }
             Reconnect => {
-                if !self.secret.is_empty() && self.worker.is_none() {
-                    self.start(Start::Restore(self.secret.clone()));
+                if !self.secret.is_empty() && self.worker.is_none() && !self.suspended {
+                    if self.relay_expired() {
+                        self.failed("expired");
+                    } else {
+                        self.start(Start::Restore(self.secret.clone()));
+                    }
                 }
             }
             Disconnect => {
                 // Consume a queued acknowledgement before dropping its receiver.
-                self.receive();
-                if matches!(
+                if self.renewal.is_some() {
+                    self.cancel_renewal();
+                    return;
+                }
+                let was_pairing = matches!(
                     self.data.connection.as_str(),
                     "pairing" | "relay_confirmation"
-                ) {
+                );
+                self.receive();
+                if was_pairing {
                     self.unpair(false);
+                    return;
+                }
+                if matches!(
+                    self.data.connection.as_str(),
+                    "revoked" | "relay_expired" | "unavailable"
+                ) {
                     return;
                 }
                 self.stop_worker();

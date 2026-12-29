@@ -124,4 +124,30 @@ class PlatformTest {
             NativeBridge.destroy(next)
         }
     }
+
+    @Test
+    fun privateRelayMetadataNeverContainsTheToken() = isolated { dir ->
+        val core = NativeBridge.create(app, dir.absolutePath, "Phone")
+        try {
+            val token = "x".repeat(40)
+            val config = JSONObject().put("url", "https://127.0.0.1:49234/").put("token", token)
+            val command = JSONObject().put("op", "import_relay").put("config", config.toString())
+            val response = NativeBridge.call(core, command.toString())
+            assertFalse(response.contains(token))
+            val view = Workspace.read(JSONObject(response))
+            assertEquals("offline", view.link.path)
+            assertEquals("disabled", view.link.relay)
+            assertNull(view.link.rttMs)
+            assertNull(view.retryAtMs)
+            assertFalse(view.canRenew)
+            assertTrue(view.copy(connection = "relay_expired").canRenew)
+            assertFalse(view.copy(connection = "revoked").canRenew)
+            assertFalse(view.copy(connection = "offline", retrying = true).canRenew)
+            val changed = JSONObject(NativeBridge.call(core, """{"op":"network_change"}"""))
+            assertEquals("unpaired", Workspace.read(changed).connection)
+            assertEquals("", changed.getString("error"))
+        } finally {
+            NativeBridge.destroy(core)
+        }
+    }
 }

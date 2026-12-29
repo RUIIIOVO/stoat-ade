@@ -250,10 +250,12 @@ impl Node {
                     if denied && self.official {
                         lease.granted = None;
                         lease.failed(false);
-                        remember(&key, lease);
                     } else {
                         lease.retry = Some(Retry::cooldown());
                     }
+                    // A phone reconnect creates a new Node. Keep the failed
+                    // route out of selection for the rest of its cooldown.
+                    remember(&key, lease);
                     break;
                 }
                 let delay = if self.official {

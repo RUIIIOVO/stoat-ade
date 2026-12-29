@@ -241,6 +241,12 @@ fn switch_on_lost_home_relay() {
             eprintln!("lab: replacement connected in {:?}", timer.elapsed());
             if old.close_reason().is_none() && assert_path(&old) == fast.port().unwrap() {
                 assert!(session.replace_failed_path(&client, &old));
+                let cached = LEASES.lock().unwrap()[&(client.id(), fast.clone())];
+                assert!(
+                    cached
+                        .retry
+                        .is_some_and(|retry| retry.until > Instant::now())
+                );
                 old.close(0u32.into(), b"relay unavailable");
             }
             drop((old, peer));

@@ -150,6 +150,14 @@ pub struct View {
     pub verification: String,
     pub relay_url: String,
     pub relay_target: String,
+    /// A credential rotation is committed only after the native secure store
+    /// acknowledges the replacement. Never put its bytes in observable UI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_save: Option<u64>,
+    pub retry_at_ms: Option<u64>,
+    pub retrying: bool,
+    pub relay_updating: bool,
+    pub official_relay: bool,
     pub busy: bool,
     pub error: String,
     pub secret: String,
@@ -213,6 +221,13 @@ pub enum Command {
     ConfirmRelay,
     ImportRelay {
         config: String,
+    },
+    RenewRelay {
+        config: String,
+    },
+    RelaySaved {
+        id: u64,
+        success: bool,
     },
     ClearRelay,
     Pair {

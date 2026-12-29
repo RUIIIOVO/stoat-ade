@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import SwiftUI
 
 struct ClosePrompt: Decodable, Equatable {
@@ -96,6 +97,16 @@ struct AccountInfo: Decodable, Equatable {
     let expiresAt: UInt64
 }
 
+struct ConnectionPath: Decodable, Equatable {
+    let path: String
+    let node: String?
+    let rttMs: UInt64?
+}
+
+struct RelayStatus: Decodable, Equatable {
+    let state: String
+}
+
 /// Secrets never enter the observable state, accessibility hierarchy or app logs.
 struct MobileState: Decodable, Equatable {
     var connection = "unpaired"
@@ -105,6 +116,12 @@ struct MobileState: Decodable, Equatable {
     var preview: DraftPreview? = nil
     var relayUrl = ""
     var relayTarget = ""
+    var relayStatus: RelayStatus?
+    var link: ConnectionPath?
+    var retryAtMs: UInt64?
+    var retrying = false
+    var relayUpdating = false
+    var officialRelay = false
     var busy = false
     var error = ""
     var sessions: [MobileSession] = []
@@ -145,11 +162,13 @@ private struct Response: Decodable {
     let accountVault: VaultRequest?
     let secret: String
     let forgetSecret: Bool
+    let relaySave: UInt64?
 
-    enum CodingKeys: String, CodingKey { case unchanged, secret, forgetSecret, accountVault, linkWakeMs }
+    enum CodingKeys: String, CodingKey { case unchanged, secret, forgetSecret, accountVault, linkWakeMs, relaySave }
 
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
+        relaySave = try fields.decodeIfPresent(UInt64.self, forKey: .relaySave)
         linkWakeMs = try fields.decodeIfPresent(Int.self, forKey: .linkWakeMs)
         if try fields.decodeIfPresent(Bool.self, forKey: .unchanged) == true {
             state = nil
@@ -228,6 +247,15 @@ private final class Engine: @unchecked Sendable {
         let data = Data(bytes: reply, count: strlen(reply))
         let decoded = try decoder.decode(Response.self, from: data)
         if let task = decoded.accountVault { handleAccount(task, handle) }
+        if let id = decoded.relaySave {
+            // A failed token update must never trigger the initial pairing
+            // failure path (forget/revoke). Keep the previous Keychain item.
+            let saved = !decoded.secret.isEmpty && (try? credential.save(decoded.secret)) != nil
+            let acknowledgement = try JSONSerialization.data(withJSONObject: [
+                "op": "relay_saved", "id": id, "success": saved
+            ])
+            return try invoke(acknowledgement)
+        }
         return decoded
     }
 
@@ -351,6 +379,9 @@ final class MobileStore: ObservableObject {
     private var receivedSnapshot = false
     private var linkWakeMs: Int?
     private var foreground = false
+    private var pathMonitor: NWPathMonitor?
+    private var previousPath: NWPath?
+    private var pathHint: Task<Void, Never>?
     private var sequence: UInt64 = 0
     private var lastEdit: UInt64 = 0
     private var lastPrefs: UInt64 = 0
@@ -365,7 +396,37 @@ final class MobileStore: ObservableObject {
         }
     }
 
+    private func updateNetworkMonitor() {
+        guard foreground, state.connected || state.retrying || state.connection == "connecting" else {
+            pathHint?.cancel()
+            pathHint = nil
+            pathMonitor?.cancel()
+            pathMonitor = nil
+            previousPath = nil
+            return
+        }
+        guard pathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        pathMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self, weak monitor] path in
+            Task { @MainActor in
+                guard let self, let monitor, monitor === self.pathMonitor else { return }
+                let before = self.previousPath
+                self.previousPath = path
+                guard before != path, before != nil || self.state.retrying else { return }
+                self.pathHint?.cancel()
+                self.pathHint = Task { @MainActor [weak self, weak monitor] in
+                    do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                    guard let self, let monitor, self.pathMonitor === monitor else { return }
+                    self.dispatch("network_change", [:])
+                }
+            }
+        }
+        monitor.start(queue: queue)
+    }
+
     func scene(_ phase: ScenePhase) {
+        defer { updateNetworkMonitor() }
         switch phase {
         case .active:
             foreground = true
@@ -481,7 +542,7 @@ final class MobileStore: ObservableObject {
         }
         var command = fields
         command["op"] = op
-        if receivedSnapshot && ["poll", "write", "resize"].contains(op) {
+        if receivedSnapshot && ["poll", "write", "resize", "network_change"].contains(op) {
             command["if_revision"] = state.revision
         }
         switch op {
@@ -545,12 +606,14 @@ final class MobileStore: ObservableObject {
                         self.input = TerminalBurst()
                     }
                     if next != self.state { self.state = next }
+                    self.updateNetworkMonitor()
                 case let .failure(error):
                     if case MobileFailure.keychain = error {
                         // Never leave an authorized workspace visible if key removal
                         // fails while the device locks. Engine retries on activation.
                         let prefs = self.state.prefs
                         self.state = MobileState(prefs: prefs)
+                        self.updateNetworkMonitor()
                         self.receivedSnapshot = false
                         self.linkWakeMs = nil
                     }

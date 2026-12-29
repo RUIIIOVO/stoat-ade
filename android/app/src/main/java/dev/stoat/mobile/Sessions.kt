@@ -151,13 +151,17 @@ internal fun Sessions(
     val groups = w.sessions.groupBy { it.host }
     val hosts = (w.hosts.map { it.name } + groups.keys).distinct()
     Row(
-        Modifier.height(Spacing.bar).fillMaxWidth().padding(start = Spacing.controlGap, end = Spacing.itemGap),
+        Modifier.heightIn(min = Spacing.bar).fillMaxWidth().padding(start = Spacing.controlGap, end = Spacing.itemGap),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Spacer(Modifier.width(Spacing.itemGap))
         Image(painterResource(R.drawable.ic_stoat), null, Modifier.size(28.dp))
         Spacer(Modifier.width(Spacing.controlGap))
-        Text("Stoat", Modifier.weight(1f), fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+        Column(Modifier.weight(1f)) {
+            Text("Stoat", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+            Text(w.connectionLabel(), color = colors.muted, fontSize = 12.sp, lineHeight = 15.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
         Tool(R.drawable.ic_x, t("关闭", "Close")) { go(Page.Home) }
     }
     Column(Modifier.padding(horizontal = Spacing.railInset)) {

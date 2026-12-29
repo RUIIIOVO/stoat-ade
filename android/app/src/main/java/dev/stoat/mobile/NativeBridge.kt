@@ -185,6 +185,26 @@ internal data class AccountInfo(
     }
 }
 
+// The selected peer path and the relay's availability are distinct.
+internal data class ConnectionPath(
+    val path: String = "unknown",
+    val node: String = "",
+    val rttMs: Long? = null,
+    val relay: String = "disabled",
+) {
+    companion object {
+        fun read(json: JSONObject): ConnectionPath {
+            val link = json.optJSONObject("link")
+            return ConnectionPath(
+                path = link?.optString("path").orEmpty(),
+                node = link?.optString("node").orEmpty(),
+                rttMs = link?.optLong("rtt_ms")?.takeIf { it > 0 },
+                relay = json.optJSONObject("relay_status")?.optString("state") ?: "disabled",
+            )
+        }
+    }
+}
+
 // Never expose the transport credential in a UI or saved-instance-state object.
 internal data class Workspace(
     val connection: String = "loading",
@@ -194,6 +214,11 @@ internal data class Workspace(
     val preview: Pair<String, String>? = null,
     val relayUrl: String = "",
     val relayTarget: String = "",
+    val link: ConnectionPath = ConnectionPath(),
+    val retryAtMs: Long? = null,
+    val retrying: Boolean = false,
+    val relayUpdating: Boolean = false,
+    val officialRelay: Boolean = false,
     val busy: Boolean = false,
     val error: String = "",
     val sessions: List<Session> = emptyList(),
@@ -224,6 +249,13 @@ internal data class Workspace(
 ) {
     val connected
         get() = connection == "connected"
+
+    val paired
+        get() = connected || connection in setOf("connecting", "offline", "relay_expired", "unavailable")
+
+    val canRenew
+        get() = !busy && !retrying && relayUrl.isNotBlank() &&
+            connection in setOf("offline", "relay_expired", "unavailable")
 
     val current
         get() = sessions.firstOrNull { it.id == active }
@@ -277,6 +309,11 @@ internal data class Workspace(
                 preview = json.optJSONObject("preview")?.let { it.getString("id") to it.getString("text") },
                 relayUrl = json.optString("relay_url"),
                 relayTarget = json.optString("relay_target"),
+                link = ConnectionPath.read(json),
+                retryAtMs = json.optLong("retry_at_ms").takeIf { it > 0 },
+                retrying = json.optBoolean("retrying"),
+                relayUpdating = json.optBoolean("relay_updating"),
+                officialRelay = json.optBoolean("official_relay"),
                 busy = json.getBoolean("busy"),
                 error = json.optString("error"),
                 sessions =

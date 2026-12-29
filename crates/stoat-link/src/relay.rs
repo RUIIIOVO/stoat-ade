@@ -81,6 +81,20 @@ impl Profile {
         profile.validate()?;
         Ok(profile)
     }
+    /// An update changes the token on this origin only. A pasted token alone
+    /// keeps the existing CA. Rotating a private CA requires explicitly
+    /// supplying the replacement root, as with the original import.
+    pub(crate) fn replacement(&self, text: &str) -> Result<Self, String> {
+        let mut next = Self::parse(text)?;
+        if next.url != self.url || next.token == self.token {
+            return Err("invalid: expected a new token for this private relay".into());
+        }
+        if next.ca_der.is_none() {
+            next.ca_der.clone_from(&self.ca_der);
+        }
+        next.validate()?;
+        Ok(next)
+    }
     pub fn expired(&self) -> bool {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)

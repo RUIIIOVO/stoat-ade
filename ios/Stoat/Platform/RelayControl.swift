@@ -42,6 +42,7 @@ struct RelayControl: View {
     @EnvironmentObject private var store: MobileStore
     @State private var editing = false
     @State private var importing = false
+    @State private var updating = false
     @State private var loading = false
     private var state: MobileState {
         store.state
@@ -49,6 +50,18 @@ struct RelayControl: View {
 
     private var canChange: Bool {
         ["unpaired", "revoked", "relay_confirmation"].contains(state.connection)
+    }
+
+    @ViewBuilder private var relayActions: some View {
+        Button(state.canRenewRelay ? state.t("更新令牌", "Update token") : state.t("填写中继设置", "Set up relay")) {
+            updating = state.canRenewRelay
+            editing = true
+        }.frame(minHeight: Spacing.hit).accessibilityIdentifier("relay.edit")
+        Button(state.t("导入 JSON", "Import JSON")) {
+            updating = state.canRenewRelay
+            importing = true
+        }.frame(minHeight: Spacing.hit).foregroundStyle(Ink.muted).accessibilityIdentifier("relay.import")
+        if loading { ProgressView() }
     }
 
     var body: some View {
@@ -68,21 +81,17 @@ struct RelayControl: View {
                 .padding(.horizontal, Spacing.itemGap).frame(minHeight: Spacing.hit)
                 .background(Ink.panel, in: .rect(cornerRadius: 12))
             }
-            if canChange {
-                HStack(spacing: Spacing.blockGap) {
-                    Button(state.t("填写中继设置", "Set up relay")) { editing = true }
-                        .frame(minHeight: Spacing.hit).accessibilityIdentifier("relay.edit")
-                    Button(state.t("导入 JSON", "Import JSON")) { importing = true }
-                        .frame(minHeight: Spacing.hit).foregroundStyle(Ink.muted)
-                        .accessibilityIdentifier("relay.import")
-                    if loading { ProgressView() }
+            if canChange || state.canRenewRelay {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: Spacing.blockGap) { relayActions }.fixedSize()
+                    VStack(spacing: Spacing.detailGap) { relayActions }
                 }
                 .buttonStyle(.plain).foregroundStyle(Ink.accent).stoatFont(14, .medium)
                 .disabled(loading || state.busy)
             }
         }
         .sheet(isPresented: $editing) {
-            RelayEditor(address: state.relayTarget.isEmpty ? state.relayUrl : state.relayTarget)
+            RelayEditor(address: state.relayTarget.isEmpty ? state.relayUrl : state.relayTarget, updating: updating)
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
             Task { @MainActor in
@@ -93,8 +102,8 @@ struct RelayControl: View {
                     let content = try await Task.detached(priority: .userInitiated) {
                         try RelayFile.read(url)
                     }.value
-                    guard canChange else { return }
-                    store.call("import_relay", ["config": content])
+                    guard updating ? state.canRenewRelay : canChange else { return }
+                    store.call(updating ? "renew_relay" : "import_relay", ["config": content])
                 } catch {
                     guard (error as NSError).code != NSUserCancelledError else { return }
                     store.failure = state.t("无法读取中继配置。请选择不超过 8 KB 的 JSON 文件。",
@@ -141,6 +150,7 @@ private struct RelayEditor: View {
     @EnvironmentObject private var store: MobileStore
     @Environment(\.dismiss) private var dismiss
     @State var address: String
+    let updating: Bool
     @State private var token = ""
     @State private var certificate = ""
     @State private var expiry = ""
@@ -152,7 +162,7 @@ private struct RelayEditor: View {
             Form {
                 Section {
                     TextField("https://relay.example.com", text: $address)
-                        .keyboardType(.URL).accessibilityLabel(state.t("中继地址", "Relay URL"))
+                        .keyboardType(.URL).disabled(updating).accessibilityLabel(state.t("中继地址", "Relay URL"))
                     SecureField(state.t("访问令牌", "Access token"), text: $token)
                 } footer: {
                     Text(state.t("请先核对中继地址，再输入为这台手机签发的令牌。",
@@ -172,7 +182,7 @@ private struct RelayEditor: View {
                     Button(state.t("取消", "Cancel")) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(state.t("应用", "Apply"), action: apply)
+                    Button(updating ? state.t("更新并连接", "Update and connect") : state.t("应用", "Apply"), action: apply)
                         .disabled(address.isEmpty || token.isEmpty || state.busy)
                 }
             }
@@ -196,7 +206,7 @@ private struct RelayEditor: View {
             error = state.t("配置过长，请检查证书。", "Profile too large. Check the certificate.")
             return
         }
-        store.call("import_relay", ["config": json])
+        store.call(updating ? "renew_relay" : "import_relay", ["config": json])
         token = ""
         dismiss()
     }

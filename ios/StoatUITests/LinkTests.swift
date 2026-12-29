@@ -21,6 +21,9 @@ final class LinkTests: XCTestCase {
         if app.alerts.firstMatch.waitForExistence(timeout: 2) {
             app.alerts.firstMatch.buttons["OK"].tap()
         }
+        let advanced = app.buttons["relay.advanced"]
+        XCTAssertTrue(advanced.waitForExistence(timeout: 8))
+        advanced.tap()
         let button = app.buttons["relay.import"]
         XCTAssertTrue(button.waitForExistence(timeout: 8))
         button.tap()

@@ -10,6 +10,11 @@ impl Mobile {
         }
         let now = Instant::now();
         let delay = |at: Instant| at.saturating_duration_since(now).as_millis().max(1) as u64;
+        // A retired worker may still acknowledge the last send. Drain its
+        // local channel even after manual disconnect, without redialling.
+        if self.awaiting_receipt() && self.worker.is_none() {
+            return Some(self.reconnect_at.map_or(250, |at| delay(at).min(250)));
+        }
         if let Some(at) = self.reconnect_at {
             return Some(delay(at));
         }
@@ -18,7 +23,7 @@ impl Mobile {
         }
         let elapsed = now.saturating_duration_since(self.request_at).as_millis();
         match self.data.connection.as_str() {
-            "offline" => return Some(0),
+            "offline" | "relay_expired" | "unavailable" => return Some(0),
             "pairing" | "connecting" => {
                 return Some(match elapsed {
                     0..=250 => 40,
@@ -97,7 +102,11 @@ impl Mobile {
             self.next_observation = now;
         } else if let Some(at) = self.reconnect_at.as_mut() {
             // Coalesce bursts without bypassing the relay's own permit limits.
-            *at = (*at).min(now + Duration::from_secs(1));
+            let next = (*at).min(now + Duration::from_secs(1));
+            if next != *at {
+                *at = next;
+                self.changed();
+            }
         }
     }
 }

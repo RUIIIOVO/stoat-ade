@@ -5,6 +5,47 @@ import XCTest
 @testable import Stoat
 
 final class PlatformTests: XCTestCase {
+    func testActualPathDoesNotFollowReadyHomeRelay() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        var state = MobileState()
+        state.prefs.language = "en"
+        state.connection = "connected"
+        state.relayStatus = RelayStatus(state: "ready")
+        state.link = try decoder.decode(ConnectionPath.self, from: Data(#"{"path":"direct","rtt_ms":12}"#.utf8))
+        XCTAssertEqual(state.linkSummary, "Direct · 12 ms")
+        state.link = ConnectionPath(path: "unknown", node: "us", rttMs: 15)
+        XCTAssertEqual(state.linkSummary, "Connected")
+        state.link = ConnectionPath(path: "relay", node: "us", rttMs: nil)
+        XCTAssertEqual(state.linkSummary, "US relay")
+        state.link = ConnectionPath(path: "relay", node: "private", rttMs: 9)
+        state.prefs.language = "zh"
+        XCTAssertEqual(state.linkSummary, "自定义中继 · 9 ms")
+        state.relayUrl = "https://relay.example/"
+        XCTAssertFalse(state.canRenewRelay)
+        state.connection = "relay_expired"
+        XCTAssertTrue(state.canRenewRelay)
+        XCTAssertNil(state.nextDelay(now: 100, linkWakeMs: 0))
+        state.connection = "revoked"
+        XCTAssertFalse(state.canRenewRelay)
+    }
+
+    @MainActor
+    func testRetryControlsFitNarrowScreens() {
+        var state = MobileState()
+        state.prefs.language = "en"
+        state.connection = "offline"
+        state.retrying = true
+        state.retryAtMs = UInt64(Date().timeIntervalSince1970 + 12) * 1000
+        let banner = RetryStatus(state: state, retry: { XCTFail() }, stop: { XCTFail() })
+            .environment(\.dynamicTypeSize, .xxLarge)
+            .frame(width: 280)
+        let host = UIHostingController(rootView: banner)
+        let size = host.sizeThatFits(in: CGSize(width: 280, height: 600))
+        XCTAssertEqual(size.width, 280, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(size.height, 80)
+    }
+
     func testForegroundWakeupIsEventDrivenWithoutPairing() {
         var state = MobileState()
         XCTAssertNil(state.nextDelay(now: 100))

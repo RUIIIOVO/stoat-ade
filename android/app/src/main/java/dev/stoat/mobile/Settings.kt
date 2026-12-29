@@ -232,34 +232,44 @@ internal fun Settings(
                     }
                 }
                 Page.Connection -> {
-                    Group(t("已配对的电脑", "Paired computer")) {
-                        Text(
-                            w.computer.ifBlank { t("还未配对", "Not paired") },
-                            Modifier.padding(horizontal = Spacing.settingsInset, vertical = Spacing.blockGap),
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        Rule()
-                        val linked = w.connected || w.connection == "offline"
-                        if (linked) {
-                            ActionRow(
-                                if (w.connected) t("断开连接", "Disconnect")
-                                else t("重新连接", "Reconnect"),
-                                if (w.connected) R.drawable.ic_unplug else R.drawable.ic_rotate_ccw,
-                            ) {
-                                controller.dispatch(if (w.connected) "disconnect" else "reconnect")
+                    Group(t("我的电脑", "My computer")) {
+                        Column(Modifier.padding(horizontal = Spacing.settingsInset, vertical = Spacing.blockGap)) {
+                            Text(
+                                if (w.paired) w.computer.ifBlank { "Stoat" } else t("还未配对", "Not paired"),
+                                fontSize = 16.sp, fontWeight = FontWeight.Medium,
+                            )
+                            if (w.paired) {
+                                Text(w.connectionLabel(), fontSize = 13.sp, color = colors.muted)
+                                w.relayNotice()?.let { Text(it, fontSize = 13.sp, color = colors.muted) }
                             }
-                            Rule()
+                        }
+                        Rule()
+                        if (w.paired) {
+                            if (w.retrying) {
+                                RetryStatus(w, { controller.dispatch("reconnect") }, { controller.dispatch("disconnect") })
+                            } else if (w.connected || w.connection == "offline") {
+                                ActionRow(
+                                    if (w.connected) t("断开连接", "Disconnect") else t("重新连接", "Reconnect"),
+                                    if (w.connected) R.drawable.ic_unplug else R.drawable.ic_rotate_ccw,
+                                ) { controller.dispatch(if (w.connected) "disconnect" else "reconnect") }
+                                Rule()
+                            }
                             ActionRow(
-                                t("解除配对", "Remove pairing"),
-                                R.drawable.ic_trash,
-                                destructive = true,
+                                t("解除配对", "Remove pairing"), R.drawable.ic_trash, destructive = true,
                                 onClick = forget,
                             )
                         } else {
-                            ActionRow(t("返回配对", "Go to pairing"), R.drawable.ic_scan_qr) {
-                                go(Page.Home)
+                            ActionRow(t("返回配对", "Go to pairing"), R.drawable.ic_scan_qr) { go(Page.Home) }
+                        }
+                    }
+                    if (w.relayUrl.isNotBlank() && w.paired) {
+                        Group(t("自定义中继", "Private relay")) {
+                            if (w.connected) {
+                                Text(t("断开连接后可更新中继令牌，原配对会保留。",
+                                    "Disconnect to update a relay token without removing the pairing."),
+                                    Modifier.padding(Spacing.itemGap), fontSize = 13.sp, color = colors.muted)
                             }
+                            RelayImport(w, controller)
                         }
                     }
                 }
