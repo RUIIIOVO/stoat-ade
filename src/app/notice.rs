@@ -106,8 +106,8 @@ impl Offline {
     fn message(self, s: &Settings) -> Notice {
         let (summary, hint) = match self {
             Self::Path => (
-                s.t("本机的 Herdr Core 路径无效", "Invalid local Herdr Core path"),
-                s.t("请将 STOAT_HERDR_BIN 设为 Herdr Core 可执行文件的绝对路径，或取消该设置以使用内置版本。然后重新打开 Stoat。",
+                s.t("本机的终端服务路径无效", "Invalid local terminal service path"),
+                s.t("请将 STOAT_HERDR_BIN 设为 Herdr Core 的可执行文件绝对路径，或取消该设置以使用内置版本。修改后重新打开 Stoat。",
                     "Set STOAT_HERDR_BIN to the absolute path of the Herdr Core executable, or unset it to use the bundled version. Then reopen Stoat."),
             ),
             Self::Missing => (
@@ -252,7 +252,7 @@ fn show(
     let temporary = mode == Mode::Temporary;
     let retry = mode == Mode::Reconnect;
     let mut result = Interaction::default();
-    let key = Id::new(("window-notice", mode, &notice.text, *expanded));
+    let key = Id::new(("window-notice", mode, &notice.text));
     let (anchor, y) = if mode == Mode::SaveError {
         (Align2::CENTER_BOTTOM, -sp::BLOCK_GAP)
     } else {
@@ -274,25 +274,21 @@ fn show(
                 .fill(p.surface)
                 .stroke((1., p.outline));
             frame.show(ui, |ui| {
+                // Keep both the anchor and the action hitbox fixed on disclosure.
                 let action = if retry {
-                    Some(Button::link(s.t("重连", "Reconnect")).icon("rotate-ccw"))
+                    let button = Button::link(s.t("重连", "Reconnect")).icon("rotate-ccw");
+                    Some((button, button.width(ui)))
                 } else if notice.detail.is_some() {
-                    Some(
-                        Button::link(if *expanded {
-                            s.t("收起", "Hide")
-                        } else {
-                            s.t("详情", "Details")
-                        })
-                        .icon(if *expanded {
-                            "chevron-up"
-                        } else {
-                            "chevron-down"
-                        }),
-                    )
+                    let open = Button::link(s.t("详情", "Details")).icon("chevron-down");
+                    let close = Button::link(s.t("收起", "Hide")).icon("chevron-up");
+                    Some((
+                        if *expanded { close } else { open },
+                        open.width(ui).max(close.width(ui)),
+                    ))
                 } else {
                     None
                 };
-                let action_width = action.map_or(0., |button| button.width(ui) + sp::CONTROL_GAP);
+                let action_width = action.map_or(0., |(_, w)| w + sp::CONTROL_GAP);
                 let close_width = if temporary {
                     sp::HIT + sp::DETAIL_GAP
                 } else {
@@ -313,11 +309,13 @@ fn show(
                     section.format.line_height = Some(20.);
                 }
                 let text = ui.painter().layout_job(job);
-                let width = if *expanded {
-                    max
+                let natural = leading + text.size().x + action_width + close_width;
+                let width = if notice.detail.is_some() {
+                    natural.max(sp::DIALOG_COMPACT - 2. * sp::ITEM_GAP)
                 } else {
-                    (leading + text.size().x + action_width + close_width).min(max)
-                };
+                    natural
+                }
+                .min(max);
                 ui.set_width(width);
                 ui.spacing_mut().item_spacing.y = 0.;
                 let row = ui.allocate_space(vec2(width, text.size().y.max(sp::HIT))).1;
@@ -332,6 +330,14 @@ fn show(
                 );
                 let start =
                     row.left_center() + vec2(leading, visual::OPTICAL_Y - text.size().y / 2.);
+                if text.elided {
+                    ui.interact(
+                        Rect::from_min_size(start, text.size()),
+                        key.with("full-text"),
+                        Sense::hover(),
+                    )
+                    .on_hover_text(&notice.text);
+                }
                 ui.painter().galley(start, text, p.ink);
                 let mut right = row.right_center();
                 if temporary {
@@ -342,10 +348,10 @@ fn show(
                     result.dismiss = dismiss(ui, close, s.t("关闭提示", "Dismiss"));
                     right.x -= close_width;
                 }
-                if let Some(button) = action {
+                if let Some((button, button_width)) = action {
                     let area = Rect::from_center_size(
-                        right - vec2(button.width(ui) / 2., 0.),
-                        vec2(button.width(ui), sp::HIT),
+                        right - vec2(button_width / 2., 0.),
+                        vec2(button_width, sp::HIT),
                     );
                     if button.at(ui, area, "notice-action").clicked() {
                         if retry {
@@ -357,12 +363,19 @@ fn show(
                     }
                 }
                 if *expanded && let Some(detail) = &notice.detail {
-                    ui.add_space(sp::CONTROL_GAP);
-                    egui::ScrollArea::vertical()
-                        .max_height((ctx.content_rect().height() * 0.25).min(144.))
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| dialog::detail(ui, detail));
                     ui.add_space(sp::DETAIL_GAP);
+                    let height = (ctx.content_rect().height() * 0.25).min(144.);
+                    let bounds = Rect::from_min_size(
+                        ui.cursor().min + vec2(leading, 0.),
+                        vec2(width - leading, height),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(bounds), |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(height)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| dialog::detail(ui, detail));
+                    });
+                    ui.add_space(sp::CONTROL_GAP);
                 }
             });
         });
