@@ -2,11 +2,14 @@
 mod backend;
 mod close;
 mod model;
+mod notice;
 mod storage;
 mod sync;
 mod window;
 pub use window::Window;
 
+use crate::dialog::{self, Button, Choice, Size};
+use crate::spacing as sp;
 use crate::{
     conversation::{self, ConversationUi},
     layout::{Axis, Layout},
@@ -15,8 +18,9 @@ use crate::{
     workspace::{self, WorkspaceUi},
 };
 use backend::{Backend, Event, Input, Launch, Request};
-use egui::{Context, Id, Modal};
+use egui::{Context, Id};
 pub use model::{Kind, Pane, State, Status};
+use notice::{Kind as NoticeKind, Notice, Offline, Temporary};
 use std::{
     collections::{HashMap, HashSet},
     time::{Duration, Instant},
@@ -49,8 +53,10 @@ pub struct App {
     visible: Vec<u64>,
     close_pending: Option<close::Pending>,
     recovering: bool,
-    notification: Option<(String, Instant)>,
-    offline: Option<String>,
+    notification: Option<Temporary>,
+    offline: Option<Offline>,
+    offline_expanded: bool,
+    save_error_expanded: bool,
 }
 
 impl App {
@@ -65,6 +71,13 @@ impl App {
         }
         let focus = state.auto_focus_target();
         let settings_ui = SettingsUi::for_workspace(&storage.workspace_path, &state.settings);
+        let notification = warning.map(|reason| {
+            let title = state.settings.t(
+                "无法读取工作区，已备份原存档",
+                "Workspace could not be read. The original file was backed up.",
+            );
+            Temporary::new(Notice::new(NoticeKind::Error, title).detail(reason))
+        });
         Ok(Self {
             state,
             storage,
@@ -88,13 +101,12 @@ impl App {
             retry: HashMap::new(),
             close_pending: None,
             recovering: false,
-            notification: warning.map(|msg| (msg, Instant::now() + Duration::from_secs(10))),
+            notification,
             offline: None,
+            offline_expanded: false,
+            save_error_expanded: false,
             next_save: Instant::now() + Duration::from_secs(1),
         })
-    }
-    pub fn notice(&mut self, message: impl Into<String>) {
-        self.notification = Some((message.into(), Instant::now() + Duration::from_secs(6)));
     }
     pub fn blocked(&self) -> bool {
         self.workspace_ui.blocked()
@@ -381,7 +393,7 @@ impl App {
         &mut self,
         project: Option<u64>,
         preferred: Option<Kind>,
-        split: Option<(u64, Axis)>,
+        split: Option<(u64, Axis, bool)>,
     ) {
         let Some(project) = project.or_else(|| self.state.current_project()) else {
             self.workspace_ui.create_for_chat(0, preferred);
@@ -408,7 +420,7 @@ impl App {
     pub fn split(&mut self, id: u64, axis: Axis) {
         if let Some(project) = self.state.project_of(id) {
             self.activate(id);
-            self.new_chat(Some(project), None, Some((id, axis)));
+            self.new_chat(Some(project), None, Some((id, axis, false)));
         }
     }
     pub fn start_session(&mut self, id: u64, kind: Kind) {
@@ -419,7 +431,10 @@ impl App {
         let host = space.host;
         if !self.online(host) {
             self.reconnect(host);
-            self.notice(
+            if self.service_offline() {
+                return;
+            }
+            self.info(
                 self.state
                     .settings
                     .t("正在连接，请稍后重试。", "Connecting. Try again shortly."),
@@ -525,7 +540,7 @@ impl App {
         {
             p.recipient = message.recipient;
             p.draft = message.text;
-            self.notice(message.error);
+            self.notify(Notice::new(NoticeKind::Error, message.error));
             return;
         }
         self.state.unsent.push_back(message);
@@ -699,57 +714,78 @@ impl App {
         let t = |zh: &'static str, en: &'static str| if chinese { zh } else { en };
         if let Some(msg) = self.state.unsent.front() {
             if self.recovering {
-                let mut restore = false;
-                let mut discard = false;
-                let mut later = false;
                 let target = msg.recipient.unwrap_or(msg.source);
                 let pane = self.state.panes.get(&target);
                 let can_restore = msg.can_restore(&self.state.panes);
-                let modal = Modal::new(Id::new("recover-unsent")).show(ctx, |ui| {
-                    ui.set_width(380.);
-                    ui.spacing_mut().item_spacing.y = crate::spacing::ITEM_GAP;
-                    ui.heading(t("请核对消息", "Check message delivery"));
-                    if let Some(p) = pane {
-                        let host = self
-                            .host(p.host)
-                            .map(|h| h.label(&self.state.settings))
-                            .unwrap_or("");
-                        ui.label(format!("{} · {}", host, p.title));
-                    } else {
-                        ui.label(t("原会话已关闭", "The original conversation is closed"));
-                    }
-                    ui.label(&msg.error);
-                    egui::ScrollArea::vertical()
-                        .max_height(140.)
-                        .show(ui, |ui| {
-                            ui.label(&msg.text);
-                        });
-                    if !can_restore {
-                        ui.label(t(
-                            "请先清空原会话的草稿或复制这条消息。",
-                            "Clear the original draft first, or copy this message.",
-                        ));
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button(t("复制", "Copy")).clicked() {
-                            ctx.copy_text(msg.text.clone());
+                let modal = dialog::show(
+                    ctx,
+                    "recover-unsent",
+                    Size::Wide,
+                    t("请核对消息发送结果", "Check message delivery"),
+                    |ui| {
+                        if let Some(p) = pane {
+                            let host = self
+                                .host(p.host)
+                                .map(|h| h.label(&self.state.settings))
+                                .unwrap_or("");
+                            dialog::detail(ui, &format!("{} · {}", host, p.title));
+                        } else {
+                            dialog::detail(
+                                ui,
+                                t("原会话已关闭", "The original conversation is closed"),
+                            );
                         }
-                        later = ui.button(t("稍后处理", "Later")).clicked();
-                        discard = ui.button(t("丢弃", "Discard")).clicked();
-                        restore = ui
-                            .add_enabled(
-                                can_restore,
-                                egui::Button::new(t("恢复草稿", "Restore draft")),
-                            )
-                            .clicked();
-                    });
-                });
-                if restore || discard || later || modal.should_close() {
+                        ui.add_space(sp::CONTROL_GAP);
+                        dialog::paragraph(ui, &msg.error, visual::palette(ctx).ink);
+                        dialog::preview(ui, |ui| {
+                            let row = ui
+                                .allocate_space(egui::vec2(ui.available_width(), sp::DIALOG_ACTION))
+                                .1;
+                            let copy = Button::link(t("复制", "Copy")).icon("copy");
+                            ui.painter().text(
+                                row.left_center(),
+                                egui::Align2::LEFT_CENTER,
+                                t("消息原文", "Message"),
+                                egui::FontId::proportional(13.),
+                                visual::palette(ctx).muted,
+                            );
+                            if copy.right(ui, row, "copy-message").clicked() {
+                                ctx.copy_text(msg.text.clone());
+                            }
+                            ui.add_space(sp::DETAIL_GAP);
+                            ui.add(egui::Label::new(&msg.text).wrap());
+                        });
+                        if !can_restore {
+                            ui.add_space(sp::CONTROL_GAP);
+                            dialog::detail(
+                                ui,
+                                t(
+                                    "请先清空原会话的草稿或复制这条消息。",
+                                    "Clear the original draft first, or copy this message.",
+                                ),
+                            );
+                        }
+                        dialog::footer(
+                            ui,
+                            Some(Button::discard(t("丢弃", "Discard")).icon("trash")),
+                            t("稍后处理", "Later"),
+                            Button::primary(t("恢复草稿", "Restore draft"))
+                                .icon("undo-2")
+                                .enabled(can_restore),
+                        )
+                    },
+                );
+                let decision = if modal.should_close() {
+                    Some(Choice::Cancel)
+                } else {
+                    modal.inner
+                };
+                if decision.is_some() {
                     self.recovering = false;
                 }
-                if (restore || discard)
+                if matches!(decision, Some(Choice::Accept | Choice::Extra))
                     && let Some(message) = self.state.unsent.pop_front()
-                    && restore
+                    && decision == Some(Choice::Accept)
                     && let Some(p) = self.state.panes.get_mut(&message.source)
                 {
                     p.draft = message.text;
@@ -791,42 +827,7 @@ impl App {
                 None => {}
             }
         }
-        if self
-            .notification
-            .as_ref()
-            .is_some_and(|(_, until)| Instant::now() >= *until)
-        {
-            self.notification = None;
-        }
-        if let Some((_, until)) = &self.notification {
-            ctx.request_repaint_after(until.saturating_duration_since(Instant::now()));
-        }
-        let message = self
-            .notification
-            .as_ref()
-            .map(|(s, _)| s)
-            .or(self.offline.as_ref());
-        if let Some(msg) = message {
-            let mut retry = false;
-            egui::Area::new(Id::new("notification"))
-                .anchor(egui::Align2::CENTER_BOTTOM, [0., -20.])
-                .order(egui::Order::Tooltip)
-                .movable(false)
-                .show(ctx, |ui| {
-                    visual::popup_frame(ui.style(), crate::spacing::ROW_INSET).show(ui, |ui| {
-                        ui.set_max_width(480.);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(msg);
-                            if self.offline.is_some() {
-                                retry = ui.link(t("重连", "Reconnect")).clicked();
-                            }
-                        });
-                    });
-                });
-            if retry {
-                self.reconnect(0);
-            }
-        }
+        self.show_notices(ctx);
     }
     fn save_workspace(&mut self) {
         self.storage.save(&self.state);
@@ -874,24 +875,21 @@ impl App {
         } else {
             self.settings_ui.cancel_terminal_key();
         }
-        if let Some(error) = &self.storage.error {
-            egui::TopBottomPanel::bottom("workspace-save-error").show(ctx, |ui| {
-                ui.colored_label(
-                    visual::palette(ctx).negative,
-                    self.state.settings.t(
-                        "工作区未保存。请检查磁盘空间和目录权限，Stoat 会自动重试。",
-                        "Workspace not saved. Check disk space and folder permissions. Stoat will retry.",
-                    ),
-                ).on_hover_text(error.to_string());
-            });
-        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
+                ui.painter()
+                    .rect_filled(ui.max_rect(), 0, visual::palette(ctx).panel);
+                let dx = if self.settings_open { 16. } else { -16. };
+                let offset =
+                    visual::motion::page(ui, "main-page", self.settings_open, egui::vec2(dx, 0.));
                 if self.settings_open {
-                    settings::show(ui, self);
+                    settings::show(ui, self, offset);
+                    if !self.settings_open {
+                        ctx.request_discard("return from settings");
+                    }
                 } else {
-                    workspace::show(ui, self);
+                    workspace::show(ui, self, offset);
                 }
             });
         self.overlays(ctx);

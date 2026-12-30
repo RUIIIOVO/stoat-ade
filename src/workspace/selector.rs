@@ -49,6 +49,14 @@ pub(super) fn empty(ui: &mut Ui, app: &mut App, stage: Rect, c: &Palette) {
     let Some(space) = app.state.projects().find(|s| s.id == project) else {
         return;
     };
+    // This is a centered empty-state prompt. It would peek out from
+    // under the dialog when a sidebar shifts the workspace to the right.
+    if app.workspace_ui.dialog.is_some()
+        || app.workspace_ui.removal.is_some()
+        || app.workspace_ui.picker.is_some()
+    {
+        return;
+    }
     let center = stage.center() + vec2(0., BAR / 2.);
     let width = (stage.width() - 2. * sp::GUTTER).min(sp::CHOICE_WIDTH);
     let p = ui.painter();
@@ -79,14 +87,11 @@ pub(super) fn empty(ui: &mut Ui, app: &mut App, stage: Rect, c: &Palette) {
         center + vec2(0., sp::PROJECT_ROW),
         vec2(160., sp::FORM_HEIGHT),
     );
-    if popup::button(
-        ui,
-        button,
-        "project-chat",
-        tr(app, "新对话", "New chat"),
-        true,
-        c,
-    ) {
+    if crate::dialog::Button::primary(tr(app, "新对话", "New chat"))
+        .icon("square-pen")
+        .at(ui, button, "project-chat")
+        .clicked()
+    {
         app.new_chat(Some(project), None, None);
     }
 }
@@ -121,17 +126,18 @@ fn header(
     ui: &mut Ui,
     app: &mut App,
     id: u64,
-    area: Rect,
+    frame: motion::PaneFrame,
     leading: f32,
     multi: bool,
     c: &Palette,
 ) -> bool {
+    let area = frame.area;
     let active = app.state.active == Some(id);
     let radius = sp::PANE_RADIUS as u8;
-    ui.painter().rect_filled(area, radius, c.canvas);
+    ui.painter().rect_filled(frame.visible, radius, c.canvas);
     if multi {
         ui.painter().rect_stroke(
-            area,
+            frame.visible,
             radius,
             (
                 1.,
@@ -202,8 +208,10 @@ fn header(
         pos2(left, row.top()),
         pos2(right - sp::CONTROL_GAP, row.bottom()),
     );
-    title::show(ui, app, id, slot, 1., c);
+    let emphasis = crate::visual::fade(ui.ctx(), ui.id().with("selector-title"), active);
+    title::show(ui, app, id, slot, emphasis, c);
     if ui.rect_contains_pointer(area)
+        && !app.workspace_ui.session_pointer
         && ui.input(|i| i.pointer.secondary_clicked())
         && !app.blocked()
     {
@@ -275,7 +283,7 @@ pub(super) fn show(
     ui: &mut Ui,
     app: &mut App,
     id: u64,
-    area: Rect,
+    frame: motion::PaneFrame,
     leading: f32,
     multi: bool,
     c: &Palette,
@@ -286,8 +294,10 @@ pub(super) fn show(
     let project = app.state.spaces[s].id;
     let host = app.state.spaces[s].host;
     let busy = app.launching.contains(&id);
-    if header(ui, app, id, area, leading, multi, c) {
+    let area = frame.area;
+    if header(ui, app, id, frame, leading, multi, c) {
         app.close(id);
+        ui.ctx().request_discard("close selector");
         return;
     }
     let active = app.state.active == Some(id);
@@ -307,11 +317,12 @@ pub(super) fn show(
             && !app.discovering(host)
             && !app.agents(host).contains(&k)
     };
-    let mut cursor = app
-        .workspace_ui
-        .folder_cursor
-        .filter(|(pane, _)| *pane == id && active)
-        .map(|(_, i)| i.min(projects.len().saturating_sub(1)));
+    let mut cursor = app.workspace_ui.folder_cursors.get(&id).map(|project| {
+        projects
+            .iter()
+            .position(|s| s.id == *project)
+            .unwrap_or(index)
+    });
     let mut pick = None;
     let mut start = None;
     let mut add = false;
@@ -341,6 +352,7 @@ pub(super) fn show(
             Some(Key::Escape) => {
                 if cursor.take().is_none() {
                     app.close(id);
+                    ui.ctx().request_discard("close selector");
                     return;
                 }
             }
@@ -397,32 +409,52 @@ pub(super) fn show(
         sp::PROJECT_ROW
     };
     let group_gap = if compact { sp::ITEM_GAP } else { sp::GROUP_GAP };
-    let hint = app.discovery_hint(host);
+    // A local service outage affects all splits and has one window-level notice.
+    let hint = if app.service_offline() {
+        None
+    } else {
+        app.discovery_hint(host)
+    };
     // Both views start at the same folder card. The heading sits above it,
     // and neither the project count nor a status message moves the card.
     let choices_h = choice_height(folder_h, group_gap, row_h);
-    let left = area.center().x - width / 2.;
+    let browse = cursor.is_some();
+    let view = if browse {
+        motion::View::Projects
+    } else {
+        motion::View::Selector
+    };
+    let left = area.center().x - width / 2. + view.enter(ui).x;
     let content_top = area.top() + BAR;
     let top = content_top + ((height - choices_h) / 2.).max(sp::HIT + sp::DETAIL_GAP);
-    if cursor.is_some() {
+    if browse {
         let bar_top = (top - sp::HIT - sp::BLOCK_GAP).max(content_top);
         let (lead, text, trailing) = columns(rect(left, bar_top, width, sp::HIT));
-        let back = Rect::from_center_size(lead, egui::Vec2::splat(sp::HIT));
-        let plus = Rect::from_center_size(trailing.center(), back.size());
-        add |= add_project_button(ui, app, plus, c).clicked();
-        if tool(ui, back, "arrow-left", tr(app, "返回", "Back"), 16., c).clicked() {
+        let plus = Rect::from_center_size(trailing.center(), egui::Vec2::splat(sp::HIT));
+        add |= tool(ui, plus, "plus", tr(app, "添加项目", "Add project"), 18., c).clicked();
+
+        // Keep the icon and label on the card columns, with one hover and click target.
+        let title = tr(app, "返回", "Back");
+        let label_width = ui
+            .painter()
+            .layout_no_wrap(title.to_owned(), FontId::proportional(14.), c.ink)
+            .size()
+            .x;
+        let mut slot = text;
+        slot.min.x = lead.x - sp::TREE_ICON / 2.;
+        slot.max.x = (text.left() + label_width.ceil()).min(text.right());
+        let back = hit(ui, slot.expand2(vec2(sp::CONTROL_GAP, 0.)), "projects-back");
+        describe(ui, &back, title);
+        let hover = crate::visual::hover(&back);
+        let color = c.muted.lerp_to_gamma(c.ink, hover);
+        ui.painter()
+            .rect_filled(back.rect, sp::RADIUS, c.hover.gamma_multiply(hover));
+        navigation_label(ui.painter(), slot, "chevron-left", title, color, color);
+        if back.clicked() {
             cursor = None;
             ui.ctx().request_repaint();
         }
-        label(
-            ui.painter(),
-            text,
-            tr(app, "选择项目", "Choose project"),
-            14.,
-            c.ink,
-        );
     }
-    let browse = cursor.is_some();
     let content_h = if browse {
         let count = projects.len() as f32;
         count * folder_h + (count - 1.) * sp::PROJECT_ROW_GAP
@@ -581,18 +613,23 @@ pub(super) fn show(
         pointer = ChoicePointer::default();
     }
     ui.data_mut(|d| d.insert_temp(pointer_id, pointer));
+    if active {
+        if let Some(i) = cursor.filter(|_| pick.is_none()) {
+            app.workspace_ui.folder_cursors.insert(id, projects[i].id);
+        } else {
+            app.workspace_ui.folder_cursors.remove(&id);
+        }
+    }
     if retry {
         app.reconnect(host);
     }
     if app.state.active == Some(id) {
-        app.workspace_ui.folder_cursor = cursor.map(|i| (id, i));
         if add {
             app.open_space(host);
         } else if let Some(next) = pick {
             if next != project {
                 app.move_entry(id, next, None);
             }
-            app.workspace_ui.folder_cursor = None;
         } else {
             if let Some(choice) = start.or(keyboard_choice) {
                 app.state.selectors.insert(id, choice);

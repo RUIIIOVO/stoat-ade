@@ -273,7 +273,7 @@ fn add_menu(ui: &mut Ui, app: &mut App, id: u64, rect: Rect, c: Palette) {
                 let fg = if enabled { c.ink } else { c.subtle };
                 if enabled {
                     ui.painter().rect_filled(
-                        row,
+                        crate::visual::list_highlight(row),
                         CONTROL_RADIUS,
                         crate::visual::tint(&response, c.hover),
                     );
@@ -863,7 +863,7 @@ fn choice_menu(
                             )
                         });
                         ui.painter().rect_filled(
-                            area,
+                            crate::visual::list_highlight(area),
                             CONTROL_RADIUS,
                             crate::visual::tint(&row, c.hover),
                         );
@@ -1080,12 +1080,17 @@ pub(super) fn show(
         app.state.settings.t("发送", "Send")
     };
     let button = action(ui, right, Id::new(("send", id)), hint, send || stop);
-    let fg = if send || stop { c.canvas } else { c.muted };
-    let amount = crate::visual::hover(&button);
-    let bg = if stop {
-        c.ink.lerp_to_gamma(c.muted, amount)
+    let fg = if stop {
+        c.canvas
     } else if send {
-        mix(c.accent, c.ink, 0.12 * amount)
+        c.on_primary
+    } else {
+        c.muted
+    };
+    let bg = if stop {
+        c.ink.lerp_to_gamma(c.muted, crate::visual::hover(&button))
+    } else if send {
+        c.primary_fill(&button)
     } else {
         mix(c.surface, c.muted, 0.14)
     };

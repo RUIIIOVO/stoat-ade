@@ -45,6 +45,23 @@ pub(crate) fn configure_titlebar(handle: &impl HasWindowHandle) {
     });
 }
 
+// The transparent native toolbar can take a drag before egui sees the
+// movement threshold. Disable window movement on hover, through mouse-up.
+pub(crate) fn sync_window_drag(frame: &eframe::Frame, suspended: &mut bool, reserved: bool) {
+    if *suspended == reserved {
+        return;
+    }
+    with_view(frame, |view| {
+        let Some(window) = view.window() else { return };
+        // Only undo our own suspension. AppKit can lock movement during full screen.
+        if reserved && !window.isMovable() {
+            return;
+        }
+        window.setMovable(!reserved);
+        *suspended = reserved;
+    });
+}
+
 // AppKit lays the buttons out again on resize. Move the native group as a unit
 // from its current origin, preserving the system spacing and hit regions.
 fn align_buttons(view: &NSView, buttons: [&NSButton; 3], scale: f32) {

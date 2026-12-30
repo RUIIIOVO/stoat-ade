@@ -82,7 +82,7 @@ internal fun ChatInput(
             .padding(horizontal = Spacing.gutter)
             .padding(top = if (compact) Spacing.detailGap else Spacing.itemGap, bottom = if (compact) Spacing.detailGap else Spacing.blockGap)
             .background(colors.surface, shape)
-            .border(1.dp, if (focus) colors.accent.copy(.6f) else colors.outline, shape)
+            .border(1.dp, if (focus) colors.focus else colors.outline, shape)
             .padding(
                 top = if (compact) Spacing.detailGap else if (w.recipient.isEmpty()) Spacing.itemGap else Spacing.composerInset,
                 start = Spacing.composerInset,
@@ -221,7 +221,7 @@ internal fun SendButton(enabled: Boolean, stop: Boolean = false, shape: androidx
         when {
             !enabled -> colors.muted.copy(alpha = .14f).compositeOver(colors.surface)
             stop -> colors.ink
-            else -> colors.accent
+            else -> colors.primary
         }
     val desc = if (stop) t("停止", "Stop") else t("发送", "Send")
     Box(
@@ -235,7 +235,7 @@ internal fun SendButton(enabled: Boolean, stop: Boolean = false, shape: androidx
             Glyph(
                 if (stop) R.drawable.ic_stop else R.drawable.ic_arrow_up,
                 if (stop) 16 else 20,
-                if (enabled) colors.canvas else colors.muted,
+                if (!enabled) colors.muted else if (stop) colors.canvas else colors.onPrimary,
             )
         }
     }

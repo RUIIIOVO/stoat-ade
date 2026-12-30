@@ -3,6 +3,7 @@
 mod issue;
 mod relay;
 use super::{Dialog as SettingsDialog, Settings, controls::*};
+use crate::dialog::{self, Button, Size, actions, paragraph};
 use crate::spacing as sp;
 use crate::{
     app::App,
@@ -157,19 +158,6 @@ fn device_status(device: &Device, s: &Settings) -> String {
     } else {
         format!("Seen {n}{en} ago")
     }
-}
-
-fn paragraph(ui: &mut Ui, value: &str, color: Color32) {
-    let mut job = egui::text::LayoutJob::simple(
-        value.to_owned(),
-        FontId::proportional(14.),
-        color,
-        ui.available_width(),
-    );
-    for section in &mut job.sections {
-        section.format.line_height = Some(21.);
-    }
-    ui.add(egui::Label::new(job).wrap());
 }
 
 fn device_row(ui: &mut Ui, device: &Device, s: &Settings, index: usize, view: &View) -> bool {
@@ -583,58 +571,55 @@ pub(super) fn show(ui: &mut Ui, app: &mut App) {
 pub(super) fn dialog(ctx: &Context, app: &mut App, dialog: &mut Dialog) -> bool {
     let s = &app.state.settings;
     let phone = &app.phone;
-    let close = s.t("关闭", "Close");
     match dialog {
         Dialog::Relay {
             mode,
             custom_host,
             pair,
         } => {
-            let mut allow = false;
-            let done = modal(
+            let title = match mode {
+                Mode::Internet => s.t("允许跨网连接？", "Allow internet access?"),
+                Mode::Private => s.t("使用自定义中继？", "Use this custom relay?"),
+                Mode::Local => s.t("切换为仅局域网？", "Switch to LAN only?"),
+            };
+            let confirm = if *pair {
+                Button::primary(s.t("开启并配对手机", "Enable and pair")).icon("smartphone")
+            } else {
+                Button::primary(s.t("连接", "Connect")).icon("link")
+            };
+            let choice = dialog::confirm(
                 ctx,
                 "mobile-relay",
-                match mode {
-                    Mode::Internet => s.t("允许跨网连接？", "Allow internet access?"),
-                    Mode::Private => s.t("使用自定义中继？", "Use this custom relay?"),
-                    Mode::Local => s.t("切换为仅局域网？", "Switch to LAN only?"),
-                },
-                close,
+                Size::Wide,
+                title,
+                s.t("取消", "Cancel"),
+                confirm.guarded(),
                 |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height((ctx.content_rect().height() - 176.).max(100.))
-                        .show(ui, |ui| {
-                            if let Some(host) = custom_host {
-                                paragraph(ui, host, palette(ctx).accent);
-                                ui.add_space(sp::ITEM_GAP);
-                                let note = s.t(
-                                    "请确认你信任这个中继。两端只通过该节点连接。节点可见设备公开标识、IP 地址和流量大小，无法读取加密内容。",
-                                    "Only use a relay you trust. All traffic will pass through this node. It sees public device IDs, IP addresses and traffic volume, but cannot read encrypted content.",
-                                );
-                                paragraph(ui, note, palette(ctx).ink);
-                            } else if *mode == Mode::Internet {
-                                paragraph(ui, internet_hint(s), palette(ctx).ink);
-                            }
-                            if phone.view().enabled {
-                                ui.add_space(sp::CONTROL_GAP);
-                                let note = s.t(
-                                    "切换会断开当前连接。手机使用新方式时可能需要重新配对。",
-                                    "Changing methods disconnects current devices. You may need to pair again.",
-                                );
-                                paragraph(ui, note, palette(ctx).muted);
-                            }
-                        });
-                    let confirm = if *pair {
-                        s.t("开启并配对手机", "Enable and pair")
+                    let p = palette(ui.ctx());
+                    if let Some(host) = custom_host {
+                        paragraph(ui, host, p.accent);
+                        ui.add_space(sp::ITEM_GAP);
+                        let info=s.t(
+                        "请确认你信任这个中继。两端只通过该节点连接。节点可见设备公开标识、IP 地址和流量大小，无法读取加密内容。",
+                        "Only use a relay you trust. All traffic will pass through this node. It sees public device IDs, IP addresses and traffic volume, but cannot read encrypted content.",
+                    );
+                        paragraph(ui, info, p.ink);
+                    } else if *mode == Mode::Internet {
+                        paragraph(ui, internet_hint(s), p.ink);
                     } else {
-                        s.t("连接", "Connect")
-                    };
-                    let result = actions(ui, s.t("取消", "Cancel"), confirm);
-                    allow = result == Some(true);
-                    result.is_some()
+                        paragraph(ui,s.t("手机将仅通过局域网连接这台电脑。","Your phone will only connect to this computer over the local network."),p.ink);
+                    }
+                    if phone.view().enabled {
+                        ui.add_space(sp::CONTROL_GAP);
+                        let note=s.t(
+                        "切换会断开当前连接。手机使用新方式时可能需要重新配对。",
+                        "Changing methods disconnects current devices. You may need to pair again.",
+                    );
+                        dialog::detail(ui, note);
+                    }
                 },
             );
-            if allow {
+            if choice == Some(true) {
                 if *mode == Mode::Private {
                     match phone.form.validated(s) {
                         Ok((url, config)) if custom_host.as_ref() == Some(&url) => {
@@ -661,36 +646,37 @@ pub(super) fn dialog(ctx: &Context, app: &mut App, dialog: &mut Dialog) -> bool 
                         Some(SettingsDialog::Mobile(Dialog::Pair(Invitation::default())));
                 }
             }
-            done
+            choice.is_some()
         }
         Dialog::Pair(state) => pairing(ctx, s, phone, state),
         Dialog::Revoke { id, name } => {
-            let mut revoke = false;
-            let done = modal(
+            let choice = dialog::confirm(
                 ctx,
-                "revoke-mobile",
+                ("revoke-mobile", id.as_str()),
+                Size::Standard,
                 s.t("撤销设备授权？", "Revoke device access?"),
-                close,
+                s.t("取消", "Cancel"),
+                Button::danger(s.t("撤销授权", "Revoke access")).icon("unplug"),
                 |ui| {
-                    paragraph(ui, &format!("{} · {}", name, suffix(id)), palette(ctx).ink);
+                    dialog::detail(ui, &format!("{} · {}", name, suffix(id)));
                     ui.add_space(sp::CONTROL_GAP);
-                    paragraph(
-                        ui,
-                        s.t(
-                            "这台手机会立即断开，再次连接需要重新配对。电脑上的任务会继续运行。如使用自定义中继，请另行停用这台设备的令牌。",
-                            "This phone will disconnect and must pair again. Tasks will keep running. If you use a custom relay, revoke this device’s relay token separately.",
-                        ),
-                        palette(ctx).muted,
+                    let impact = s.t(
+                        "这台手机会立即断开，再次连接需要重新配对。电脑上的任务会继续运行。",
+                        "This phone will disconnect and must pair again. Tasks will keep running.",
                     );
-                    let result = actions(ui, s.t("取消", "Cancel"), s.t("撤销", "Revoke"));
-                    revoke = result == Some(true);
-                    result.is_some()
+                    paragraph(ui, impact, palette(ctx).ink);
+                    ui.add_space(sp::CONTROL_GAP);
+                    let note = s.t(
+                        "如使用自定义中继，请另行停用这台设备的令牌。",
+                        "If you use a custom relay, revoke this device’s relay token separately.",
+                    );
+                    dialog::detail(ui, note);
                 },
             );
-            if revoke {
+            if choice == Some(true) {
                 phone.revoke(id);
             }
-            done
+            choice.is_some()
         }
     }
 }
@@ -704,7 +690,7 @@ fn pairing(ctx: &Context, s: &Settings, phone: &Phone, state: &mut Invitation) -
     }
     let mut accept = false;
     let title = if v.pending.is_some() {
-        s.t("手机配对核对码", "Phone pairing code")
+        s.t("核对手机配对码", "Verify pairing code")
     } else {
         s.t("手机配对", "Pair phone")
     };
@@ -713,12 +699,12 @@ fn pairing(ctx: &Context, s: &Settings, phone: &Phone, state: &mut Invitation) -
         || "mobile-pair".to_owned(),
         |d| format!("mobile-check-{}", d.id),
     );
-    let done = modal(ctx, &id, title, s.t("关闭", "Close"), |ui| {
+    let done = dialog::form(ctx, &id, Size::Standard, title, |ui| {
         if let Some(device) = &v.pending {
             state.image = None;
             state.observed = true;
-            let p = palette(ctx);
-            let header = row_rect(ui, sp::FORM_HEIGHT);
+            let p = palette(ui.ctx());
+            let header = row_rect(ui, sp::DIALOG_FIELD);
             icon(
                 ui.painter(),
                 header.left_center() + vec2(12., 0.),
@@ -739,12 +725,16 @@ fn pairing(ctx: &Context, s: &Settings, phone: &Phone, state: &mut Invitation) -
                 pos2(timer.left() - sp::ITEM_GAP, header.bottom()),
             );
             title_detail(ui, bounds, &display_name(&device.name, s), "");
+            let mut fingerprint = suffix(&device.id);
+            if fingerprint.len() == 8 && fingerprint.is_ascii() {
+                fingerprint.insert(4, ' ');
+            }
             let code = row_rect(ui, sp::SETTINGS_ROW);
             ui.painter().rect_filled(code, 12, p.soft);
             ui.painter().text(
                 code.center(),
                 Align2::CENTER_CENTER,
-                suffix(&device.id),
+                fingerprint,
                 FontId::monospace(24.),
                 p.ink,
             );
@@ -754,7 +744,11 @@ fn pairing(ctx: &Context, s: &Settings, phone: &Phone, state: &mut Invitation) -
                 "Match these 8 characters on the phone. It will be able to view and control all Stoat terminals on this computer and its connected SSH hosts.",
             );
             paragraph(ui, details, p.ink);
-            let result = actions(ui, s.t("拒绝", "Deny"), s.t("授权", "Allow"));
+            let result = actions(
+                ui,
+                s.t("拒绝", "Deny"),
+                Button::primary(s.t("授权", "Allow")).guarded(),
+            );
             accept = result == Some(true);
             result.is_some()
         } else if let Some(error) = &v.error
@@ -762,7 +756,11 @@ fn pairing(ctx: &Context, s: &Settings, phone: &Phone, state: &mut Invitation) -
         {
             state.image = None;
             paragraph(ui, error_text(error, s), palette(ctx).negative);
-            match actions(ui, s.t("取消", "Cancel"), s.t("重试", "Retry")) {
+            match actions(
+                ui,
+                s.t("取消", "Cancel"),
+                Button::primary(s.t("重试", "Retry")).icon("rotate-ccw"),
+            ) {
                 Some(true) => {
                     phone.clear_error();
                     *state = Invitation::default();
@@ -780,7 +778,11 @@ fn pairing(ctx: &Context, s: &Settings, phone: &Phone, state: &mut Invitation) -
                 ),
                 palette(ctx).muted,
             );
-            let result = actions(ui, s.t("关闭", "Close"), s.t("重新配对", "Pair again"));
+            let result = actions(
+                ui,
+                s.t("关闭", "Close"),
+                Button::primary(s.t("重新配对", "Pair again")).icon("rotate-ccw"),
+            );
             if result == Some(true) {
                 *state = Invitation::default();
             }
@@ -817,7 +819,11 @@ fn show_code(ui: &mut Ui, s: &Settings, phone: &Phone, state: &mut Invitation, v
         }
         if !v.busy && state.shown {
             paragraph(ui, s.t("配对码已过期。", "The code expired."), p.muted);
-            let result = actions(ui, s.t("关闭", "Close"), s.t("生成新码", "New code"));
+            let result = actions(
+                ui,
+                s.t("关闭", "Close"),
+                Button::primary(s.t("生成新码", "New code")).icon("rotate-ccw"),
+            );
             if result == Some(true) {
                 *state = Invitation::default();
             }
@@ -834,16 +840,7 @@ fn show_code(ui: &mut Ui, s: &Settings, phone: &Phone, state: &mut Invitation, v
                 ),
                 p.negative,
             );
-            ui.add_space(sp::BLOCK_GAP);
-            let r = row_rect(ui, 32.);
-            return button(
-                ui,
-                right_box(r, 88.),
-                "timeout-close",
-                s.t("关闭", "Close"),
-                false,
-            )
-            .clicked();
+            return dialog::dismiss(ui, s.t("关闭", "Close"));
         }
         let rect = row_rect(ui, 72.);
         ui.place(
@@ -853,7 +850,7 @@ fn show_code(ui: &mut Ui, s: &Settings, phone: &Phone, state: &mut Invitation, v
         if v.enabled && !can_pair(v) {
             paragraph(ui, &access_detail(v, s), p.muted);
         }
-        return false;
+        return dialog::dismiss(ui, s.t("取消", "Cancel"));
     };
     state.shown = true;
     ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -905,7 +902,11 @@ fn show_code(ui: &mut Ui, s: &Settings, phone: &Phone, state: &mut Invitation, v
     } else {
         s.t("复制配对码", "Copy code")
     };
-    match actions(ui, s.t("取消", "Cancel"), copy) {
+    match actions(
+        ui,
+        s.t("取消", "Cancel"),
+        Button::primary(copy).icon(if state.copied { "check" } else { "copy" }),
+    ) {
         Some(true) => {
             ui.ctx().copy_text(code.to_owned());
             state.copied = true;

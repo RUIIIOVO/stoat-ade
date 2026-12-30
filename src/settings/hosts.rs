@@ -1,3 +1,4 @@
+use crate::dialog::{self, Button, Choice, Size};
 use crate::spacing as sp;
 mod config;
 use super::{Dialog, Host, Settings, controls::*};
@@ -159,16 +160,16 @@ impl ImportHosts {
 
 pub(super) fn import_dialog(ctx: &Context, app: &mut App, selection: &mut ImportHosts) -> bool {
     let s = &app.state.settings;
-    let p = palette(ctx);
     let mut confirm = false;
     let mut manual = false;
-    let close = modal(
+    let close = dialog::form(
         ctx,
         "choose-ssh-hosts",
-        s.t("添加主机", "Add hosts"),
-        s.t("关闭", "Close"),
+        Size::Wide,
+        s.t("导入 SSH 主机", "Import SSH hosts"),
         |ui| {
-            let search = row_rect(ui, sp::FORM_HEIGHT);
+            let p = palette(ui.ctx());
+            let search = row_rect(ui, sp::DIALOG_FIELD);
             let input = search_field(
                 ui,
                 search,
@@ -187,22 +188,6 @@ pub(super) fn import_dialog(ctx: &Context, app: &mut App, selection: &mut Import
                 s.t("本机 SSH 配置", "Local SSH configuration"),
                 13.,
             );
-            let count = selection.selected.len();
-            if count > 0 {
-                let caption = if s.zh() {
-                    format!("已选 {count} 项")
-                } else {
-                    format!("{count} selected")
-                };
-                text(
-                    ui,
-                    heading_row.right_center(),
-                    Align2::RIGHT_CENTER,
-                    &caption,
-                    13.,
-                    p.accent,
-                );
-            }
             ui.add_space(sp::DETAIL_GAP);
             let query = selection.query.trim().to_lowercase();
             let aliases = selection
@@ -218,7 +203,10 @@ pub(super) fn import_dialog(ctx: &Context, app: &mut App, selection: &mut Import
                     240.
                 })
             .clamp(80., 320.);
-            let height = (available / sp::FORM_HEIGHT).floor() * sp::FORM_HEIGHT;
+            // Keep the search box stable while filtering, even when nothing matches.
+            let pitch = sp::ROW + sp::LIST_ROW_GAP;
+            let capacity = (available / pitch).floor();
+            let height = (selection.catalog.aliases.len().max(2) as f32).min(capacity) * pitch;
             egui::ScrollArea::vertical()
                 .id_salt("ssh-choices")
                 .max_height(height)
@@ -237,7 +225,7 @@ pub(super) fn import_dialog(ctx: &Context, app: &mut App, selection: &mut Import
                         text(ui, r.center(), Align2::CENTER_CENTER, msg, 14., p.muted);
                     }
                     for alias in aliases {
-                        let row = row_rect(ui, sp::FORM_HEIGHT);
+                        let row = row_rect(ui, pitch);
                         if !ui.is_rect_visible(row) {
                             continue;
                         }
@@ -257,8 +245,8 @@ pub(super) fn import_dialog(ctx: &Context, app: &mut App, selection: &mut Import
                             }
                         }
                         ui.painter().rect_filled(
-                            row,
-                            8,
+                            crate::visual::list_highlight(row),
+                            sp::RADIUS,
                             if selected {
                                 p.selected
                             } else {
@@ -273,14 +261,14 @@ pub(super) fn import_dialog(ctx: &Context, app: &mut App, selection: &mut Import
                             ui.painter().rect_filled(
                                 mark,
                                 4,
-                                if saved { p.outline } else { p.accent },
+                                if saved { p.outline } else { p.primary },
                             );
                             icon(
                                 ui.painter(),
                                 mark.center(),
                                 "check",
                                 14.,
-                                if saved { p.muted } else { p.canvas },
+                                if saved { p.muted } else { p.on_primary },
                             );
                         } else {
                             ui.painter().rect_stroke(
@@ -326,28 +314,23 @@ pub(super) fn import_dialog(ctx: &Context, app: &mut App, selection: &mut Import
                     .color(p.muted),
                 );
             }
-            ui.add_space(sp::ITEM_GAP);
-            let footer = row_rect(ui, sp::ROW);
-            let saved = selection.selected.len();
-            let add = right_box(footer, 104.);
-            let cancel = right_box(footer, 76.).translate(vec2(-add.width() - sp::CONTROL_GAP, 0.));
-            manual = button(
+            let count = selection.selected.len();
+            let caption = if count == 0 {
+                s.t("导入主机", "Import hosts").to_owned()
+            } else if s.zh() {
+                format!("导入 {count} 项")
+            } else {
+                format!("Import ({count})")
+            };
+            let choice = dialog::footer(
                 ui,
-                left_box(footer, 116.),
-                "manual-ssh",
-                s.t("手动添加", "Add manually"),
-                false,
-            )
-            .clicked();
-            let cancelled =
-                button(ui, cancel, "cancel-ssh", s.t("取消", "Cancel"), false).clicked();
-            confirm = ui
-                .add_enabled_ui(saved > 0, |ui| {
-                    button(ui, add, "import-ssh", s.t("确认导入", "Import"), true)
-                })
-                .inner
-                .clicked();
-            manual || cancelled || confirm
+                Some(Button::link(s.t("手动添加", "Add manually")).icon("plus")),
+                s.t("取消", "Cancel"),
+                Button::primary(&caption).enabled(count > 0),
+            );
+            manual = choice == Some(Choice::Extra);
+            confirm = choice == Some(Choice::Accept);
+            choice.is_some()
         },
     );
     if manual {
@@ -482,8 +465,11 @@ pub(super) fn show(ui: &mut Ui, app: &mut App) {
                     let r = row_rect(ui, sp::MENU_ROW);
                     if enabled {
                         let item = hit(ui, r, (id, index), label);
-                        ui.painter()
-                            .rect_filled(r, 8, crate::visual::tint(&item, p.surface));
+                        ui.painter().rect_filled(
+                            crate::visual::list_highlight(r),
+                            sp::RADIUS,
+                            crate::visual::tint(&item, p.surface),
+                        );
                         if item.clicked() {
                             action = Some(index);
                             ui.close();
@@ -538,25 +524,13 @@ fn input(
     limit: usize,
     focus: bool,
 ) -> bool {
-    let p = palette(ui.ctx());
-    let caption = row_rect(ui, 20.);
-    text(
+    dialog::label(ui, label);
+    let (resp, _) = dialog::input(
         ui,
-        caption.left_center(),
-        Align2::LEFT_CENTER,
-        label,
-        14.,
-        p.ink,
-    );
-    ui.add_space(sp::CONTROL_GAP);
-    let rect = row_rect(ui, sp::FORM_HEIGHT);
-    let resp = edit_field(
-        ui,
-        rect,
         TextEdit::singleline(value)
             .hint_text(placeholder)
             .char_limit(limit),
-        false,
+        None,
     );
     if focus {
         resp.request_focus();
@@ -572,7 +546,7 @@ pub(super) fn edit(ctx: &Context, app: &mut App, form: &mut Form) -> bool {
         s.t("添加主机", "Add host")
     };
     let mut result = None;
-    let close = modal(ctx, "ssh-host", title, s.t("关闭", "Close"), |ui| {
+    let close = dialog::form(ctx, "ssh-host", Size::Standard, title, |ui| {
         let mut changed = input(
             ui,
             s.t("名称", "Name"),
@@ -582,17 +556,32 @@ pub(super) fn edit(ctx: &Context, app: &mut App, form: &mut Form) -> bool {
             form.focus,
         );
         form.focus = false;
-        ui.add_space(sp::FIELD_GAP);
-        changed |= input(
-            ui,
-            s.t("SSH 地址", "SSH address"),
-            "user@host",
-            &mut form.address,
-            320,
-            false,
-        );
-        ui.add_space(sp::FIELD_GAP);
-        changed |= input(ui, s.t("端口", "Port"), "22", &mut form.port, 5, false);
+        ui.add_space(sp::BLOCK_GAP);
+        let space = ui.available_width();
+        let port_width = 80.;
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2(space - port_width - sp::CONTROL_GAP, 0.),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    changed |= input(
+                        ui,
+                        s.t("SSH 地址", "SSH address"),
+                        "user@host",
+                        &mut form.address,
+                        320,
+                        false,
+                    );
+                },
+            );
+            ui.allocate_ui_with_layout(
+                vec2(port_width, 0.),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    changed |= input(ui, s.t("端口", "Port"), "22", &mut form.port, 5, false);
+                },
+            );
+        });
         if changed {
             form.error = None;
         }
@@ -612,13 +601,13 @@ pub(super) fn edit(ctx: &Context, app: &mut App, form: &mut Form) -> bool {
             );
         }
         let save = if changes_target {
-            s.t("更换主机", "Replace")
+            Button::danger(s.t("更换主机", "Replace host"))
         } else if form.id.is_some() {
-            s.t("保存", "Save")
+            Button::primary(s.t("保存", "Save"))
         } else {
-            s.t("添加", "Add")
+            Button::primary(s.t("添加主机", "Add host")).icon("plus")
         };
-        match actions(ui, s.t("取消", "Cancel"), save) {
+        match dialog::actions(ui, s.t("取消", "Cancel"), save) {
             Some(false) => true,
             Some(true) => match form.validate(s) {
                 Ok(host) => {
@@ -654,38 +643,30 @@ pub(super) fn remove(ctx: &Context, app: &mut App, id: u64) -> bool {
     let Some(host) = s.hosts.iter().find(|h| h.id == id && id != 0) else {
         return true;
     };
-    let mut confirmed = false;
-    let done = modal(
+    let title = if s.zh() {
+        format!("移除主机「{}」？", host.name)
+    } else {
+        format!("Remove host “{}”?", host.name)
+    };
+    let decision = dialog::confirm(
         ctx,
-        "remove-host",
-        s.t("移除主机？", "Remove host?"),
-        s.t("关闭", "Close"),
+        ("remove-host", id),
+        Size::Standard,
+        &title,
+        s.t("取消", "Cancel"),
+        Button::danger(s.t("移除主机", "Remove host")).icon("trash"),
         |ui| {
-            let message = if s.zh() {
-                format!(
-                    "同时从本机移除“{}”的目录、会话、草稿和相关待处理消息。",
-                    host.name
-                )
-            } else {
-                format!(
-                    "This removes local folders, sessions, drafts and related pending messages for {}.",
-                    host.name
-                )
-            };
-            ui.label(
-                egui::RichText::new(message)
-                    .size(14.)
-                    .color(palette(ctx).muted),
+            let impact = s.t(
+                "将从本机移除这台主机的目录、会话、草稿和相关待处理消息。",
+                "This removes the local folders, sessions, drafts and pending messages for this host.",
             );
-            let selected = actions(ui, s.t("取消", "Cancel"), s.t("移除", "Remove"));
-            confirmed = selected == Some(true);
-            selected.is_some()
+            dialog::paragraph(ui, impact, palette(ctx).ink);
         },
     );
-    if confirmed {
+    if decision == Some(true) {
         app.remove_host(id);
     }
-    done
+    decision.is_some()
 }
 
 #[cfg(test)]

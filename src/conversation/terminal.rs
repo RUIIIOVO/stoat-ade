@@ -1,6 +1,7 @@
 //! The attached Herdr terminal owns interrogation replies, process lifetime,
 //! paste mode and input. This screen holds only local presentation state.
 use crate::app::App;
+use crate::dialog::{self, Button, Size};
 use crate::settings::{self, Cursor, Settings};
 use crate::visual::{Palette, palette};
 use egui::{
@@ -207,7 +208,7 @@ impl Terminal {
         let cols = (body.width() / cell_size.x).floor().clamp(1., 1000.) as u16;
         let rows = (body.height() / cell_size.y).floor().clamp(1., 500.) as u16;
         // Reflow the CLI once at the final width, not once per animation frame.
-        if !app.workspace_ui.rail_moving() {
+        if !app.workspace_ui.layout_moving() {
             self.resize(app, id, cols, rows);
         }
         let (rows, cols) = self.parser.screen().size();
@@ -328,31 +329,46 @@ impl Terminal {
         }
         if let Some(paste) = &self.pending_paste {
             let s = &app.state.settings;
-            let result = egui::Modal::new(Id::new(("paste-confirm", id))).show(ui.ctx(), |ui| {
-                ui.set_width(380.);
-                ui.heading(s.t("粘贴到终端？", "Paste into terminal?"));
-                ui.label(s.t(
-                    "终端可能会立即执行多行命令。",
-                    "The terminal may execute these lines immediately.",
-                ));
-                let preview = String::from_utf8_lossy(paste);
-                egui::ScrollArea::vertical()
-                    .max_height(140.)
-                    .show(ui, |ui| {
-                        ui.monospace(preview.replace('\r', "\n"));
+            let preview = String::from_utf8_lossy(paste)
+                .replace("\r\n", "\n")
+                .replace('\r', "\n");
+            let count = preview.lines().count();
+            let title = if count > 1 {
+                if s.zh() {
+                    format!("将 {count} 行内容粘贴到终端？")
+                } else {
+                    format!("Paste {count} lines into the terminal?")
+                }
+            } else {
+                s.t("粘贴到终端？", "Paste into terminal?").to_owned()
+            };
+            let decision = dialog::confirm(
+                ui.ctx(),
+                ("paste-confirm", id),
+                Size::Wide,
+                &title,
+                s.t("取消", "Cancel"),
+                Button::primary(s.t("粘贴", "Paste"))
+                    .icon("clipboard")
+                    .guarded(),
+                |ui| {
+                    dialog::paragraph(
+                        ui,
+                        s.t(
+                            "终端可能会立即执行多行命令。",
+                            "The terminal may execute these lines immediately.",
+                        ),
+                        palette(ui.ctx()).ink,
+                    );
+                    dialog::preview(ui, |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(&preview).monospace()).wrap());
                     });
-                ui.horizontal(|ui| {
-                    if ui.button(s.t("取消", "Cancel")).clicked() {
-                        ui.close();
-                    }
-                    ui.button(s.t("粘贴", "Paste")).clicked()
-                })
-                .inner
-            });
-            if result.inner {
+                },
+            );
+            if decision == Some(true) {
                 bytes.extend_from_slice(paste);
             }
-            if result.inner || result.should_close() {
+            if decision.is_some() {
                 self.pending_paste = None;
                 app.focus = Some(id);
             }

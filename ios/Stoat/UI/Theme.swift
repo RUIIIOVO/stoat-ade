@@ -1,11 +1,10 @@
 import SwiftUI
 
-/// These values mirror design/tokens.css. The dynamic color provider also
-/// resolves correctly inside UIKit views and sheets presented by SwiftUI.
+/// Resolve the shared theme inside UIKit views and SwiftUI sheets.
 enum Ink {
-    static func color(_ light: Int, _ dark: Int) -> Color {
+    static func color(_ pair: (light: Int, dark: Int)) -> Color {
         Color(UIColor { traits in
-            let rgb = traits.userInterfaceStyle == .dark ? dark : light
+            let rgb = traits.userInterfaceStyle == .dark ? pair.dark : pair.light
             return UIColor(
                 red: CGFloat((rgb >> 16) & 255) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
                 blue: CGFloat(rgb & 255) / 255, alpha: 1
@@ -13,21 +12,25 @@ enum Ink {
         })
     }
 
-    static let canvas = color(0xFFFFFF, 0x202226)
-    static let surface = color(0xFFFFFF, 0x2B2E34)
-    static let panel = color(0xF3F4F6, 0x16181B)
-    static let soft = color(0xF7F8FA, 0x26292E)
-    static let text = color(0x202227, 0xE4EAF2)
-    static let muted = color(0x61656E, 0xA6B2C4)
-    static let accent = color(0x246BD2, 0x89BCFF)
-    static let selected = color(0xE7F0FF, 0x203958)
-    static let message = color(0xEFF4FD, 0x233044)
-    static let done = color(0x2879ED, 0x68AAFF)
-    static let waiting = color(0xEEB516, 0xFFD052)
-    static let error = color(0xC44746, 0xFF9490)
-    static let positive = color(0x168065, 0x67CEAC)
-    static let line = muted.opacity(0.14)
-    static let outline = muted.opacity(0.24)
+    static let canvas = color(ThemeColors.canvas)
+    static let surface = color(ThemeColors.surface)
+    static let panel = color(ThemeColors.panel)
+    static let soft = color(ThemeColors.soft)
+    static let text = color(ThemeColors.ink)
+    static let muted = color(ThemeColors.muted)
+    static let primary = color(ThemeColors.primary)
+    static let onPrimary = color(ThemeColors.onPrimary)
+    static let primaryPressed = color(ThemeColors.primaryPressed)
+    static let accent = color(ThemeColors.accent)
+    static let selected = color(ThemeColors.selected)
+    static let message = color(ThemeColors.message)
+    static let done = color(ThemeColors.statusDone)
+    static let waiting = color(ThemeColors.statusWaiting)
+    static let error = color(ThemeColors.negative)
+    static let positive = color(ThemeColors.positive)
+    static let claude = color(ThemeColors.claude)
+    static let line = muted.opacity(ThemeColors.lineOpacity)
+    static let outline = muted.opacity(ThemeColors.outlineOpacity)
 }
 
 extension MobilePreferences {
@@ -176,9 +179,9 @@ struct PrimaryButton: ButtonStyle {
             .stoatFont(large ? 16 : 14, .medium)
             .padding(.horizontal, Spacing.gutter).padding(.vertical, Spacing.controlGap)
             .frame(maxWidth: large ? .infinity : nil, minHeight: large ? Spacing.menuRow : Spacing.hit)
-            .foregroundStyle(Ink.canvas)
-            .background(Ink.accent, in: .rect(cornerRadius: large ? 12 : 8))
-            .opacity(enabled ? (configuration.isPressed ? 0.8 : 1) : 0.5)
+            .foregroundStyle(Ink.onPrimary)
+            .background(configuration.isPressed ? Ink.primaryPressed : Ink.primary, in: .rect(cornerRadius: large ? 12 : 8))
+            .opacity(enabled ? 1 : 0.5)
     }
 }
 
@@ -217,7 +220,7 @@ struct AgentMark: View {
 
     var body: some View {
         let glyph = ["codex", "claude", "pi", "terminal"].contains(kind) ? kind : "bot"
-        let color = selected ? (kind == "claude" ? Ink.color(0xD97757, 0xD97757) : Ink.accent) : Ink.muted
+        let color = selected ? (kind == "claude" ? Ink.claude : Ink.accent) : Ink.muted
         StoatIcon(selected && kind == "pi" ? "pi-active" : glyph, size: size)
             .foregroundStyle(color)
             .accessibilityHidden(true)

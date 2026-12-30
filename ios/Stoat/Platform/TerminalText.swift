@@ -36,9 +36,9 @@ struct TerminalText: UIViewRepresentable {
 
     func styled(dark: Bool) -> NSAttributedString {
         let font = Self.font(prefs)
-        let ink = Self.color(dark ? 0xE4EAF2 : 0x202227, default: .label)
-        let canvas = Self.color(dark ? 0x202226 : 0xFFFFFF, default: .systemBackground)
-        let accent = Self.color(dark ? 0x89BCFF : 0x246BD2, default: .systemBlue)
+        let ink = Self.color(dark ? ThemeColors.ink.dark : ThemeColors.ink.light, default: .label)
+        let canvas = Self.color(dark ? ThemeColors.canvas.dark : ThemeColors.canvas.light, default: .systemBackground)
+        let accent = Self.color(dark ? ThemeColors.accent.dark : ThemeColors.accent.light, default: .systemBlue)
         let paragraph = NSMutableParagraphStyle()
         paragraph.minimumLineHeight = Self.height(prefs)
         paragraph.maximumLineHeight = Self.height(prefs)

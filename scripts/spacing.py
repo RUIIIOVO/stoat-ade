@@ -1,4 +1,4 @@
-"""Generate native spacing constants from the design system's CSS tokens."""
+"""Generate native spacing and color constants from the design system's CSS tokens."""
 from pathlib import Path
 import re
 
@@ -56,17 +56,17 @@ mobile = desktop | values(PHONE.split("@media", 1)[0])
 rust = HEADER
 swift = HEADER + "import CoreGraphics\n\nenum Spacing {\n"
 kotlin = HEADER + "package dev.stoat.mobile\n\nimport androidx.compose.ui.unit.dp\n\ninternal object Spacing {\n"
-desktop_tokens = """grid-unit window-inset window-controls-width pane-gap pane-radius pane-min-width pane-min-height
+desktop_tokens = """grid-unit list-row-gap scroll-handle scroll-gap window-inset window-controls-width pane-gap pane-radius pane-min-width pane-min-height
 title-inset title-hit title-action-gap title-cluster-gap title-label-inset title-stack-height
 title-icon title-trailing rail rail-compact rail-narrow drawer-width rail-brand-size
 rail-shortcut-row rail-shortcut-gap rail-row-gap rail-divider-gap rail-project-gap rail-host-gap rail-footer-row
 radius radius-panel radius-dialog menu-radius option-inset compact-gutter overlay-gap
-dialog-width dialog-header dialog-action-gap settings-header
+dialog-width dialog-compact dialog-wide notice-width dialog-header dialog-field dialog-action dialog-icon dialog-action-gap settings-header
 picker-width picker-height picker-filter-width picker-key-height picker-indent picker-section-gap
 choice-width choice-inset choice-row choice-radius project-row project-compact-row project-row-gap
 project-radius choice-key-width choice-key-height choice-status-height session-menu-width
 session-menu-min session-menu-radius session-menu-icon session-menu-divider
-session-dialog-width session-dialog-radius thread-width thread-edge-gap welcome-icon message-icon message-action
+thread-width thread-edge-gap welcome-icon message-icon message-action
 message-time-width message-meta-gap code-inset list-indent bubble-radius recipient-height""".split()
 
 # The first icon column, top controls and footer share the same center inset.
@@ -89,3 +89,53 @@ pub fn ceil_to_grid(value: f32) -> f32 {
 write("src/spacing.rs", rust)
 write("ios/Stoat/UI/Spacing.swift", swift + "}\n")
 write("android/app/src/main/java/dev/stoat/mobile/Spacing.kt", kotlin + "}\n")
+
+
+# Only the named theme roles are exported. Resolve the dark overrides before
+# evaluating aliases so a change to --primary reaches every derived color.
+def rgb(table, key, parents=()):
+    if key in parents:
+        raise ValueError(f"circular color reference: {' -> '.join((*parents, key))}")
+    value = table[key]
+
+    def operand(token):
+        if re.fullmatch(r"#[0-9a-fA-F]{6}", token):
+            return bytes.fromhex(token[1:])
+        ref = re.fullmatch(r"var\(--([\w-]+)\)", token)
+        if ref:
+            return rgb(table, ref[1], (*parents, key))
+        raise ValueError(f"unsupported color for {key}: {token}")
+
+    mix = re.fullmatch(r"color-mix\(in srgb, (\S+) (\d+)%, (\S+)\)", value)
+    if not mix:
+        return operand(value)
+    a, b, weight = operand(mix[1]), operand(mix[3]), int(mix[2])
+    return bytes((x * weight + y * (100 - weight) + 50) // 100 for x, y in zip(a, b))
+
+
+dark = desktop | values(BASE.split(":root[data-theme=dark]", 1)[1].split("}", 1)[0])
+roles = """canvas surface panel soft ink muted subtle primary on-primary primary-hover
+primary-pressed accent focus selected message positive negative danger danger-hover on-danger
+status-done status-error status-waiting claude""".split()
+colors = HEADER
+ios = HEADER + "enum ThemeColors {\n"
+android = HEADER + "package dev.stoat.mobile\n\nimport androidx.compose.ui.graphics.Color\n\n"
+android += "internal class Palette(val dark: Boolean) {\n    private fun shade(light: Long, night: Long) = Color(if (dark) night else light)\n\n"
+for role in roles:
+    light, night = [rgb(table, role).hex().upper() for table in (desktop, dark)]
+    name = role.replace("-", "_").upper()
+    colors += f"pub const {name}: [u32; 2] = [0x{light}, 0x{night}];\n"
+    ios += f"    static let {camel(role)} = (light: 0x{light}, dark: 0x{night})\n"
+    android_name = {"negative": "error", "status-waiting": "waiting"}.get(role, camel(role))
+    android += f"    val {android_name} = shade(0xFF{light}, 0xFF{night})\n"
+for name in ["line", "outline", "hover"]:
+    alpha = re.fullmatch(r"color-mix\(in srgb, var\(--muted\) (\d+)%, transparent\)", desktop[name])
+    if not alpha:
+        raise ValueError(f"unsupported opacity: {name}")
+    amount = int(alpha[1]) / 100
+    colors += f"pub const {name.upper()}_ALPHA: f32 = {amount};\n"
+    ios += f"    static let {name}Opacity = {amount}\n"
+    android += f"    val {name} = muted.copy(alpha = {amount}f)\n"
+write("src/visual/colors.rs", colors)
+write("ios/Stoat/UI/ThemeColors.swift", ios + "}\n")
+write("android/app/src/main/java/dev/stoat/mobile/Palette.kt", android + "}\n")

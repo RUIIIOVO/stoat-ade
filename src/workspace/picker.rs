@@ -363,7 +363,7 @@ impl Picker {
         }
         let p = ui.painter();
         p.rect_filled(
-            area,
+            crate::visual::list_highlight(area),
             sp::RADIUS,
             c.selected.gamma_multiply(crate::visual::fade(
                 ui.ctx(),
@@ -476,14 +476,9 @@ impl Picker {
         let size = preferred.min(available.size());
         let w = size.x;
         let h = (size.y - chrome).max(sp::MENU_ROW);
-        let modal = egui::Modal::new(Id::new("workspace-picker"))
-            .frame(
-                crate::visual::popup_frame(&ctx.style(), sp::MENU_INSET)
-                    .corner_radius(sp::MENU_RADIUS)
-                    .fill(c.surface),
-            )
-            .backdrop_color(Color32::from_black_alpha(48))
-            .show(ctx, |ui| {
+        let modal = crate::dialog::overlay(ctx, Id::new("workspace-picker"), sp::MENU_INSET).show(
+            ctx,
+            |ui| {
                 ui.set_width(w - 2. * sp::MENU_INSET);
                 ui.set_height(sp::BAR + h + sp::ROW);
                 ui.spacing_mut().item_spacing.y = 0.;
@@ -672,7 +667,8 @@ impl Picker {
                     c,
                     self.query.is_empty() && self.tab.is_none(),
                 );
-            });
+            },
+        );
         if cancel || modal.should_close() {
             app.focus = app.state.auto_focus_target();
             return true;
@@ -708,7 +704,7 @@ impl Picker {
                     && let Some(layout) = app.layout()
                 {
                     app.workspace_ui.resize = divider(&layout, id);
-                    app.notice(tr(
+                    app.info(tr(
                         app,
                         "方向键调整，回车平分，Esc 完成",
                         "Arrow keys to resize, Enter to equalize, Esc to finish",

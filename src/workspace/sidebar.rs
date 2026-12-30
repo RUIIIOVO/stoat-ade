@@ -278,7 +278,7 @@ fn shortcut(ui: &Ui, area: Rect, (glyph, action, name): (&str, &str, &str), c: &
     }
     let slot = area.shrink2(vec2(sp::ROW_INSET, 0.));
     let color = if action == "settings" { c.muted } else { c.ink };
-    navigation_label(p, slot, glyph, name, color, c);
+    navigation_label(p, slot, glyph, name, color, c.muted);
     response.clicked()
 }
 
@@ -475,7 +475,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, area: Rect, c: &Palette) {
                     );
                 }
             }
-            if egui::DragAndDrop::has_payload_of_type::<dock::Session>(ui.ctx())
+            if dock::sidebar_source(ui.ctx()).is_some()
                 && let Some(pos) = ui.input(|i| i.pointer.latest_pos())
                 && list.contains(pos)
             {
@@ -610,6 +610,11 @@ fn entry(
         area.right() - sp::ROW_INSET
     };
     let label_area = rect(x, area.top(), text_right - x, ROW);
+    let active = if matches!(row, Row::Session(_)) {
+        crate::visual::fade(ui.ctx(), ui.id().with("selected-text"), selected)
+    } else {
+        0.
+    };
     if let Row::More(space, _) = row {
         crate::visual::chevron(
             p,
@@ -638,7 +643,7 @@ fn entry(
             } else {
                 18.
             },
-            c.muted,
+            c.muted.lerp_to_gamma(c.accent, active),
         );
     }
     let (_, clipped) = draw_label(
@@ -647,7 +652,6 @@ fn entry(
         &name,
         size,
         if matches!(row, Row::Session(_)) {
-            let active = crate::visual::fade(ui.ctx(), ui.id().with("selected-text"), selected);
             c.muted.lerp_to_gamma(c.ink, active)
         } else if size == 13. || indent {
             c.muted
@@ -664,20 +668,13 @@ fn entry(
     let response = if let Row::Session(id) = row
         && !app.launching.contains(&id)
     {
-        let response = ui
-            .interact(
-                title,
-                ui.make_persistent_id(("nav", row)),
-                Sense::click_and_drag(),
-            )
-            .on_hover_cursor(CursorIcon::Grab);
-        if response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()) {
-            app.workspace_ui.session_pointer = true;
-        }
-        if response.drag_started_by(egui::PointerButton::Primary) {
-            response.dnd_set_drag_payload(dock::Session(id));
-        }
-        response
+        dock::drag_source(
+            ui,
+            &mut app.workspace_ui,
+            title,
+            ("nav", row),
+            dock::Session::Sidebar(id),
+        )
     } else {
         hit(ui, title, ("nav", row))
     };
@@ -797,7 +794,7 @@ fn entry(
 }
 
 fn drop_entry(ui: &Ui, app: &mut App, row: Row, area: Rect, c: &Palette) {
-    let Some(source) = egui::DragAndDrop::payload::<dock::Session>(ui.ctx()).map(|p| p.0) else {
+    let Some(source) = dock::sidebar_source(ui.ctx()) else {
         return;
     };
     if !ui.is_enabled()

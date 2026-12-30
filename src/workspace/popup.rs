@@ -1,4 +1,5 @@
 use super::*;
+use crate::dialog::{self, Button, Size};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Target {
@@ -164,37 +165,6 @@ pub(super) fn rename(app: &mut App, target: Target) {
             first: true,
         });
     }
-}
-
-pub(super) fn button(
-    ui: &mut Ui,
-    area: Rect,
-    id: &str,
-    title: &str,
-    primary: bool,
-    c: &Palette,
-) -> bool {
-    let r = hit(ui, area, id);
-    describe(ui, &r, title);
-    let p = ui.painter();
-    p.rect_filled(area, 8, if primary { c.accent } else { c.panel });
-    p.rect_filled(area, 8, crate::visual::tint(&r, c.hover));
-    if r.has_focus() {
-        p.rect_stroke(
-            area.expand(2.),
-            9,
-            Stroke::new(1.0_f32, c.accent),
-            StrokeKind::Outside,
-        );
-    }
-    p.text(
-        area.center(),
-        Align2::CENTER_CENTER,
-        title,
-        FontId::proportional(14.),
-        if primary { c.canvas } else { c.ink },
-    );
-    r.clicked()
 }
 
 #[derive(Clone, Copy)]
@@ -505,8 +475,8 @@ impl Menu {
                         c.hover
                     };
                     p.rect_filled(
-                        row,
-                        8,
+                        crate::visual::list_highlight(row),
+                        sp::RADIUS,
                         tint.gamma_multiply(crate::visual::fade(ctx, response.id, highlighted)),
                     );
                     let center =
@@ -552,7 +522,7 @@ impl Menu {
                 .pane_rects
                 .iter()
                 .any(|(pane, _)| *pane == id)
-            && let Some((plan, pane)) = app.state.split_preview(id, axis)
+            && let Some((plan, pane)) = app.state.split_preview(id, axis, false)
             && let Some(area) = dock::slot(app, &plan, pane, bounds, rail)
         {
             let p = ctx.layer_painter(egui::LayerId::background());
@@ -626,41 +596,44 @@ impl Menu {
     }
 }
 
-fn editor(ui: &mut Ui, text: &mut String, first: &mut bool, hint: &str, width: f32) -> bool {
-    let area = ui.allocate_space(vec2(width, sp::FORM_HEIGHT)).1;
-    let result = crate::settings::edit_field(
-        ui,
-        area,
-        egui::TextEdit::singleline(text).hint_text(hint),
-        false,
-    );
+fn editor(
+    ui: &mut Ui,
+    text: &mut String,
+    first: &mut bool,
+    hint: &str,
+    browse: Option<&str>,
+) -> bool {
+    let (result, pick) =
+        dialog::input(ui, egui::TextEdit::singleline(text).hint_text(hint), browse);
+    if pick {
+        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+            *text = dir.to_string_lossy().into_owned();
+        }
+        result.request_focus();
+    }
     if *first {
         result.request_focus();
         *first = false;
     }
-    result.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+    !pick && result.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
 }
 
 impl Dialog {
-    fn form(&mut self, ui: &mut Ui, app: &mut App, c: &Palette, inline: bool) -> bool {
+    fn form(&mut self, ui: &mut Ui, app: &App, inline: bool) -> bool {
         let first = match self {
             Dialog::Open { first, .. } | Dialog::Rename { first, .. } => *first,
         };
         if ui.is_enabled() {
             guard_ime(ui.ctx(), Id::new("workspace-dialog-ime"), first);
         }
-        let width = if inline {
-            ui.available_width()
-        } else {
-            sp::DIALOG_WIDTH
-        };
-        ui.set_width(width);
-        ui.spacing_mut().item_spacing = vec2(sp::CONTROL_GAP, 0.);
-        let mut submit = false;
-        let ready = match self {
+        let (submit, ready, action) = match self {
             Dialog::Rename { value, first, .. } => {
-                submit = editor(ui, value, first, tr(app, "名称", "Name"), width);
-                !value.trim().is_empty()
+                let enter = editor(ui, value, first, tr(app, "名称", "Name"), None);
+                (
+                    enter,
+                    !value.trim().is_empty(),
+                    Button::primary(tr(app, "保存", "Save")),
+                )
             }
             Dialog::Open {
                 host, path, first, ..
@@ -669,9 +642,10 @@ impl Dialog {
                     *path = inherited_path(app, *host);
                 }
                 if app.state.settings.hosts.len() > 1 {
-                    ui.label(tr(app, "主机", "Host"));
-                    ui.add_space(sp::CONTROL_GAP);
-                    let area = ui.allocate_space(vec2(width, sp::FORM_HEIGHT)).1;
+                    dialog::label(ui, tr(app, "主机", "Host"));
+                    let area = ui
+                        .allocate_space(vec2(ui.available_width(), sp::DIALOG_FIELD))
+                        .1;
                     let settings = &app.state.settings;
                     let hosts: Vec<_> = settings
                         .hosts
@@ -683,112 +657,54 @@ impl Dialog {
                     if old != *host {
                         *path = inherited_path(app, *host);
                     }
-                    ui.add_space(sp::FIELD_GAP);
+                    ui.add_space(sp::BLOCK_GAP);
                 }
-                ui.label(tr(app, "工作目录", "Directory"));
-                ui.add_space(sp::CONTROL_GAP);
-                ui.horizontal(|ui| {
-                    let local = *host == 0;
-                    submit = editor(
-                        ui,
-                        path,
-                        first,
-                        "~",
-                        width - if local { 72. + sp::CONTROL_GAP } else { 0. },
-                    );
-                    if local {
-                        let browse = ui.allocate_space(vec2(72., sp::FORM_HEIGHT)).1;
-                        if button(
-                            ui,
-                            browse,
-                            "browse-dir",
-                            tr(app, "选择", "Browse"),
-                            false,
-                            c,
-                        ) && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                        {
-                            *path = dir.to_string_lossy().into_owned();
-                        }
-                    }
-                });
-                !path.trim().is_empty()
+                dialog::label(ui, tr(app, "工作目录", "Directory"));
+                let browse = (*host == 0).then(|| tr(app, "浏览…", "Browse…"));
+                let enter = editor(ui, path, first, "~", browse);
+                (
+                    enter,
+                    !path.trim().is_empty(),
+                    Button::primary(tr(app, "添加项目", "Add project")).icon("plus"),
+                )
             }
         };
-        ui.add_space(sp::DIALOG_ACTION_GAP);
-        let title = if matches!(self, Dialog::Rename { .. }) {
-            tr(app, "保存", "Save")
+        let action = action.enabled(ready);
+        let clicked = if inline {
+            ui.add_space(sp::DIALOG_ACTION_GAP);
+            let rect = ui
+                .allocate_space(vec2(ui.available_width(), sp::DIALOG_FIELD))
+                .1;
+            action.at(ui, rect, "submit-workspace").clicked()
         } else {
-            tr(app, "添加项目", "Add project")
+            match dialog::actions(ui, tr(app, "取消", "Cancel"), action) {
+                Some(false) => {
+                    ui.close();
+                    return false;
+                }
+                Some(true) => true,
+                None => false,
+            }
         };
-        let size = if inline {
-            vec2(width, sp::FORM_HEIGHT)
-        } else {
-            vec2(104., sp::FORM_HEIGHT)
-        };
-        let primary = |ui: &mut Ui| {
-            let area = ui.allocate_space(size).1;
-            button(ui, area, "submit-workspace", title, true, c)
-        };
-        if inline {
-            submit |= ui.add_enabled_ui(ready, primary).inner;
-        } else {
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    submit |= ui.add_enabled_ui(ready, primary).inner;
-                    let area = ui.allocate_space(size).1;
-                    if button(
-                        ui,
-                        area,
-                        "cancel-workspace",
-                        tr(app, "取消", "Cancel"),
-                        false,
-                        c,
-                    ) {
-                        ui.close();
-                    }
-                });
-            });
-        }
-        submit && ready
+        ready && (submit || clicked)
     }
 
-    fn show(&mut self, ctx: &Context, app: &mut App, c: &Palette) -> bool {
-        let modal = egui::Modal::new(Id::new("workspace-dialog"))
-            .backdrop_color(Color32::from_black_alpha(48))
-            .frame(
-                crate::visual::popup_frame(&ctx.style(), sp::DIALOG_INSET)
-                    .corner_radius(sp::RADIUS_DIALOG)
-                    .fill(c.surface),
-            )
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.;
-                let title = if matches!(self, Dialog::Rename { .. }) {
-                    tr(app, "重命名", "Rename")
-                } else {
-                    tr(app, "添加项目", "Add project")
-                };
-                let (header, _) = ui
-                    .allocate_exact_size(vec2(sp::DIALOG_WIDTH, sp::DIALOG_HEADER), Sense::hover());
-                label(ui.painter(), header, title, 16., c.ink);
-                let close = Rect::from_center_size(
-                    header.right_center() - vec2(sp::DIALOG_HEADER / 2., 0.),
-                    egui::Vec2::splat(sp::HIT),
-                );
-                if tool(ui, close, "x", tr(app, "关闭", "Close"), 16., c).clicked() {
-                    ui.close();
-                }
-                ui.add_space(sp::FIELD_GAP);
-                self.form(ui, app, c, false)
-            });
+    fn show(&mut self, ctx: &Context, app: &mut App) -> bool {
+        let (size, heading) = match self {
+            Dialog::Rename { id, .. } if app.state.spaces.iter().any(|s| s.id == *id) => {
+                (Size::Compact, tr(app, "重命名项目", "Rename project"))
+            }
+            Dialog::Rename { .. } => (Size::Compact, tr(app, "重命名会话", "Rename session")),
+            Dialog::Open { .. } => (Size::Standard, tr(app, "添加项目", "Add project")),
+        };
+        let modal = dialog::show(ctx, "workspace-dialog", size, heading, |ui| {
+            self.form(ui, app, false)
+        });
         if modal.should_close() {
             app.focus = app.state.auto_focus_target();
             return true;
         }
-        let submit = modal.inner;
-        if !submit {
-            return false;
-        }
-        self.apply(app)
+        modal.inner && self.apply(app)
     }
 
     fn apply(&self, app: &mut App) -> bool {
@@ -804,7 +720,9 @@ impl Dialog {
                 if !app.add_project(*host, path.trim().to_owned(), selector) {
                     return false;
                 }
-                app.workspace_ui.folder_cursor = None;
+                if let Some(id) = selector {
+                    app.workspace_ui.folder_cursors.remove(&id);
+                }
                 if let AfterAdd::Chat(kind) = *after {
                     app.new_chat(None, kind, None);
                 }
@@ -829,8 +747,16 @@ pub(super) fn welcome(ui: &mut Ui, app: &mut App, stage: Rect, c: &Palette) {
         form = app.workspace_ui.dialog.take().unwrap();
     }
     let multi = app.state.settings.hosts.len() > 1;
-    let width = sp::DIALOG_WIDTH.min(stage.width() - 2. * sp::GUTTER);
-    let height = if multi { 332. } else { 244. };
+    let width = Size::Standard
+        .content_width(ui.ctx())
+        .min(stage.width() - 2. * sp::GUTTER);
+    let field = 20. + sp::CONTROL_GAP + sp::DIALOG_FIELD;
+    let height = 76.
+        + sp::FIELD_GAP
+        + field
+        + sp::DIALOG_ACTION_GAP
+        + sp::DIALOG_FIELD
+        + if multi { field + sp::BLOCK_GAP } else { 0. };
     let mut area = Rect::from_center_size(stage.center(), vec2(width, height));
     area.min.y = area.top().max(stage.top() + BAR);
     area.max.y = stage.bottom() - sp::GUTTER;
@@ -862,7 +788,7 @@ pub(super) fn welcome(ui: &mut Ui, app: &mut App, stage: Rect, c: &Palette) {
                 c.ink,
             );
             ui.add_space(sp::FIELD_GAP);
-            if form.form(ui, app, c, true) {
+            if form.form(ui, app, true) {
                 form.apply(app);
             }
         });
@@ -875,7 +801,7 @@ pub(super) fn show(ui: &Ui, app: &mut App, bounds: Rect, rail: f32, c: &Palette)
             app.workspace_ui.menu = Some(menu);
         }
     } else if let Some(mut dialog) = app.workspace_ui.dialog.take()
-        && !dialog.show(ui.ctx(), app, c)
+        && !dialog.show(ui.ctx(), app)
     {
         app.workspace_ui.dialog = Some(dialog);
     }

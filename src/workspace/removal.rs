@@ -1,5 +1,6 @@
 //! Confirm removal once, including the impact on tasks and unsent input.
 use super::*;
+use crate::dialog::{self, Button, Size};
 
 pub(super) struct Pending {
     id: u64,
@@ -21,6 +22,7 @@ struct Prompt {
     title: String,
     detail: String,
     confirm: &'static str,
+    note: Option<&'static str>,
 }
 
 fn prompt(app: &App, id: u64) -> Option<Prompt> {
@@ -49,6 +51,7 @@ fn prompt(app: &App, id: u64) -> Option<Prompt> {
             .into(),
             detail: detail.into(),
             confirm,
+            note: None,
         });
     }
     if let Some(pane) = app.state.panes.get(&id) {
@@ -81,6 +84,7 @@ fn prompt(app: &App, id: u64) -> Option<Prompt> {
             title,
             detail: detail.into(),
             confirm,
+            note: None,
         });
     }
     let project = app.state.projects().find(|s| s.id == id)?;
@@ -130,115 +134,51 @@ fn prompt(app: &App, id: u64) -> Option<Prompt> {
         detail.push_str(tr(
             app,
             "该项目将从侧边栏移除。",
-            "This removes the project from the sidebar. ",
+            "This removes the project from the sidebar.",
         ));
     }
-    detail.push_str(tr(
-        app,
-        "项目文件不会被删除。",
-        "Project files will not be deleted.",
-    ));
     Some(Prompt {
         title,
         detail,
         confirm: tr(app, "移除项目", "Remove project"),
+        note: Some(tr(app, "项目文件会保留。", "Project files will be kept.")),
     })
 }
 
-pub(super) fn show(ctx: &Context, app: &mut App, c: &Palette) {
+pub(super) fn show(ctx: &Context, app: &mut App) {
     let Some(mut pending) = app.workspace_ui.removal.take() else {
         return;
     };
     if pending.stopping {
-        egui::Modal::new(Id::new("stopping-sessions"))
-            .frame(
-                crate::visual::popup_frame(&ctx.style(), sp::DIALOG_INSET)
-                    .fill(c.surface)
-                    .corner_radius(sp::SESSION_DIALOG_RADIUS),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(tr(app, "正在结束会话…", "Ending sessions…"));
-                });
-            });
+        dialog::progress(
+            ctx,
+            "stopping-sessions",
+            tr(app, "正在结束会话…", "Ending sessions…"),
+        );
         app.workspace_ui.removal = Some(pending);
         return;
     }
     let Some(prompt) = prompt(app, pending.id) else {
         return;
     };
-    let frame = crate::visual::popup_frame(&ctx.style(), sp::DIALOG_INSET)
-        .corner_radius(sp::SESSION_DIALOG_RADIUS)
-        .fill(c.surface);
-    let modal = egui::Modal::new(Id::new(("remove-entry", pending.id)))
-        .frame(frame)
-        .backdrop_color(Color32::from_black_alpha(64))
-        .show(ctx, |ui| {
-            ui.set_width(sp::SESSION_DIALOG_WIDTH);
-            ui.spacing_mut().item_spacing.y = 0.;
-            ScrollArea::vertical()
-                .max_height(
-                    ctx.content_rect().height()
-                        - 2. * sp::DIALOG_INSET
-                        - sp::DIALOG_ACTION_GAP
-                        - sp::FORM_HEIGHT
-                        - 2. * sp::GUTTER,
-                )
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(prompt.title)
-                                .font(FontId::new(18., egui::FontFamily::Name("Strong".into())))
-                                .color(c.ink),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(sp::CONTROL_GAP);
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(prompt.detail).size(14.).color(c.muted),
-                        )
-                        .wrap(),
-                    );
-                });
-            ui.add_space(sp::DIALOG_ACTION_GAP);
-            let footer = ui
-                .allocate_space(vec2(ui.available_width(), sp::FORM_HEIGHT))
-                .1;
-            let width = if app.state.settings.zh() { 96. } else { 144. };
-            let confirm = rect(footer.right() - width, footer.top(), width, footer.height());
-            let cancel = rect(
-                confirm.left() - sp::CONTROL_GAP - 80.,
-                footer.top(),
-                80.,
-                footer.height(),
-            );
-            if pending.first {
-                let cancel_id = ui.make_persistent_id("cancel-removal");
-                ui.memory_mut(|m| m.request_focus(cancel_id));
+    let decision = dialog::confirm(
+        ctx,
+        ("remove-entry", pending.id),
+        Size::Standard,
+        &prompt.title,
+        tr(app, "取消", "Cancel"),
+        Button::danger(prompt.confirm).icon("trash"),
+        |ui| {
+            dialog::paragraph(ui, prompt.detail.trim(), palette(ctx).ink);
+            if let Some(note) = prompt.note {
+                ui.add_space(sp::CONTROL_GAP);
+                dialog::detail(ui, note);
             }
-            if popup::button(
-                ui,
-                cancel,
-                "cancel-removal",
-                tr(app, "取消", "Cancel"),
-                false,
-                c,
-            ) {
-                return Some(false);
-            }
-            if popup::button(ui, confirm, "confirm-removal", prompt.confirm, true, c)
-                && !pending.first
-            {
-                return Some(true);
-            }
-            None
-        });
-    if modal.should_close() || modal.inner == Some(false) {
+        },
+    );
+    if decision == Some(false) {
         app.focus = app.state.auto_focus_target();
-    } else if modal.inner == Some(true) {
+    } else if decision == Some(true) && !pending.first {
         if app.remove_confirmed(pending.id) {
             pending.stopping = true;
             app.workspace_ui.removal = Some(pending);

@@ -1,4 +1,5 @@
 use super::{Dialog, Settings, SettingsUi, controls::*};
+use crate::dialog::{self, Button, Size};
 use crate::spacing as sp;
 use crate::{app::App, visual::palette};
 use egui::{Align2, Context, Event, Key, Modifiers, Rect, Ui, vec2};
@@ -673,41 +674,89 @@ pub(super) fn confirm(ctx: &Context, app: &mut App, dialog: &Dialog) -> bool {
     let (title, ok) = if matches!(dialog, Dialog::Reset) {
         (
             s.t("重置全部快捷键？", "Reset all shortcuts?"),
-            s.t("重置", "Reset"),
+            Button::danger(s.t("全部重置", "Reset all")).icon("rotate-ccw"),
         )
     } else {
         (
             s.t("替换快捷键？", "Replace shortcut?"),
-            s.t("替换", "Replace"),
+            Button::primary(s.t("替换", "Replace")).guarded(),
         )
     };
-    modal(ctx, "confirm-binding", title, s.t("关闭", "Close"), |ui| {
-        if let Dialog::Replace(Change { previous, key, .. }) = dialog {
-            let msg = if s.zh() {
-                format!("“{}”已分配给“{}”。", key.label(), previous.zh)
-            } else {
-                format!("{} is assigned to {}.", key.label(), previous.en)
-            };
-            ui.label(egui::RichText::new(msg).size(14.).color(palette(ctx).muted));
-        }
-        let Some(confirmed) = actions(ui, s.t("取消", "Cancel"), ok) else {
-            return false;
-        };
-        if confirmed {
+    let choice = dialog::confirm(
+        ctx,
+        "confirm-binding",
+        Size::Compact,
+        title,
+        s.t("取消", "Cancel"),
+        ok,
+        |ui| {
+            let p = palette(ctx);
             if let Dialog::Replace(Change {
-                action,
                 previous,
+                action,
                 key,
             }) = dialog
             {
-                s.set_binding(previous, None);
-                s.set_binding(action, Some(*key));
+                let label = key.label();
+                let key_row = row_rect(ui, sp::DIALOG_ACTION);
+                let w = sp::ceil_to_grid(
+                    ui.painter()
+                        .layout_no_wrap(label.clone(), egui::FontId::proportional(14.), p.ink)
+                        .size()
+                        .x,
+                ) + sp::BLOCK_GAP;
+                let keycap = Rect::from_min_size(key_row.min, vec2(w, key_row.height()));
+                ui.painter().rect(
+                    keycap,
+                    sp::RADIUS,
+                    p.soft,
+                    (1., p.outline),
+                    egui::StrokeKind::Inside,
+                );
+                text(
+                    ui,
+                    keycap.center(),
+                    Align2::CENTER_CENTER,
+                    &label,
+                    14.,
+                    p.ink,
+                );
+                ui.add_space(sp::CONTROL_GAP);
+                let msg = if s.zh() {
+                    format!("快捷键将从“{}”改为“{}”。", previous.zh, action.zh)
+                } else {
+                    format!(
+                        "Reassign this shortcut from “{}” to “{}”.",
+                        previous.en, action.en
+                    )
+                };
+                dialog::paragraph(ui, &msg, p.ink);
             } else {
-                s.bindings.clear();
+                dialog::paragraph(
+                    ui,
+                    s.t(
+                        "将清除自定义快捷键，恢复默认设置。",
+                        "All custom shortcuts will be replaced with their defaults.",
+                    ),
+                    p.ink,
+                );
             }
+        },
+    );
+    if choice == Some(true) {
+        if let Dialog::Replace(Change {
+            action,
+            previous,
+            key,
+        }) = dialog
+        {
+            s.set_binding(previous, None);
+            s.set_binding(action, Some(*key));
+        } else {
+            s.bindings.clear();
         }
-        true
-    })
+    }
+    choice.is_some()
 }
 
 impl Settings {

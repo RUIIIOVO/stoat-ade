@@ -292,7 +292,12 @@ impl State {
         });
         id
     }
-    pub fn new_selector(&mut self, project: u64, kind: Kind, split: Option<(u64, Axis)>) -> u64 {
+    pub fn new_selector(
+        &mut self,
+        project: u64,
+        kind: Kind,
+        split: Option<(u64, Axis, bool)>,
+    ) -> u64 {
         let id = self.next_id();
         self.selectors.insert(id, kind);
         self.spaces
@@ -301,8 +306,8 @@ impl State {
             .unwrap()
             .tabs
             .push(Layout::Pane(id));
-        if let Some((target, axis)) = split {
-            self.dock_pane(id, target, axis, false);
+        if let Some((target, axis, before)) = split {
+            self.dock_pane(id, target, axis, before);
         }
         id
     }
@@ -435,11 +440,11 @@ impl State {
     }
 
     /// Simulate the same insertion used by place without consuming persistent IDs.
-    pub fn split_preview(&self, target: u64, axis: Axis) -> Option<(Layout, u64)> {
+    pub fn split_preview(&self, target: u64, axis: Axis, before: bool) -> Option<(Layout, u64)> {
         let pane = self.serial.checked_add(1)?;
         let mut layout = self.layout(target)?.clone();
         layout
-            .split(target, pane, pane.checked_add(1)?, axis)
+            .split_at(target, pane, pane.checked_add(1)?, axis, before)
             .then_some((layout, pane))
     }
 

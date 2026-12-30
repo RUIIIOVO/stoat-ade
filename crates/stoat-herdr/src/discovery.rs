@@ -3,6 +3,11 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::json;
 use std::{collections::BTreeMap, env, path::PathBuf, process::Command};
 
+pub const INVALID_SESSION: &str = "Choose a dedicated Herdr session name";
+pub const INVALID_CORE_PATH: &str = "STOAT_HERDR_BIN must point to a Herdr Core executable";
+pub const CORE_NOT_FOUND: &str =
+    "Herdr Core not found. Install it from https://herdr.dev/core or set STOAT_HERDR_BIN.";
+
 pub(crate) fn bridge(session: &str) -> Result<Command, String> {
     if session.is_empty()
         || session.eq_ignore_ascii_case("default")
@@ -10,12 +15,12 @@ pub(crate) fn bridge(session: &str) -> Result<Command, String> {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
     {
-        return Err("Choose a dedicated Herdr session name".into());
+        return Err(INVALID_SESSION.into());
     }
     let bin = if let Some(path) = env::var_os("STOAT_HERDR_BIN") {
         let path = PathBuf::from(path);
         if !path.is_absolute() || !path.is_file() {
-            return Err("STOAT_HERDR_BIN must point to a Herdr Core executable".into());
+            return Err(INVALID_CORE_PATH.into());
         }
         path
     } else {
@@ -44,8 +49,10 @@ pub(crate) fn bridge(session: &str) -> Result<Command, String> {
             PathBuf::from("/usr/local/bin"),
         ]);
         let name = format!("herdr-core{}", env::consts::EXE_SUFFIX);
-        dirs.iter().map(|p|p.join(&name)).find(|p|p.is_file())
-            .ok_or("Herdr Core not found. Install it from https://herdr.dev/core or set STOAT_HERDR_BIN.")?
+        dirs.iter()
+            .map(|p| p.join(&name))
+            .find(|p| p.is_file())
+            .ok_or(CORE_NOT_FOUND)?
     };
     let mut command = Command::new(bin);
     // Core resolves its own current directory even for discovery commands.

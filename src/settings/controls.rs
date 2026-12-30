@@ -4,22 +4,12 @@ use crate::{
     visual::{agent, icon, palette},
 };
 use egui::{
-    Align2, Color32, Context, FontId, Frame, Id, Modal, Popup, Pos2, Rect, Response, Sense, Stroke,
-    StrokeKind, Ui, WidgetInfo, WidgetType, vec2,
+    Align2, Color32, FontId, Frame, Popup, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui,
+    WidgetInfo, WidgetType, vec2,
 };
 use std::hash::Hash;
 
-// Center the macOS 14 pt glyphs on their ink instead of their line box.
-const OPTICAL_Y: f32 = if cfg!(target_os = "macos") { -1. } else { 0. };
-
-pub(super) fn input_margin() -> egui::Margin {
-    egui::Margin {
-        left: 0,
-        right: 0,
-        top: 0,
-        bottom: (-2. * OPTICAL_Y) as i8,
-    }
-}
+use crate::visual::{OPTICAL_Y, edit_line, field_outline};
 
 pub(super) fn text(
     ui: &Ui,
@@ -238,52 +228,16 @@ pub(super) fn search_field(ui: &mut Ui, rect: Rect, value: &mut String, hint: &s
         rect.min + vec2(sp::FIELD_INSET + sp::TREE_ICON + sp::CONTROL_GAP, 0.),
         rect.max - vec2(sp::FIELD_INSET, 0.),
     );
-    let resp = ui.place(
-        input,
-        egui::TextEdit::singleline(value)
-            .font(FontId::proportional(14.))
-            .margin(input_margin())
-            .vertical_align(egui::Align::Center)
-            .text_color(p.ink)
-            .hint_text(hint)
-            .frame(false)
-            .desired_width(input.width())
-            .min_size(input.size()),
-    );
-    let stroke = if resp.has_focus() { p.accent } else { p.line };
-    ui.painter()
-        .rect_stroke(rect, 8, (1., stroke), StrokeKind::Inside);
+    let resp = edit_line(ui, input, egui::TextEdit::singleline(value).hint_text(hint));
+    field_outline(ui, rect, &resp, p.line);
     resp
 }
 
-pub(crate) fn edit_field(
-    ui: &mut Ui,
-    rect: Rect,
-    editor: egui::TextEdit<'_>,
-    in_card: bool,
-) -> Response {
+pub(crate) fn edit_field(ui: &mut Ui, rect: Rect, editor: egui::TextEdit<'_>) -> Response {
     let p = palette(ui.ctx());
-    if in_card {
-        field(ui, rect, 0.);
-    } else {
-        ui.painter().rect_filled(rect, 8, p.panel);
-    }
-    let inner = rect.shrink2(vec2(sp::FIELD_INSET, 0.));
-    let resp = ui.place(
-        inner,
-        editor
-            .frame(false)
-            .margin(input_margin())
-            .font(FontId::proportional(14.))
-            .vertical_align(egui::Align::Center)
-            .text_color(p.ink)
-            .desired_width(inner.width())
-            .min_size(inner.size()),
-    );
-    if resp.has_focus() {
-        ui.painter()
-            .rect_stroke(rect, 8, (1., p.accent), StrokeKind::Inside);
-    }
+    ui.painter().rect_filled(rect, sp::RADIUS, p.surface);
+    let resp = edit_line(ui, rect.shrink2(vec2(sp::FIELD_INSET, 0.)), editor);
+    field_outline(ui, rect, &resp, p.line);
     resp
 }
 
@@ -291,13 +245,9 @@ pub(super) fn button(ui: &Ui, rect: Rect, id: impl Hash, label: &str, primary: b
     let p = palette(ui.ctx());
     let resp = hit(ui, rect, id, label);
     let color = if primary {
-        ui.painter().rect_filled(
-            rect,
-            8,
-            p.accent
-                .lerp_to_gamma(p.ink, 0.12 * crate::visual::hover(&resp)),
-        );
-        p.canvas
+        ui.painter()
+            .rect_filled(rect, sp::RADIUS, p.primary_fill(&resp));
+        p.on_primary
     } else {
         field(ui, rect, crate::visual::hover(&resp));
         p.ink
@@ -437,7 +387,6 @@ fn selector<'a>(
     let max_height = row_height * (room / row_height).floor().clamp(1., 8.);
     let mut chosen = None;
     popup(ui, &resp, area.width(), |ui| {
-        ui.spacing_mut().scroll = egui::style::ScrollStyle::floating();
         egui::ScrollArea::vertical()
             .id_salt(resp.id.with("choices"))
             .max_height(max_height)
@@ -515,7 +464,7 @@ fn selector<'a>(
                     ui,
                     highlight,
                     id,
-                    row,
+                    crate::visual::list_highlight(row),
                     p.surface,
                     crate::visual::SelectionMotion::Slide,
                 );
@@ -603,11 +552,13 @@ pub(super) fn switch(ui: &mut Ui, row: Rect, id: &str, label: &str, checked: boo
     let color = p
         .muted
         .gamma_multiply(0.4)
-        .lerp_to_gamma(p.accent, amount)
-        .lerp_to_gamma(p.ink, 0.12 * crate::visual::hover(&resp));
+        .lerp_to_gamma(p.primary_fill(&resp), amount);
     ui.painter().rect_filled(switch, 12, color);
-    ui.painter()
-        .circle_filled(switch.center() + vec2(16. * amount - 8., 0.), 8., p.canvas);
+    ui.painter().circle_filled(
+        switch.center() + vec2(16. * amount - 8., 0.),
+        8.,
+        p.canvas.lerp_to_gamma(p.on_primary, amount),
+    );
     resp
 }
 
@@ -658,89 +609,10 @@ pub(super) fn stepper(
     );
 }
 
-pub(super) fn modal(
-    ctx: &Context,
-    id: &str,
-    title: &str,
-    close: &str,
-    content: impl FnOnce(&mut Ui) -> bool,
-) -> bool {
-    let p = palette(ctx);
-    let frame = crate::visual::popup_frame(&ctx.style(), sp::DIALOG_INSET)
-        .corner_radius(sp::RADIUS_DIALOG)
-        .fill(p.surface)
-        .stroke((1., p.line));
-    let resp = Modal::new(Id::new(id))
-        .frame(frame)
-        .backdrop_color(if ctx.style().visuals.dark_mode {
-            p.panel.gamma_multiply(0.75)
-        } else {
-            p.ink.gamma_multiply(0.2)
-        })
-        .show(ctx, |ui| {
-            ui.set_width(sp::DIALOG_WIDTH);
-            ui.spacing_mut().item_spacing.y = 0.;
-            let title_row = row_rect(ui, sp::DIALOG_HEADER);
-            heading(ui, title_row, title, 16.);
-            let cancel = icon_button(
-                ui,
-                right_box(title_row, sp::HIT)
-                    .translate(vec2((sp::HIT - sp::DIALOG_HEADER) / 2., 0.)),
-                "dismiss",
-                "x",
-                close,
-                true,
-            )
-            .clicked();
-            ui.add_space(sp::FIELD_GAP);
-            content(ui) || cancel
-        });
-    resp.inner || resp.should_close()
-}
-
-pub(super) fn actions(ui: &mut Ui, cancel: &str, ok: &str) -> Option<bool> {
-    ui.add_space(sp::DIALOG_ACTION_GAP);
-    let rect = row_rect(ui, sp::FORM_HEIGHT);
-    let p = palette(ui.ctx());
-    let width = |value: &str| {
-        let measured = ui
-            .painter()
-            .layout_no_wrap(value.to_owned(), FontId::proportional(14.), p.ink)
-            .size()
-            .x
-            + 2. * sp::BLOCK_GAP;
-        sp::ceil_to_grid(measured)
-    };
-    let ok_box = Rect::from_min_max(egui::pos2(rect.right() - width(ok), rect.top()), rect.max);
-    let cancel_box = Rect::from_min_size(
-        egui::pos2(ok_box.left() - sp::CONTROL_GAP - width(cancel), rect.top()),
-        vec2(width(cancel), rect.height()),
-    );
-    let secondary = hit(ui, cancel_box, "cancel", cancel);
-    ui.painter().rect_filled(cancel_box, 8, p.panel);
-    ui.painter()
-        .rect_filled(cancel_box, 8, crate::visual::tint(&secondary, p.hover));
-    text(
-        ui,
-        cancel_box.center(),
-        Align2::CENTER_CENTER,
-        cancel,
-        14.,
-        p.ink,
-    );
-    if secondary.clicked() {
-        Some(false)
-    } else if button(ui, ok_box, "confirm", ok, true).clicked() {
-        Some(true)
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{CentralPanel, Event, PointerButton, RawInput, pos2};
+    use egui::{CentralPanel, Context, Event, PointerButton, RawInput, pos2};
 
     #[test]
     fn agent_popup_selects_by_pointer() {

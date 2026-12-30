@@ -6,6 +6,7 @@ mod configure;
 mod discovery;
 mod editor;
 pub use close::{CloseIntent, CloseWarning};
+pub use discovery::{CORE_NOT_FOUND, INVALID_CORE_PATH, INVALID_SESSION};
 pub use editor::{Editor, editor};
 mod model;
 mod recovery;

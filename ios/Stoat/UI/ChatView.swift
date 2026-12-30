@@ -209,10 +209,10 @@ struct ChatView: View {
                     }
                 } label: {
                     ZStack {
-                        RoundedRectangle(cornerRadius: Spacing.composerControlRadius).fill(isRunning ? Ink.text : (canSend ? Ink.accent : Ink.muted.opacity(0.14)))
+                        RoundedRectangle(cornerRadius: Spacing.composerControlRadius).fill(isRunning ? Ink.text : (canSend ? Ink.primary : Ink.line))
                             .frame(width: Spacing.sendFace, height: Spacing.sendFace)
                         StoatIcon(isRunning ? "stop" : "arrow-up", size: isRunning ? 16 : 20)
-                            .foregroundStyle(isRunning || canSend ? Ink.canvas : Ink.muted)
+                            .foregroundStyle(isRunning ? Ink.canvas : (canSend ? Ink.onPrimary : Ink.muted))
                     }.frame(width: Spacing.hit, height: Spacing.hit).contentShape(Rectangle())
                 }
                 .buttonStyle(SendStyle()).disabled(!isRunning && !canSend)

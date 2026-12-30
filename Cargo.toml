@@ -42,7 +42,7 @@ core-text = "20.1"
 core-foundation = "0.9"
 core-graphics = "0.23"
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSButton", "NSControl", "NSResponder", "NSToolbar", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSWorkspace", "NSButton", "NSControl", "NSResponder", "NSToolbar", "NSView", "NSWindow"] }
 raw-window-handle = "0.6.2"
 ttf-parser = "0.25"
 wgpu = { version = "27", default-features = false, features = ["metal"] }

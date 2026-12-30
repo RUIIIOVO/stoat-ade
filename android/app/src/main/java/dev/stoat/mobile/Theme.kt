@@ -28,25 +28,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-internal class Palette(val dark: Boolean) {
-    private fun shade(light: Long, night: Long) = Color(if (dark) night else light)
-
-    val canvas = shade(0xFFFFFFFF, 0xFF202226)
-    val surface = shade(0xFFFFFFFF, 0xFF2B2E34)
-    val panel = shade(0xFFF3F4F6, 0xFF16181B)
-    val soft = shade(0xFFF7F8FA, 0xFF26292E)
-    val ink = shade(0xFF202227, 0xFFE4EAF2)
-    val muted = shade(0xFF61656E, 0xFFA6B2C4)
-    val subtle = shade(0xFF797E88, 0xFF93A1B7)
-    val accent = shade(0xFF246BD2, 0xFF89BCFF)
-    val selected = shade(0xFFE7F0FF, 0xFF203958)
-    val positive = shade(0xFF168065, 0xFF67CEAC)
-    val error = shade(0xFFC44746, 0xFFFF9490)
-    val waiting = shade(0xFFEEB516, 0xFFFFD052)
-    val line = muted.copy(alpha = .14f)
-    val outline = muted.copy(alpha = .24f)
-}
-
 internal val mono = FontFamily(Font(R.font.jetbrains_mono))
 private val LocalPalette = staticCompositionLocalOf { Palette(false) }
 private val LocalChinese = staticCompositionLocalOf { false }
@@ -125,7 +106,7 @@ internal fun AgentIcon(kind: String, active: Boolean = false, size: Int = 20) {
         when {
             !active -> colors.muted
             kind == "pi" -> Color.Unspecified
-            kind == "claude" -> Color(0xFFD97757)
+            kind == "claude" -> colors.claude
             else -> colors.accent
         }
     Glyph(icon, size, tint)
@@ -179,9 +160,10 @@ internal fun Primary(
         Modifier.fillMaxWidth().heightIn(min = 48.dp),
         enabled = enabled,
         shape = RoundedCornerShape(12.dp),
+        colors = ButtonDefaults.buttonColors(containerColor = colors.primary, contentColor = colors.onPrimary),
     ) {
         if (icon != null) {
-            Glyph(icon, 20, colors.canvas)
+            Glyph(icon, 20, colors.onPrimary)
             Spacer(Modifier.width(Spacing.controlGap))
         }
         Text(label, fontSize = 15.sp)

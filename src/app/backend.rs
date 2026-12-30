@@ -143,6 +143,7 @@ pub enum Event {
     InvalidPath(u64, String),
     Failed(String),
     Offline(String),
+    ConnectFailed(u64, String),
     Attached(u64, u16, u16),
     Detached(u64),
     Output(u64, Vec<u8>),
@@ -651,24 +652,30 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
                     }
                 }
             }
-            Request::Connect(_id, name, target) => client.list().and_then(|s| {
-                if let Some(existing) = s.machines.iter().find(|m| m.name == name) {
-                    if !super::remote_matches(existing, &target) {
-                        return Err("SSH target mismatch".into());
+            Request::Connect(id, name, target) => {
+                let result = client.list().and_then(|s| {
+                    if let Some(existing) = s.machines.iter().find(|m| m.name == name) {
+                        if !super::remote_matches(existing, &target) {
+                            return Err("SSH target mismatch".into());
+                        }
+                        client.reconnect(&name)
+                    } else {
+                        client
+                            .add_machine(&target, Some(&name))
+                            .and_then(|machine| {
+                                if matches!(machine.state.as_str(), "connected" | "connecting") {
+                                    Ok(())
+                                } else {
+                                    Err(machine.why.unwrap_or(machine.state))
+                                }
+                            })
                     }
-                    client.reconnect(&name)
-                } else {
-                    client
-                        .add_machine(&target, Some(&name))
-                        .and_then(|machine| {
-                            if matches!(machine.state.as_str(), "connected" | "connecting") {
-                                Ok(())
-                            } else {
-                                Err(machine.why.unwrap_or(machine.state))
-                            }
-                        })
+                });
+                if let Err(reason) = result {
+                    sink.emit(Event::ConnectFailed(id, reason));
                 }
-            }),
+                Ok(())
+            }
             Request::Disconnect(name, target) => client.list().and_then(|s| {
                 if s.machines
                     .iter()

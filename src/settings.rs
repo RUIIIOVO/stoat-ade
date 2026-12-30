@@ -514,9 +514,9 @@ fn sidebar(ui: &mut Ui, app: &mut App, rect: Rect) -> (bool, bool) {
                         );
                         resp.on_hover_text(s.t("有同步变更待确认", "Review your sync changes"));
                     }
-                    ui.add_space(sp::DETAIL_GAP);
+                    ui.add_space(sp::LIST_ROW_GAP);
                 }
-                ui.add_space(sp::SETTINGS_GAP - sp::DETAIL_GAP);
+                ui.add_space(sp::SETTINGS_GAP - sp::LIST_ROW_GAP);
             }
             focus_body
         })
@@ -524,7 +524,7 @@ fn sidebar(ui: &mut Ui, app: &mut App, rect: Rect) -> (bool, bool) {
     (back, focus_body)
 }
 
-pub fn show(ui: &mut Ui, app: &mut App) {
+pub fn show(ui: &mut Ui, app: &mut App, offset: egui::Vec2) {
     let ctx = ui.ctx().clone();
     let p = palette(&ctx);
     if app.settings_ui.recording.is_some() {
@@ -541,7 +541,6 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         }
     }
     let rect = ui.available_rect_before_wrap();
-    ui.painter().rect_filled(rect, 0, p.panel);
     let width = match rect.width() {
         w if w > 1160. => sp::RAIL,
         w if w > 960. => sp::RAIL_COMPACT,
@@ -565,7 +564,8 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         );
         (close, focus_body) = sidebar(ui, app, nav);
     }
-    let body = crate::workspace::content_frame(rect, width, if width > 0. { 1. } else { 0. });
+    let body = crate::workspace::content_frame(rect, width, if width > 0. { 1. } else { 0. })
+        .translate(offset);
     ui.painter().rect_filled(body, sp::PANE_RADIUS, p.canvas);
     let inner_width = (body.width()
         - if width == 0. {
@@ -603,14 +603,6 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         if previous != app.settings_ui.section {
             app.settings_ui.recording = None;
         }
-    } else {
-        content.painter().text(
-            header.left_center(),
-            Align2::LEFT_CENTER,
-            title,
-            egui::FontId::new(22., egui::FontFamily::Name("Strong".into())),
-            p.ink,
-        );
     }
     if close {
         app.settings_ui.recording = None;
@@ -627,6 +619,17 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         app.settings_ui.open_when_connected = None;
         app.open_space(id);
         return;
+    }
+    let shift = crate::visual::motion::page(ui, "settings-section", section, vec2(0., 10.));
+    if width > 0. {
+        content.set_opacity(ui.opacity());
+        content.painter().text(
+            header.left_center() + shift,
+            Align2::LEFT_CENTER,
+            title,
+            egui::FontId::new(22., egui::FontFamily::Name("Strong".into())),
+            p.ink,
+        );
     }
     let mut scroll = ScrollArea::vertical()
         .id_salt(("settings", section))
@@ -647,7 +650,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     // Keep the reading column centered, but let the entire pane own the wheel
     // and the scrollbar. The sidebar takes priority only when it can scroll.
     let viewport = Rect::from_min_max(pos2(body.left(), header.bottom()), body.max);
-    let mut pane = ui.new_child(UiBuilder::new().max_rect(viewport));
+    let mut pane = ui.new_child(UiBuilder::new().max_rect(viewport.translate(shift)));
     pane.set_clip_rect(ui.clip_rect().intersect(viewport));
     let forward = !lock
         && app.settings_ui.dialog.is_none()
@@ -664,7 +667,8 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 );
             }
         }
-        let edge = ((outer.available_width() - inner_width) * 0.5).max(0.);
+        // Align with the fixed header. The page gutter already fits the scrollbar.
+        let edge = inner.left() - viewport.left();
         let area = Rect::from_min_size(outer.cursor().min + vec2(edge, 0.), vec2(inner_width, 0.));
         outer.scope_builder(UiBuilder::new().max_rect(area), |ui| {
             ui.set_width(inner_width);

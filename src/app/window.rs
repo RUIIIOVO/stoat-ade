@@ -1,12 +1,15 @@
 //! The editor and Core bridge only start after acquiring the workspace lock.
 use super::App;
+use crate::dialog::{self, Button, Size};
 use crate::{settings::Settings, spacing as sp, visual, workspace};
-use egui::{Align2, Context, Id, ViewportCommand};
+use egui::{Context, ViewportCommand};
 use std::io;
 
 pub struct Window {
     editor: io::Result<App>,
     exit: Exit,
+    #[cfg(target_os = "macos")]
+    window_drag_suspended: bool,
 }
 
 enum Exit {
@@ -22,6 +25,8 @@ impl Window {
         Self {
             editor: App::from_context(&cc.egui_ctx),
             exit: Exit::Open,
+            #[cfg(target_os = "macos")]
+            window_drag_suspended: false,
         }
     }
 }
@@ -60,8 +65,8 @@ impl eframe::App for Window {
                     ctx,
                     title,
                     &message,
-                    s.t("重新打开", "Reopen"),
                     s.t("关闭窗口", "Close window"),
+                    Button::primary(s.t("重新打开", "Reopen")).icon("rotate-ccw"),
                 ) {
                     Some(true) => {
                         self.editor = App::from_context(ctx);
@@ -76,7 +81,17 @@ impl eframe::App for Window {
         let closing = ctx.input(|i| i.viewport().close_requested());
         match self.exit {
             Exit::Open => {
+                #[cfg(target_os = "macos")]
+                {
+                    app.workspace_ui.pane_drag_hovered = false;
+                }
                 app.frame(ctx);
+                #[cfg(target_os = "macos")]
+                crate::macos::sync_window_drag(
+                    _frame,
+                    &mut self.window_drag_suspended,
+                    app.workspace_ui.pane_drag_hovered || app.workspace_ui.session_pointer,
+                );
                 if closing && app.settings_ui.writing_account() {
                     ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                     app.notice(app.state.settings.t(
@@ -102,14 +117,14 @@ impl eframe::App for Window {
                         "Quitting will discard unsaved drafts and settings. Return to the editor to check disk space or folder permissions and try again.",
                     ),
                     s.t("返回编辑", "Keep editing"),
-                    s.t("放弃并退出", "Discard and quit"),
+                    Button::danger(s.t("放弃并退出", "Discard and quit")).icon("power"),
                 );
                 match choice {
-                    Some(true) => {
+                    Some(false) => {
                         self.exit = Exit::Open;
                         ctx.request_repaint();
                     }
-                    Some(false) => {
+                    Some(true) => {
                         self.exit = Exit::Discard;
                         ctx.send_viewport_cmd(ViewportCommand::Close);
                     }
@@ -130,7 +145,13 @@ impl eframe::App for Window {
 }
 
 // No input may reach a draft, keyboard shortcut or terminal while blocked.
-fn prompt(ctx: &Context, title: &str, message: &str, retry: &str, quit: &str) -> Option<bool> {
+fn prompt(
+    ctx: &Context,
+    title: &str,
+    message: &str,
+    cancel: &str,
+    action: Button<'_>,
+) -> Option<bool> {
     visual::apply(ctx);
     let p = visual::palette(ctx);
     egui::CentralPanel::default().show(ctx, |ui| {
@@ -139,30 +160,10 @@ fn prompt(ctx: &Context, title: &str, message: &str, retry: &str, quit: &str) ->
         titlebar.set_height(sp::BAR);
         workspace::drag_title(ui, titlebar);
     });
-    egui::Area::new(Id::new("workspace-error"))
-        .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .movable(false)
-        .show(ctx, |ui| {
-            visual::popup_frame(ui.style(), sp::DIALOG_INSET)
-                .fill(p.surface)
-                .show(ui, |ui| {
-                    ui.set_width(360.);
-                    ui.heading(title);
-                    ui.add_space(sp::ITEM_GAP);
-                    ui.label(message);
-                    ui.add_space(sp::GROUP_GAP);
-                    ui.horizontal(|ui| {
-                        if ui.button(retry).clicked() {
-                            return Some(true);
-                        }
-                        if ui.button(quit).clicked() {
-                            return Some(false);
-                        }
-                        None
-                    })
-                    .inner
-                })
-                .inner
-        })
-        .inner
+    // An unavailable workspace requires an explicit choice, even on a backdrop click.
+    dialog::show(ctx, "workspace-error", Size::Standard, title, |ui| {
+        dialog::paragraph(ui, message, p.ink);
+        dialog::actions(ui, cancel, action)
+    })
+    .inner
 }

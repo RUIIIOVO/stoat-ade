@@ -224,7 +224,7 @@ internal fun Thread(w: Workspace, modifier: Modifier) {
                             Modifier.fillMaxWidth(.85f)
                                 .wrapContentWidth(Alignment.End)
                                 .background(
-                                    if (colors.dark) colors.surface else colors.panel,
+                                    colors.message,
                                     RoundedCornerShape(16.dp),
                                 )
                                 .padding(horizontal = Spacing.bubbleInset, vertical = Spacing.bubbleVertical)

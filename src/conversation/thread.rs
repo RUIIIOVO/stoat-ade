@@ -102,7 +102,7 @@ fn user(
         size + vec2(2. * sp::BUBBLE_INSET, 2. * sp::BUBBLE_VERTICAL - leading),
     );
     ui.painter()
-        .rect_filled(bubble, sp::BUBBLE_RADIUS, c.soft.blend(c.hover));
+        .rect_filled(bubble, sp::BUBBLE_RADIUS, c.message);
     blocks.place(
         ui,
         bubble,

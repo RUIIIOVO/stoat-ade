@@ -1,5 +1,7 @@
 //! Native equivalents of the shared design tokens and the Kubai symbol sheet.
 
+mod colors;
+pub(crate) mod motion;
 #[cfg(target_os = "macos")]
 pub(crate) mod shaped;
 
@@ -22,8 +24,17 @@ pub struct Palette {
     pub ink: Color32,
     pub muted: Color32,
     pub subtle: Color32,
+    pub primary: Color32,
+    pub on_primary: Color32,
+    pub primary_hover: Color32,
+    pub primary_pressed: Color32,
     pub accent: Color32,
+    pub focus: Color32,
+    pub danger: Color32,
+    pub danger_hover: Color32,
+    pub on_danger: Color32,
     pub selected: Color32,
+    pub message: Color32,
     pub positive: Color32,
     pub negative: Color32,
     pub done: Color32,
@@ -35,33 +46,61 @@ pub struct Palette {
     pub hover: Color32,
 }
 
+impl Palette {
+    pub fn primary_fill(&self, response: &egui::Response) -> Color32 {
+        if response.is_pointer_button_down_on() {
+            self.primary_pressed
+        } else {
+            self.primary
+                .lerp_to_gamma(self.primary_hover, hover(response))
+        }
+    }
+}
+
 pub fn palette(ctx: &Context) -> Palette {
-    let dark = ctx.style().visuals.dark_mode;
-    let color = |light: u32, night: u32| {
-        let [_, r, g, b] = (if dark { night } else { light }).to_be_bytes();
+    theme(ctx.style().visuals.dark_mode)
+}
+
+pub fn theme(dark: bool) -> Palette {
+    let color = |pair: [u32; 2]| {
+        let [_, r, g, b] = pair[usize::from(dark)].to_be_bytes();
         Color32::from_rgb(r, g, b)
     };
-    let muted = color(0x61656e, 0xa6b2c4);
+    let muted = color(colors::MUTED);
     Palette {
-        canvas: color(0xffffff, 0x202226),
-        surface: color(0xffffff, 0x2b2e34),
-        panel: color(0xf3f4f6, 0x16181b),
-        soft: color(0xf7f8fa, 0x26292e),
-        ink: color(0x202227, 0xe4eaf2),
+        canvas: color(colors::CANVAS),
+        surface: color(colors::SURFACE),
+        panel: color(colors::PANEL),
+        soft: color(colors::SOFT),
+        ink: color(colors::INK),
         muted,
-        subtle: color(0x797e88, 0x93a1b7),
-        accent: color(0x246bd2, 0x89bcff),
-        selected: color(0xe7f0ff, 0x203958),
-        positive: color(0x168065, 0x67ceac),
-        negative: color(0xc44746, 0xff9490),
-        done: color(0x2879ed, 0x68aaff),
-        error: color(0xe54644, 0xff7371),
-        waiting: color(0xeeb516, 0xffd052),
-        claude: Color32::from_rgb(0xd9, 0x77, 0x57),
-        line: muted.gamma_multiply(0.14),
-        outline: muted.gamma_multiply(0.24),
-        hover: muted.gamma_multiply(0.08),
+        subtle: color(colors::SUBTLE),
+        primary: color(colors::PRIMARY),
+        on_primary: color(colors::ON_PRIMARY),
+        primary_hover: color(colors::PRIMARY_HOVER),
+        primary_pressed: color(colors::PRIMARY_PRESSED),
+        accent: color(colors::ACCENT),
+        focus: color(colors::FOCUS),
+        selected: color(colors::SELECTED),
+        message: color(colors::MESSAGE),
+        danger: color(colors::DANGER),
+        danger_hover: color(colors::DANGER_HOVER),
+        on_danger: color(colors::ON_DANGER),
+        positive: color(colors::POSITIVE),
+        negative: color(colors::NEGATIVE),
+        done: color(colors::STATUS_DONE),
+        error: color(colors::STATUS_ERROR),
+        waiting: color(colors::STATUS_WAITING),
+        claude: color(colors::CLAUDE),
+        line: muted.gamma_multiply(colors::LINE_ALPHA),
+        outline: muted.gamma_multiply(colors::OUTLINE_ALPHA),
+        hover: muted.gamma_multiply(colors::HOVER_ALPHA),
     }
+}
+
+/// The hit areas meet, but adjacent backgrounds retain a visible gap.
+pub fn list_highlight(row: Rect) -> Rect {
+    row.shrink2(egui::vec2(0., sp::LIST_ROW_GAP / 2.))
 }
 
 #[derive(Clone, Copy)]
@@ -170,6 +209,40 @@ pub fn hover(r: &egui::Response) -> f32 {
     fade(&r.ctx, r.id, r.enabled() && (r.hovered() || r.has_focus()))
 }
 
+// Focus changes immediately. Only its paint transitions, using a separate
+// animation per widget so a quick reversal continues from the current shade.
+pub fn focus_amount(response: &egui::Response) -> f32 {
+    let ctx = &response.ctx;
+    let focused = response.has_focus();
+    if ctx.style().animation_time == 0. {
+        return if focused { 1. } else { 0. };
+    }
+    const FOCUS_SECONDS: f32 = 0.16;
+    ctx.animate_bool_with_time_and_easing(response.id.with("focus"), focused, FOCUS_SECONDS, |t| {
+        t * t * (3. - 2. * t)
+    })
+}
+
+pub fn field_outline(ui: &egui::Ui, rect: Rect, response: &egui::Response, rest: Color32) {
+    let amount = focus_amount(response);
+    let active = palette(ui.ctx()).focus;
+    let painter = ui.painter();
+    if amount > 0. {
+        painter.rect_stroke(
+            rect,
+            sp::RADIUS,
+            (2., active.gamma_multiply(0.12 * amount)),
+            egui::StrokeKind::Outside,
+        );
+    }
+    painter.rect_stroke(
+        rect,
+        sp::RADIUS,
+        (1., rest.lerp_to_gamma(active, amount)),
+        egui::StrokeKind::Inside,
+    );
+}
+
 pub enum Chevron {
     Menu,
     Disclosure,
@@ -194,6 +267,32 @@ pub fn chevron(p: &Painter, id: Id, center: Pos2, kind: Chevron, open: bool, col
 }
 pub fn tint(r: &egui::Response, color: Color32) -> Color32 {
     color.gamma_multiply(hover(r))
+}
+
+// Center the macOS 14 pt glyphs on their ink instead of their line box.
+pub const OPTICAL_Y: f32 = if cfg!(target_os = "macos") { -1. } else { 0. };
+
+fn input_margin() -> egui::Margin {
+    egui::Margin {
+        left: 0,
+        right: 0,
+        top: 0,
+        bottom: (-2. * OPTICAL_Y) as i8,
+    }
+}
+
+pub fn edit_line(ui: &mut egui::Ui, inner: Rect, editor: egui::TextEdit<'_>) -> egui::Response {
+    ui.place(
+        inner,
+        editor
+            .frame(false)
+            .margin(input_margin())
+            .font(FontId::proportional(14.))
+            .vertical_align(egui::Align::Center)
+            .text_color(palette(ui.ctx()).ink)
+            .desired_width(inner.width())
+            .min_size(inner.size()),
+    )
 }
 
 /// egui adds the stroke to its margin. Count it inside the specified inset
@@ -236,6 +335,18 @@ pub fn apply(ctx: &Context) {
     }
     ctx.style_mut(|s| {
         s.animation_time = 0.12;
+        // Keep the expanded handle outside the content even while dragging.
+        s.spacing.scroll = egui::style::ScrollStyle {
+            bar_width: sp::SCROLL_HANDLE,
+            floating_width: sp::GRID_UNIT,
+            floating_allocated_width: sp::SCROLL_HANDLE + sp::SCROLL_GAP,
+            bar_inner_margin: sp::SCROLL_GAP,
+            active_background_opacity: 0.,
+            interact_background_opacity: 0.,
+            active_handle_opacity: 0.34,
+            interact_handle_opacity: 0.62,
+            ..egui::style::ScrollStyle::floating()
+        };
         s.spacing.item_spacing = egui::vec2(sp::CONTROL_GAP, sp::DETAIL_GAP);
         s.spacing.button_padding = egui::vec2(sp::ROW_INSET, sp::DETAIL_GAP);
         s.spacing.interact_size = egui::Vec2::splat(sp::HIT);
@@ -269,7 +380,7 @@ pub fn apply(ctx: &Context) {
         v.hyperlink_color = p.accent;
         v.text_cursor.stroke = Stroke::new(1.5_f32, p.accent);
         v.selection.bg_fill = p.selected;
-        v.selection.stroke = Stroke::new(1.0_f32, p.accent);
+        v.selection.stroke = Stroke::new(1.0_f32, p.focus);
         v.warn_fg_color = p.waiting;
         v.error_fg_color = p.negative;
 

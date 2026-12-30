@@ -7,13 +7,13 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
@@ -95,13 +95,15 @@ internal fun ThemePreview(value: String, set: (String) -> Unit) {
 
 @Composable
 private fun Sample(key: String, selected: Boolean) {
-    val light = Color(0xFFF1F4F8)
-    val dark = Color(0xFF1C2027)
+    val day = remember { Palette(false) }
+    val night = remember { Palette(true) }
+    val light = day.panel
+    val dark = night.canvas
     val ink =
         when (key) {
-            "light" -> Color(0xFF202A39)
-            "dark" -> Color(0xFFDEE4EC)
-            else -> Color(0xFF616F82)
+            "light" -> day.ink
+            "dark" -> night.ink
+            else -> day.muted
         }
     val accent = colors.accent
     Canvas(Modifier.fillMaxWidth().height(72.dp)) {

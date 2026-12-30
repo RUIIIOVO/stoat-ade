@@ -1,5 +1,6 @@
 //! Workspace layout in logical pixels. The renderer owns transient UI state only.
 mod dock;
+mod motion;
 mod picker;
 mod popup;
 mod removal;
@@ -47,17 +48,17 @@ pub(crate) fn native_row_height(_ctx: &Context) -> f32 {
 }
 
 pub(crate) fn drag_title(ui: &Ui, area: Rect) {
+    window_drag_region(ui, area, "window-drag");
+}
+
+fn window_drag_region(ui: &Ui, area: Rect, key: &'static str) {
     if cfg!(target_os = "macos") && area.is_positive() {
-        let drag = ui.interact(
-            area,
-            ui.make_persistent_id("window-drag"),
-            Sense::click_and_drag(),
-        );
+        let drag = ui.interact(area, ui.make_persistent_id(key), Sense::click_and_drag());
         if drag.double_clicked() {
             let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-        } else if drag.drag_started() {
+        } else if drag.drag_started_by(egui::PointerButton::Primary) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
     }
@@ -86,11 +87,15 @@ pub struct WorkspaceUi {
     // Capture the whole pointer gesture, even after Escape cancels the
     // drag payload. The terminal must not see a release it never started.
     pub(crate) session_pointer: bool,
+    #[cfg(target_os = "macos")]
+    pub(crate) pane_drag_hovered: bool,
+    grid: motion::Grid,
     pane_rects: Vec<(u64, Rect)>,
     pane_viewport: Option<Rect>,
     last_view: Option<(u64, egui::Vec2, egui::Vec2)>,
     focus_on_click: Option<u64>,
-    folder_cursor: Option<(u64, usize)>,
+    // Selector pane -> highlighted project. Keyboard focus is independent.
+    folder_cursors: HashMap<u64, u64>,
     pending_project: Option<u64>,
     resize: Option<u64>,
 }
@@ -124,8 +129,8 @@ impl WorkspaceUi {
             |number| format!("{} #{number}", pane.title),
         )
     }
-    pub(crate) fn rail_moving(&self) -> bool {
-        self.rail_fraction > 0. && self.rail_fraction < 1.
+    pub(crate) fn layout_moving(&self) -> bool {
+        self.grid.moving() || (self.rail_fraction > 0. && self.rail_fraction < 1.)
     }
     pub fn toggle_rail(&mut self, collapsed: &mut bool) {
         self.tree = None;
@@ -341,7 +346,7 @@ fn navigation_label(
     glyph: &str,
     name: &str,
     color: Color32,
-    c: &Palette,
+    icon_color: Color32,
 ) -> bool {
     let lead = sp::TREE_ICON + sp::ITEM_GAP;
     icon(
@@ -349,7 +354,7 @@ fn navigation_label(
         area.left_center() + vec2(sp::TREE_ICON / 2., 0.),
         glyph,
         sp::TREE_ICON,
-        c.muted,
+        icon_color,
     );
     let slot = Rect::from_min_max(area.min + vec2(lead, 0.), area.max);
     draw_label(p, slot, name, 14., color).1
@@ -506,12 +511,15 @@ fn sliding_sidebar(ui: &mut Ui, app: &mut App, area: Rect, fraction: f32, open: 
     if !open {
         content.disable();
     }
-    content.set_opacity(fraction);
+    content.multiply_opacity(fraction);
     sidebar::show(&mut content, app, area, c);
 }
 
-pub fn show(ui: &mut Ui, app: &mut App) {
+pub fn show(ui: &mut Ui, app: &mut App, offset: egui::Vec2) {
     app.workspace_ui.index_titles(&app.state);
+    app.workspace_ui
+        .folder_cursors
+        .retain(|id, _| app.state.selectors.contains_key(id));
     if let Some(id) = app.state.active
         && app.workspace_ui.recent.last() != Some(&id)
     {
@@ -523,7 +531,6 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     }
     let c = palette(ui.ctx());
     let bounds = ui.available_rect_before_wrap();
-    ui.painter().rect_filled(bounds, 0, c.panel);
     let rail = if bounds.width() <= 1160. {
         sp::RAIL_COMPACT
     } else {
@@ -560,7 +567,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     let toggle = sidebar_toggle_rect(ui);
     let first_action = bounds.left() + sp::WINDOW_INSET + sp::TITLE_INSET;
     let leading = (toggle.right() + sp::CONTROL_GAP - first_action) * (1. - fraction);
-    let stage = content_frame(bounds, rail, fraction);
+    let stage = content_frame(bounds, rail, fraction).translate(offset);
     if fraction > 0. {
         let area = rect(
             bounds.left() - rail * (1. - fraction),
@@ -573,7 +580,17 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     if ui.input(|i| i.pointer.primary_pressed() || !i.focused) {
         app.workspace_ui.focus_on_click = None;
     }
-    app.workspace_ui.pane_rects.clear();
+    let workspace = &mut app.workspace_ui;
+    workspace
+        .grid
+        .update(ui, layout.as_ref(), &workspace.pane_rects);
+    workspace.pane_rects.clear();
+    let page = workspace.grid.page;
+    let empty = if layout.is_none() {
+        app.state.current_project()
+    } else {
+        None
+    };
 
     if app.workspace_ui.tree_focused()
         && permanent
@@ -582,10 +599,17 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     {
         app.workspace_ui.close_tree();
     }
+    let mut panel = within(ui, stage, "workspace-page");
+    let shift = crate::visual::motion::page(&mut panel, "tab", (page, empty), vec2(0., 10.));
+    let stage = stage.translate(shift);
     if let Some(layout) = layout {
         app.workspace_ui.welcome = None;
         let multi = matches!(layout, Layout::Split { .. });
-        let mut body = within(ui, stage, "panes");
+        let mut body = within(&mut panel, stage, "panes");
+        // The split grid is sized against the viewport on both axes. Reserving
+        // space here would make a vertical overflow trigger a horizontal one.
+        let list_scroll = body.spacing().scroll;
+        body.spacing_mut().scroll.floating_allocated_width = 0.;
         app.workspace_ui.pane_viewport = Some(stage);
         let size = grid_size(&layout, stage);
         let view = app.state.active.map(|id| (id, stage.size(), size));
@@ -600,28 +624,27 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 ..Default::default()
             })
             .show(&mut body, |ui| {
+                ui.spacing_mut().scroll = list_scroll;
                 let area = Rect::from_min_size(ui.cursor().min, size);
                 ui.allocate_rect(area, Sense::hover());
                 split(ui, app, &layout, area, leading, multi, &c);
                 if reveal_active
                     && size != stage.size()
-                    && let Some((_, active)) = app
-                        .workspace_ui
-                        .pane_rects
-                        .iter()
-                        .find(|(id, _)| Some(*id) == app.state.active)
+                    && let Some(active) = app.state.active.filter(|id| layout.contains(*id))
                 {
-                    ui.scroll_to_rect(*active, None);
+                    ui.scroll_to_rect(dock::preview(&layout, active, area), None);
                 }
             });
     } else {
-        ui.painter().rect_filled(stage, sp::PANE_RADIUS, c.canvas);
+        panel
+            .painter()
+            .rect_filled(stage, sp::PANE_RADIUS, c.canvas);
         let drag_left = stage.left().max(toggle.right());
         drag_title(
             ui,
             rect(drag_left, stage.top(), stage.right() - drag_left, BAR),
         );
-        selector::empty(ui, app, stage, &c);
+        selector::empty(&mut panel, app, stage, &c);
     }
     let drawer = app.workspace_ui.drawer;
     let reveal = slide(ui.ctx(), "workspace-drawer", drawer);
@@ -674,7 +697,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     if !ui.input(|i| i.pointer.primary_down() && i.focused) {
         app.workspace_ui.session_pointer = false;
     }
-    removal::show(ui.ctx(), app, &c);
+    removal::show(ui.ctx(), app);
     popup::show(ui, app, bounds, rail, &c);
     picker::show(ui.ctx(), app, &c);
     // A pane activates on press, but egui drops editor focus on release.
@@ -802,16 +825,25 @@ fn split(
     leading: f32,
     multi: bool,
     c: &Palette,
-) {
+) -> Rect {
     match node {
         Layout::Pane(id) => {
-            app.workspace_ui.pane_rects.push((*id, area));
+            let frame = app.workspace_ui.grid.pane(ui, *id, area);
+            let motion::PaneFrame {
+                area,
+                visible,
+                opacity,
+            } = frame;
+            app.workspace_ui.pane_rects.push((*id, visible));
             let mut child = within(ui, area, ("pane", id));
+            child.shrink_clip_rect(visible);
+            child.multiply_opacity(opacity);
             if app.state.selectors.contains_key(id) {
-                selector::show(&mut child, app, *id, area, leading, multi, c);
+                selector::show(&mut child, app, *id, frame, leading, multi, c);
             } else {
-                pane(&mut child, app, *id, area, leading, multi, c);
+                pane(&mut child, app, *id, frame, leading, multi, c);
             }
+            visible
         }
         Layout::Split {
             id,
@@ -829,12 +861,13 @@ fn split(
                 cut,
                 span,
             } = divide(area, *axis, *ratio, a, b);
-            split(ui, app, a, first, leading, multi, c);
-            split(ui, app, b, second, 0., multi, c);
+            let first = split(ui, app, a, first, leading, multi, c);
+            let second = split(ui, app, b, second, 0., multi, c);
+            let visible = first.union(second);
             let handle = if x {
-                rect(first.right(), area.top(), GAP, area.height())
+                rect(first.right(), visible.top(), GAP, visible.height())
             } else {
-                rect(area.left(), first.bottom(), area.width(), GAP)
+                rect(visible.left(), first.bottom(), visible.width(), GAP)
             };
             let drag = ui
                 .interact(
@@ -878,10 +911,22 @@ fn split(
                     }
                 }
             }
-            if resizing || drag.hovered() || drag.dragged() {
+            // Fade the divider independently of its hit area and pointer tracking.
+            let adjusting = app.workspace_ui.resize == Some(*id) || drag.dragged();
+            let highlighted = adjusting || drag.hovered();
+            let (reveal, emphasis) = if crate::visual::motion::enabled(ui) {
+                (
+                    crate::visual::fade(ui.ctx(), drag.id, highlighted),
+                    crate::visual::fade(ui.ctx(), drag.id.with("adjusting"), adjusting),
+                )
+            } else {
+                (f32::from(highlighted), f32::from(adjusting))
+            };
+            if reveal > 0. {
                 let line = handle.shrink2(if x { vec2(3., 8.) } else { vec2(8., 3.) });
+                let opacity = reveal * (0.6 + 0.3 * emphasis);
                 ui.painter()
-                    .rect_filled(line, 1, c.accent.gamma_multiply(0.6));
+                    .rect_filled(line, 1, c.accent.gamma_multiply(opacity));
             }
             if drag.double_clicked() {
                 app.state.equalize_split(*id);
@@ -895,6 +940,7 @@ fn split(
                 };
                 app.set_ratio(*id, ((d - GAP / 2.).clamp(min, max) + GAP) / span);
             }
+            visible
         }
     }
 }
@@ -961,7 +1007,16 @@ fn view_button(ui: &Ui, app: &mut App, id: u64, button: Rect, cli: bool, c: &Pal
     }
 }
 
-fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, leading: f32, multi: bool, c: &Palette) {
+fn pane(
+    ui: &mut Ui,
+    app: &mut App,
+    id: u64,
+    frame: motion::PaneFrame,
+    leading: f32,
+    multi: bool,
+    c: &Palette,
+) {
+    let area = frame.area;
     let Some(p) = app.state.panes.get(&id) else {
         return;
     };
@@ -974,7 +1029,7 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, leading: f32, multi: bo
     body.min.y += BAR;
     let painter = ui.painter();
     let radius = sp::PANE_RADIUS as u8;
-    painter.rect_filled(area, radius, c.canvas);
+    painter.rect_filled(frame.visible, radius, c.canvas);
     let emphasis = if multi {
         let emphasis = ui.ctx().animate_bool_with_time_and_easing(
             Id::new(("pane-emphasis", id)),
@@ -986,7 +1041,7 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, leading: f32, multi: bo
         let strength = emphasis * if foreground { 1. } else { 0.4 };
         let border = c.line.lerp_to_gamma(c.accent, 0.40 * strength);
         painter.rect_stroke(
-            area,
+            frame.visible,
             radius,
             (1. + 0.5 * strength, border),
             StrokeKind::Inside,
@@ -1044,7 +1099,6 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, leading: f32, multi: bo
             if tool(ui, next_button(), glyph, text, 18., c).clicked() {
                 app.split(id, axis);
                 ui.ctx().request_repaint();
-                return;
             }
         }
     }
@@ -1058,7 +1112,10 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, leading: f32, multi: bo
     title::show(ui, app, id, slot, emphasis, c);
     if close {
         app.close(id);
-        return;
+        if !app.state.in_sidebar(id) || app.state.closed.contains(&id) {
+            ui.ctx().request_discard("pane closed");
+            return;
+        }
     }
     if zoom {
         app.toggle_zoom(id);
@@ -1111,7 +1168,14 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, leading: f32, multi: bo
             app.workspace_ui.focus_on_click = Some(id);
         }
     }
-    let mut content = within(ui, body, "body");
+    let view = if app.state.panes[&id].cli || kind == Kind::Terminal {
+        motion::View::Terminal
+    } else {
+        motion::View::Chat
+    };
+    let offset = view.enter(ui);
+    let mut content = within(ui, body.translate(offset), "body");
+    content.shrink_clip_rect(body);
     if online {
         crate::conversation::show(&mut content, app, id, multi);
     } else {
@@ -1122,6 +1186,20 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, leading: f32, multi: bo
             32.,
             c.muted,
         );
+        if app.service_offline() {
+            content.painter().text(
+                body.center(),
+                Align2::CENTER_CENTER,
+                tr(
+                    app,
+                    "等待本机终端服务恢复",
+                    "Waiting for the local terminal service",
+                ),
+                FontId::proportional(14.),
+                c.muted,
+            );
+            return;
+        }
         let title = format!(
             "{} {}",
             host_label(app, host),
@@ -1134,14 +1212,13 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, leading: f32, multi: bo
             FontId::proportional(15.),
             c.ink,
         );
-        if popup::button(
-            &mut content,
-            Rect::from_center_size(body.center() + vec2(0., 44.), vec2(128., 36.)),
-            "reconnect",
-            tr(app, "重新连接", "Reconnect"),
-            true,
-            c,
-        ) {
+        let reconnect =
+            crate::dialog::Button::primary(tr(app, "重新连接", "Reconnect")).icon("rotate-ccw");
+        let area = Rect::from_center_size(
+            body.center() + vec2(0., 44.),
+            vec2(reconnect.width(&content), sp::ROW),
+        );
+        if reconnect.at(&content, area, "reconnect").clicked() {
             app.reconnect(host);
         }
     }

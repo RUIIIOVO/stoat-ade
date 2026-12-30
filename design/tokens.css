@@ -7,19 +7,30 @@
 :root {
   color-scheme: light;
   --canvas: #ffffff;
-  --surface: #fff;
-  --panel: #f3f4f6;
-  --soft: #f7f8fa;
-  --ink: #202227;
-  --muted: #61656e;
-  --subtle: #797e88;
-  --accent: #246bd2;
-  --selected: #e7f0ff;
-  --positive: #168065;
-  --negative: #c44746;
-  --status-done: #2879ed;
-  --status-error: #e54644;
-  --status-waiting: #eeb516;
+  --surface: #ffffff;
+  --panel: #f2f4f8;
+  --soft: #f7f8fb;
+  --ink: #1f2531;
+  --muted: #596476;
+  --subtle: #697588;
+
+  /* 每种模式只定义一个品牌蓝，其余蓝色由它与界面底色混合。 */
+  --primary: #305ebc;
+  --on-primary: #ffffff;
+  --primary-hover: color-mix(in srgb, var(--primary) 91%, #000000);
+  --primary-pressed: color-mix(in srgb, var(--primary) 82%, #000000);
+  --accent: var(--primary);
+  --focus: color-mix(in srgb, var(--accent) 86%, var(--surface));
+  --selected: color-mix(in srgb, var(--primary) 11%, var(--canvas));
+  --message: color-mix(in srgb, var(--primary) 7%, var(--canvas));
+  --positive: #13775f;
+  --negative: #b63840;
+  --danger: #bc3640;
+  --danger-hover: color-mix(in srgb, var(--danger) 88%, #000000);
+  --on-danger: #ffffff;
+  --status-done: var(--accent);
+  --status-error: #d63e4a;
+  --status-waiting: #db9a1e;
   --claude: #d97757;
   --line: color-mix(in srgb, var(--muted) 14%, transparent);
   --outline: color-mix(in srgb, var(--muted) 24%, transparent);
@@ -34,6 +45,9 @@
 
   /* 先按关系分组。细节 < 同一动作 < 同一行 < 内容块 < 分组 < 分区。 */
   --detail-gap: var(--s1);
+  --list-row-gap: var(--detail-gap);
+  --scroll-handle: var(--s2);
+  --scroll-gap: var(--control-gap);
   --control-gap: var(--s2);
   --item-gap: var(--s3);
   --block-gap: var(--s4);
@@ -111,8 +125,6 @@
   --session-menu-radius: var(--menu-radius);
   --session-menu-icon: var(--s4);
   --session-menu-divider: var(--s4);
-  --session-dialog-width: var(--dialog-width);
-  --session-dialog-radius: var(--radius-dialog);
   --picker-width: 600px;
   --picker-height: 576px;
   --picker-filter-width: 128px;
@@ -122,10 +134,17 @@
   --menu-inset: var(--control-gap);
   --menu-radius: calc(var(--radius) + var(--menu-inset));
   --card-inset: var(--field-gap);
-  --dialog-inset: var(--group-gap);
-  --dialog-width: 368px;
+  /* 桌面弹窗的宽度包括内边距。 */
+  --dialog-inset: var(--field-gap);
+  --dialog-width: 416px;
+  --dialog-compact: 368px;
+  --dialog-wide: 448px;
+  --notice-width: 464px;
   --dialog-header: var(--s6);
-  --dialog-action-gap: var(--group-gap);
+  --dialog-field: var(--s9);
+  --dialog-action: var(--s8);
+  --dialog-icon: var(--s4);
+  --dialog-action-gap: var(--field-gap);
 
   --caption: 12px; --secondary: 13px; --ui: 14px; --body: 16px; --title: 18px;
   --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
@@ -175,20 +194,22 @@
 }
 :root[data-theme=dark] {
   color-scheme: dark;
-  --canvas: #202226;
-  --surface: #2b2e34;
-  --panel: #16181b;
-  --soft: #26292e;
-  --ink: #e4eaf2;
-  --muted: #a6b2c4;
-  --subtle: #93a1b7;
-  --accent: #89bcff;
-  --selected: #203958;
-  --positive: #67ceac;
-  --negative: #ff9490;
-  --status-done: #68aaff;
-  --status-error: #ff7371;
-  --status-waiting: #ffd052;
+  --canvas: #1c1f25;
+  --surface: #282c34;
+  --panel: #14171c;
+  --soft: #22262e;
+  --ink: #e8ecf3;
+  --muted: #aab3c2;
+  --subtle: #929eaf;
+  --primary: #3e66bf;
+  --primary-hover: color-mix(in srgb, var(--primary) 94%, #ffffff);
+  --accent: color-mix(in srgb, var(--primary) 53%, #ffffff);
+  --selected: color-mix(in srgb, var(--primary) 28%, var(--canvas));
+  --message: color-mix(in srgb, var(--primary) 16%, var(--canvas));
+  --positive: #72cbb2;
+  --negative: #fa989c;
+  --status-error: #fa7b84;
+  --status-waiting: #f3c76a;
   --shadow: 0 4px 16px #0002;
 }
 @media (max-width:1160px) {

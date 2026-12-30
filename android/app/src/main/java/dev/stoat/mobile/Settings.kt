@@ -330,11 +330,11 @@ private fun Toggle(title: String, checked: Boolean, set: (Boolean) -> Unit) {
         Text(title, Modifier.weight(1f).padding(end = Spacing.controlGap), fontSize = 14.sp)
         Box(
             Modifier.size(40.dp, 24.dp)
-                .background(if (checked) colors.accent else colors.subtle.copy(.45f), CircleShape)
+                .background(if (checked) colors.primary else colors.subtle.copy(.45f), CircleShape)
                 .padding(Spacing.detailGap),
             contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart,
         ) {
-            Box(Modifier.size(16.dp).background(Color.White, CircleShape))
+            Box(Modifier.size(16.dp).background(colors.onPrimary, CircleShape))
         }
     }
 }

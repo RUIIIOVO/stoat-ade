@@ -365,8 +365,8 @@ struct PreferencesView: View {
 private struct ThemeSample: View {
     let theme: String
     var body: some View {
-        let light = Color(red: 0.945, green: 0.957, blue: 0.973)
-        let dark = Color(red: 0.11, green: 0.13, blue: 0.155)
+        let light = Ink.color((ThemeColors.panel.light, ThemeColors.panel.light))
+        let dark = Ink.color((ThemeColors.canvas.dark, ThemeColors.canvas.dark))
         Canvas { context, size in
             let frame = CGRect(origin: .zero, size: size)
             context.fill(Path(frame), with: .color(theme == "dark" ? dark : light))

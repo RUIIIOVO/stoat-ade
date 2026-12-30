@@ -4,7 +4,7 @@ use crate::{
     app::{App, Kind},
     visual::{icon, palette},
 };
-use egui::{Align2, Color32, CornerRadius, FontId, Rect, Shape, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, CornerRadius, FontId, Rect, Shape, StrokeKind, Ui, pos2, vec2};
 use stoat_link::preferences::Preferences;
 
 pub(super) fn general(ui: &mut Ui, s: &mut Settings) {
@@ -50,12 +50,13 @@ pub(super) fn general(ui: &mut Ui, s: &mut Settings) {
 }
 
 fn theme_sample(ui: &Ui, r: Rect, theme: Appearance) {
-    let light = Color32::from_rgb(241, 244, 248);
-    let dark = Color32::from_rgb(28, 32, 39);
+    let day = crate::visual::theme(false);
+    let night = crate::visual::theme(true);
+    let (light, dark) = (day.panel, night.canvas);
     let ink = match theme {
-        Appearance::Light => Color32::from_rgb(32, 42, 57),
-        Appearance::Dark => Color32::from_rgb(222, 228, 236),
-        Appearance::System => Color32::from_rgb(97, 111, 130),
+        Appearance::Light => day.ink,
+        Appearance::Dark => night.ink,
+        Appearance::System => day.muted,
     };
     let painter = ui.painter();
     painter.rect_filled(

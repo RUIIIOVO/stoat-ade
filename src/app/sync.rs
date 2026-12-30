@@ -179,6 +179,15 @@ impl App {
         }
     }
     pub fn reconnect(&mut self, id: u64) {
+        if let Some(issue) = self.offline {
+            if issue == Offline::Disconnected {
+                self.offline = Some(Offline::Reconnecting);
+                self.backend.request(Request::Refresh);
+            } else if issue != Offline::Reconnecting {
+                self.offline_expanded = true;
+            }
+            return;
+        }
         if self.online(id) {
             self.available.remove(&id);
             self.backend.request(Request::Discover(id, machine(id)));
@@ -429,7 +438,15 @@ impl App {
     }
 
     fn reconcile(&mut self, snapshot: Snapshot) {
-        self.offline = None;
+        if self.offline.take().is_some() {
+            self.offline_expanded = false;
+            self.notify(Notice::new(
+                NoticeKind::Success,
+                self.state
+                    .settings
+                    .t("本机终端服务已恢复", "Local terminal service reconnected"),
+            ));
+        }
         let mut online = HashSet::from([0]);
         for h in &self.state.settings.hosts {
             if h.id != 0
@@ -450,10 +467,13 @@ impl App {
             if host != 0
                 && let Some(h) = self.host(host)
             {
-                self.notice(format!(
-                    "{} · {}",
-                    h.name,
-                    self.state.settings.t("已连接", "Connected")
+                self.notify(Notice::new(
+                    NoticeKind::Success,
+                    format!(
+                        "{} · {}",
+                        h.name,
+                        self.state.settings.t("已连接", "Connected")
+                    ),
                 ));
             }
             self.available.remove(&host);
@@ -626,7 +646,12 @@ impl App {
                             "Finish the prompt in the target terminal first. Your draft is saved.",
                         )
                         .to_owned(),
-                    _ => error,
+                    _ => s
+                        .t(
+                            "无法确认消息是否送达，请先核对会话记录。",
+                            "Delivery is uncertain. Check the conversation before sending again.",
+                        )
+                        .to_owned(),
                 };
                 self.reject(message)
             }
@@ -640,13 +665,14 @@ impl App {
                 Event::Delivery(ticket, result) => self.delivery(ticket, result),
                 Event::InterruptedSwitch(ids) => {
                     let names = ids.join(", ");
-                    self.notice(if self.state.settings.zh() {
-                        format!("模型切换中断。请在 Herdr 检查终端 {names}，确认后再继续。")
-                    } else {
-                        format!(
-                            "Model switch interrupted. Check {names} in Herdr before continuing."
-                        )
-                    });
+                    let s = &self.state.settings;
+                    self.failure(
+                        s.t(
+                            "模型切换中断，请先在 Herdr 核对终端。",
+                            "Model switch interrupted. Check the terminals in Herdr.",
+                        ),
+                        names,
+                    );
                 }
                 Event::Configured(id) => {
                     self.configuring.remove(&id);
@@ -692,12 +718,12 @@ impl App {
                     {
                         // Avoid repeatedly launching a replacement on every refresh.
                         pane.codex_thread = Some(thread);
-                        self.notice(format!(
-                            "{} {reason}",
+                        self.failure(
                             self.state
                                 .settings
-                                .t("未能保留原窗格。", "Could not preserve the original pane.")
-                        ));
+                                .t("未能保留原窗格", "Could not preserve the original pane"),
+                            reason,
+                        );
                     }
                 }
                 Event::Kept(id) => {
@@ -724,7 +750,7 @@ impl App {
                             "未能结束全部会话，未完成的条目已保留。",
                             "Could not end all sessions. Remaining entries were kept.",
                         );
-                        self.notice(format!("{msg} {error}"));
+                        self.failure(msg, error);
                     } else if self.state.spaces.iter().any(|p| p.id == id)
                         && !self.state.remove_project(id)
                     {
@@ -750,7 +776,11 @@ impl App {
                     }
                 }
                 Event::Offline(e) => {
-                    self.offline = Some(e);
+                    let issue = Offline::classify(&e);
+                    if self.offline != Some(issue) {
+                        self.offline = Some(issue);
+                        self.offline_expanded = false;
+                    }
                     self.connected.clear();
                     self.available.clear();
                     for id in self.attached.drain() {
@@ -764,7 +794,14 @@ impl App {
                         self.state.forget(id);
                         self.save_workspace();
                     }
-                    self.notice(error);
+                    if !self.service_offline() {
+                        self.failure(
+                            self.state
+                                .settings
+                                .t("无法启动会话", "Could not start the session"),
+                            error,
+                        );
+                    }
                 }
                 Event::InvalidPath(id, path) => {
                     self.launching.remove(&id);
@@ -772,10 +809,23 @@ impl App {
                         self.state.forget(id);
                         self.save_workspace();
                     }
-                    self.notice(format!(
-                        "{} {path}",
-                        self.state.settings.t("目录不存在", "Directory not found")
-                    ));
+                    self.failure(
+                        self.state
+                            .settings
+                            .t("工作目录不存在", "Working directory not found"),
+                        path,
+                    );
+                }
+                Event::ConnectFailed(host, reason) => {
+                    if let Some(h) = self.host(host) {
+                        let s = &self.state.settings;
+                        let message = if s.zh() {
+                            format!("无法连接主机「{}」", h.name)
+                        } else {
+                            format!("Cannot connect to {}", h.name)
+                        };
+                        self.notify(Notice::new(NoticeKind::Error, message).detail(reason));
+                    }
                 }
                 Event::Failed(e) if e.starts_with("configure:") && self.state.settings.zh() => {
                     self.notice(match e.trim_start_matches("configure: ") {
@@ -791,7 +841,28 @@ impl App {
                         _ => "未能应用模型或推理强度设置，请检查智能体状态。",
                     });
                 }
-                Event::Failed(e) => self.notice(e),
+                Event::Failed(e) if e == "Herdr is offline" && self.service_offline() => {}
+                Event::Failed(e) => {
+                    let s = &self.state.settings;
+                    let title = match e.as_str() {
+                        "Remote host is offline or has changed" => s.t(
+                            "远程主机已断开或配置已更改。",
+                            "The remote host is offline or has changed.",
+                        ),
+                        "The terminal has closed or changed" => {
+                            s.t("终端已关闭或已更换。", "The terminal closed or changed.")
+                        }
+                        "The agent is no longer running in this terminal" => s.t(
+                            "这个终端中的智能体已停止。",
+                            "The agent in this terminal has stopped.",
+                        ),
+                        _ if e.starts_with("configure:") => {
+                            s.t("未能应用模型设置", "Could not apply model settings")
+                        }
+                        _ => s.t("终端操作失败", "Terminal operation failed"),
+                    };
+                    self.failure(title, e);
+                }
                 Event::Attached(id, w, h) => {
                     self.attaching.remove(&id);
                     if self

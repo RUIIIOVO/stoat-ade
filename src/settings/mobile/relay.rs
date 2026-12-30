@@ -177,7 +177,6 @@ fn input(ui: &mut Ui, label: &str, value: &mut String, hint: &str, secret: bool)
             .password(secret)
             .hint_text(hint)
             .char_limit(8192),
-        true,
     )
     .changed()
 }
