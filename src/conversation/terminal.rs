@@ -1,6 +1,7 @@
 //! The attached Herdr terminal owns interrogation replies, process lifetime,
 //! paste mode and input. This screen holds only local presentation state.
-use crate::app::App;
+mod cells;
+use crate::app::{App, Kind};
 use crate::dialog::{self, Button, Size};
 use crate::settings::{self, Cursor, Settings};
 use crate::visual::{Palette, palette};
@@ -21,6 +22,7 @@ pub(super) struct Terminal {
     prompt_dirty: bool,
     interactive_prompt: bool,
     resume_locked: bool,
+    pub(super) login_required: bool,
     pub(super) pending_paste: Option<Vec<u8>>,
 }
 
@@ -46,6 +48,7 @@ impl Terminal {
             prompt_dirty: true,
             interactive_prompt: false,
             resume_locked: false,
+            login_required: false,
             pending_paste: None,
         }
     }
@@ -60,6 +63,7 @@ impl Terminal {
     pub(super) fn interactive_prompt(&mut self) -> bool {
         if self.prompt_dirty {
             let content = self.live_screen();
+            self.login_required = stoat_herdr::claude_login_required(&content);
             self.resume_locked = stoat_herdr::codex_resume_locked(&content);
             self.interactive_prompt = super::interactive_prompt(&content);
             self.prompt_dirty = false;
@@ -70,6 +74,10 @@ impl Terminal {
     pub(super) fn resume_locked(&mut self) -> bool {
         self.interactive_prompt();
         self.resume_locked
+    }
+
+    pub(super) fn claude_suggestion(&self, text: &str) -> bool {
+        stoat_herdr::claude_suggestion(self.parser.screen(), text)
     }
 
     pub(super) fn live_screen(&mut self) -> String {
@@ -374,13 +382,20 @@ impl Terminal {
         if !bytes.is_empty() {
             app.write(id, bytes);
         }
-        self.paint(ui, &app.state.settings, body, cell_size, font, focused);
+        self.paint(
+            ui,
+            (&app.state.settings, app.state.panes[&id].kind),
+            body,
+            cell_size,
+            font,
+            focused,
+        );
     }
 
     fn paint(
         &self,
         ui: &Ui,
-        settings: &Settings,
+        (settings, kind): (&Settings, Kind),
         body: Rect,
         cell_size: Vec2,
         font: FontId,
@@ -396,6 +411,9 @@ impl Terminal {
                 cell_size,
             )
         };
+        let cell_layer = p.add(egui::Shape::Noop);
+        let mut mesh = egui::Mesh::default();
+        let scale = ui.ctx().pixels_per_point();
         for row in 0..rows.get() {
             let mut col = 0;
             while col < cols.get() {
@@ -435,39 +453,21 @@ impl Terminal {
                 }
                 let mut rect = cell_rect(row, col);
                 rect.max.x = rect.min.x + cell_size.x * f32::from(width);
-                let mut fg = color(cell.fgcolor(), colors.ink, &colors);
-                let mut bg = color(cell.bgcolor(), colors.canvas, &colors);
-                // Applications often assume a dark terminal and use bright
-                // foregrounds without specifying a background (or vice versa).
-                // Preserve explicit pairs, adapt only the implicit channel.
-                if cell.bgcolor() == Color::Default
-                    && cell.fgcolor() != Color::Default
-                    && (fg.intensity() - bg.intensity()).abs() < 0.23
-                {
-                    fg = super::mix(fg, colors.ink, 0.65);
-                } else if cell.fgcolor() == Color::Default
-                    && cell.bgcolor() != Color::Default
-                    && (fg.intensity() - bg.intensity()).abs() < 0.23
-                {
-                    fg = colors.canvas;
-                }
-                if cell.inverse() {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
-                if cell.dim() {
-                    fg = super::mix(fg, bg, 0.36);
-                }
+                let (mut fg, mut bg) = cells::colors(cell, kind, &colors);
                 if selection {
                     bg = colors.selected;
                     fg = colors.ink;
                 }
                 if bg != colors.canvas {
-                    p.rect_filled(rect, 0., bg);
+                    cells::fill(&mut mesh, rect, bg, scale);
                 }
                 if cell.underline() {
                     p.hline(rect.x_range(), rect.bottom() - 1., (1., fg));
                 }
-                if !content.is_empty() && content != " " {
+                if !content.is_empty()
+                    && content != " "
+                    && !cells::block(&mut mesh, rect, content, fg, scale)
+                {
                     p.text(
                         rect.center(),
                         Align2::CENTER_CENTER,
@@ -487,6 +487,9 @@ impl Terminal {
                 }
                 col += width.max(1);
             }
+        }
+        if !mesh.is_empty() {
+            p.set(cell_layer, egui::Shape::mesh(mesh));
         }
         let (row, col) = screen.cursor_position();
         let caret = cell_rect(row, col.min(cols.get() - 1));

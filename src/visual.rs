@@ -550,6 +550,7 @@ fn system_fonts() -> SystemFonts {
             index: 0,
         });
     let fallback = [
+        "ZapfDingbatsITC",
         "AppleSDGothicNeo-Regular",
         "HiraginoSans-W3",
         "HelveticaNeue",
