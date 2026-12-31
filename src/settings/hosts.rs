@@ -33,7 +33,8 @@ impl Form {
     fn changes_target(&self, s: &Settings) -> bool {
         s.hosts.iter().any(|h| {
             Some(h.id) == self.id
-                && (h.address != self.address.trim() || self.port.parse().ok() != Some(h.port))
+                && (h.address != self.address.trim()
+                    || integer(&self.port, 1..=u16::MAX) != Some(h.port))
         })
     }
     fn validate(&self, s: &Settings) -> Result<Host, &'static str> {
@@ -54,11 +55,7 @@ impl Form {
                 "Enter an SSH alias or user@host. Use the port field for the port.",
             ));
         }
-        let port = self
-            .port
-            .parse::<u16>()
-            .ok()
-            .filter(|&v| v != 0)
+        let port = integer(&self.port, 1..=u16::MAX)
             .ok_or(s.t("端口范围为 1 到 65535。", "Use a port from 1 to 65535."))?;
         let previous = s
             .hosts
@@ -458,7 +455,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut App) {
                 .enumerate()
                 {
                     if index == 2 {
-                        let divider = row_rect(ui, 8.);
+                        let divider = row_rect(ui, sp::CONTROL_GAP);
                         ui.painter()
                             .hline(divider.x_range(), divider.center().y, (1., p.line));
                     }
@@ -484,14 +481,15 @@ pub(super) fn show(ui: &mut Ui, app: &mut App) {
                     };
                     icon(
                         ui.painter(),
-                        r.left_center() + vec2(20., 0.),
+                        r.left_center() + vec2(sp::OPTION_INSET + sp::SESSION_MENU_ICON / 2., 0.),
                         glyph,
-                        16.,
+                        sp::SESSION_MENU_ICON,
                         color,
                     );
                     text(
                         ui,
-                        r.left_center() + vec2(40., 0.),
+                        r.left_center()
+                            + vec2(sp::OPTION_INSET + sp::SESSION_MENU_ICON + sp::ITEM_GAP, 0.),
                         Align2::LEFT_CENTER,
                         label,
                         14.,
@@ -578,7 +576,16 @@ pub(super) fn edit(ctx: &Context, app: &mut App, form: &mut Form) -> bool {
                 vec2(port_width, 0.),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    changed |= input(ui, s.t("端口", "Port"), "22", &mut form.port, 5, false);
+                    dialog::label(ui, s.t("端口", "Port"));
+                    changed |= integer_field(
+                        ui,
+                        &mut form.port,
+                        "22",
+                        s.t("端口范围为 1 到 65535。", "Use a port from 1 to 65535."),
+                        1..=u64::from(u16::MAX),
+                        false,
+                    )
+                    .changed();
                 },
             );
         });

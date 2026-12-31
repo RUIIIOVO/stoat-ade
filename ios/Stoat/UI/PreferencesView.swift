@@ -188,7 +188,7 @@ struct PreferencesView: View {
                 Spacer(minLength: 0)
                 StoatIcon("chevron-down", size: 14).foregroundStyle(Ink.muted)
             }
-            .padding(.horizontal, Spacing.fieldInset).frame(width: kind == nil ? width : Spacing.agentField, height: Spacing.formHeight)
+            .padding(.horizontal, Spacing.selectorInset).frame(width: kind == nil ? width : Spacing.agentField, height: Spacing.formHeight)
             .background(Ink.surface, in: .rect(cornerRadius: 8))
             .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line) }
             .foregroundStyle(Ink.text)

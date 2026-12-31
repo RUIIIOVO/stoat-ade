@@ -12,10 +12,6 @@ use egui::{
 const CONTROL_RADIUS: u8 = sp::COMPOSER_CONTROL_RADIUS as u8;
 const METER: f32 = 16.;
 
-fn menu_frame(ui: &Ui) -> egui::Frame {
-    crate::visual::popup_frame(ui.style(), sp::MENU_INSET).corner_radius(sp::MENU_RADIUS)
-}
-
 // egui puts explicit line-height padding below the glyphs and stretches the
 // caret to that height. Keep the natural font box for editing and center it
 // inside each line, including the empty row after a trailing newline.
@@ -246,7 +242,7 @@ fn add_menu(ui: &mut Ui, app: &mut App, id: u64, rect: Rect, c: Palette) {
         == 0;
     let mut pick = None;
     Popup::menu(&button)
-        .frame(menu_frame(ui))
+        .frame(crate::controls::menu_frame(ui.style(), c.surface))
         .align(egui::RectAlign::TOP_START)
         .gap(sp::MENU_GAP)
         .width(216.)
@@ -280,13 +276,13 @@ fn add_menu(ui: &mut Ui, app: &mut App, id: u64, rect: Rect, c: Palette) {
                 }
                 icon(
                     ui.painter(),
-                    row.left_center() + vec2(sp::ROW_INSET + sp::TREE_ICON * 0.5, 0.),
+                    row.left_center() + vec2(sp::OPTION_INSET + sp::TREE_ICON * 0.5, 0.),
                     name,
                     18.,
                     c.muted,
                 );
                 ui.painter().text(
-                    row.left_center() + vec2(sp::ROW_INSET + sp::TREE_ICON + sp::ITEM_GAP, 0.),
+                    row.left_center() + vec2(sp::OPTION_INSET + sp::TREE_ICON + sp::ITEM_GAP, 0.),
                     Align2::LEFT_CENTER,
                     title,
                     FontId::proportional(14.),
@@ -784,13 +780,12 @@ fn choice_menu(
     levels: &[String],
     c: Palette,
 ) -> Option<usize> {
-    let cursor_id = button.id.with("cursor");
     let opening = button.clicked();
     let mut choose = None;
     let menu_width = if i == 0 { 232. } else { 168. };
     Popup::menu(button)
         .open_memory(None)
-        .frame(menu_frame(ui))
+        .frame(crate::controls::menu_frame(ui.style(), c.surface))
         .align(egui::RectAlign::TOP_START)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .gap(sp::MENU_GAP)
@@ -798,43 +793,20 @@ fn choice_menu(
         .show(|ui| {
             ui.set_width(menu_width - 2. * sp::MENU_INSET);
             let n = options.len();
-            let mut cursor = ui
-                .data(|d| d.get_temp::<usize>(cursor_id))
-                .unwrap_or_default()
-                .min(n - 1);
-            let mut moved = opening;
-            if opening {
-                cursor = selected.unwrap_or(0);
-            } else {
-                ui.input_mut(|input| {
-                    for (key, next) in [
-                        (Key::ArrowDown, (cursor + 1) % n),
-                        (Key::ArrowUp, (cursor + n - 1) % n),
-                        (Key::Home, 0),
-                        (Key::End, n - 1),
-                    ] {
-                        if input.consume_key(Modifiers::NONE, key) {
-                            cursor = next;
-                            moved = true;
-                            break;
-                        }
-                    }
-                    if input.consume_key(Modifiers::NONE, Key::Enter) {
-                        choose = Some(cursor);
-                    }
-                });
-            }
             ui.spacing_mut().item_spacing.y = 0.;
             let caption = ui.allocate_space(vec2(ui.available_width(), sp::HIT)).1;
             ui.painter().text(
-                caption.left_center() + vec2(sp::ROW_INSET, 0.),
+                caption.left_center() + vec2(sp::OPTION_INSET, 0.),
                 Align2::LEFT_CENTER,
                 caption_text,
                 FontId::proportional(12.),
                 c.muted,
             );
             ui.add_space(sp::DETAIL_GAP);
-            let rows = (((button.rect.top() - sp::HIT - 2. * sp::MENU_INSET - 2. * sp::CONTROL_GAP)
+            let rows = (((button.rect.top()
+                - sp::HIT
+                - 2. * crate::controls::MENU_PADDING_Y
+                - 2. * sp::CONTROL_GAP)
                 / sp::MENU_ROW)
                 .floor() as usize)
                 .clamp(3, 9);
@@ -847,6 +819,7 @@ fn choice_menu(
                     egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
                 })
                 .show(ui, |ui| {
+                    let mut list = crate::controls::ChoiceList::new(ui);
                     for (index, (key, text)) in options.iter().enumerate() {
                         let (area, row) = ui.allocate_exact_size(
                             vec2(ui.available_width(), sp::MENU_ROW),
@@ -862,13 +835,8 @@ fn choice_menu(
                                 *text,
                             )
                         });
-                        ui.painter().rect_filled(
-                            crate::visual::list_highlight(area),
-                            CONTROL_RADIUS,
-                            crate::visual::tint(&row, c.hover),
-                        );
                         let color = if chosen { c.accent } else { c.ink };
-                        let mut inset = sp::ROW_INSET;
+                        let mut inset = sp::OPTION_INSET;
                         if i == 1 {
                             effort_meter(
                                 ui.painter(),
@@ -877,7 +845,7 @@ fn choice_menu(
                                 levels,
                                 if chosen { c.accent } else { c.muted },
                             );
-                            inset += METER + sp::CONTROL_GAP;
+                            inset += METER + sp::OPTION_GAP;
                         }
                         let mut title = egui::text::LayoutJob::simple_singleline(
                             text.to_string(),
@@ -887,9 +855,9 @@ fn choice_menu(
                         title.wrap = egui::text::TextWrapping::truncate_at_width(
                             (area.width()
                                 - inset
-                                - sp::ROW_INSET
+                                - sp::OPTION_INSET
                                 - sp::MENU_TRAILING
-                                - sp::CONTROL_GAP)
+                                - sp::OPTION_GAP)
                                 .max(1.),
                         );
                         let label = ui.painter().layout_job(title);
@@ -905,27 +873,16 @@ fn choice_menu(
                             icon(
                                 ui.painter(),
                                 area.right_center()
-                                    - vec2(sp::ROW_INSET + sp::MENU_TRAILING / 2., 0.),
+                                    - vec2(sp::OPTION_INSET + sp::MENU_TRAILING / 2., 0.),
                                 "check",
-                                15.,
+                                sp::MENU_TRAILING,
                                 c.accent,
                             );
                         }
-                        if moved && index == cursor {
-                            // The menu already consumed the arrow key; avoid a second
-                            // directional focus move at the end of this frame.
-                            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
-                            row.request_focus();
-                            row.scroll_to_me(None);
-                        } else if !moved && row.has_focus() {
-                            cursor = index;
-                        }
-                        if row.clicked() {
-                            choose = Some(index);
-                        }
+                        list.add(index, row, chosen);
                     }
+                    choose = list.finish(ui, opening, c.hover);
                 });
-            ui.data_mut(|d| d.insert_temp(cursor_id, cursor));
             if choose.is_some() {
                 ui.close();
                 button.request_focus();

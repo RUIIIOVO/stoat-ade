@@ -131,7 +131,11 @@
   --picker-key-height: var(--s5);
   --picker-indent: var(--block-gap);
   --picker-section-gap: var(--item-gap);
+  /* 菜单项的留白从高亮边缘算起。选择框没有这层高亮，直接对齐内容列。 */
   --menu-inset: var(--control-gap);
+  --option-inset: var(--row-inset);
+  --selector-inset: calc(var(--menu-inset) + var(--option-inset));
+  --option-gap: var(--control-gap);
   --menu-radius: calc(var(--radius) + var(--menu-inset));
   --card-inset: var(--field-gap);
   /* 桌面弹窗的宽度包括内边距。 */
@@ -180,11 +184,10 @@
   --settings-field: 144px;
   --agent-field: 176px;
   --form-height: var(--s10);
-  --menu-row: var(--row);
+  --menu-row: calc(var(--hit) + var(--list-row-gap));
   --menu-gap: var(--detail-gap);
   --menu-trailing: var(--s4);
-  --option-inset: var(--detail-gap);
-  --field-inset: calc(var(--menu-inset) + var(--option-inset));
+  --field-inset: var(--item-gap);
   --bubble-inset: var(--block-gap);
   --bubble-vertical: var(--control-gap);
   --rule: 1px;
@@ -222,7 +225,7 @@
     --composer-radius: var(--s4); --send-face: var(--s9);
     --settings-inset: var(--s3); --settings-field: 128px; --settings-row: 60px;
     --agent-field: 168px; --form-height: var(--s11);
-    --menu-row: var(--s12); --bubble-inset: var(--s3);
+    --option-inset: var(--control-gap); --bubble-inset: var(--s3);
     --window-inset: 0px; --pane-gap: 0px; --pane-radius: 0px; --pad: var(--s4); --gutter: var(--s4); --card-inset: var(--s4);
     --dialog-inset: var(--s5); --turn-gap: var(--s8); --reply-gap: var(--s4);
     --section-gap: var(--s6); --group-gap: var(--s5);

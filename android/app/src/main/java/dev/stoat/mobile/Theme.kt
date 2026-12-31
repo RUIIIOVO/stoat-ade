@@ -248,7 +248,7 @@ internal fun ChoiceField(
                 .clip(shape).background(colors.surface)
                 .border(1.dp, if (expanded) colors.outline else colors.line, shape)
                 .clickable(role = Role.DropdownList) { expanded = true }
-                .padding(horizontal = Spacing.fieldInset),
+                .padding(horizontal = Spacing.selectorInset),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ChoiceLabel(value, label, agents)
@@ -259,7 +259,7 @@ internal fun ChoiceField(
             onDismissRequest = { expanded = false },
             modifier = Modifier.width(fieldWidth),
             containerColor = colors.panel,
-            shape = RoundedCornerShape(12.dp),
+            shape = RoundedCornerShape(Spacing.menuRadius),
             tonalElevation = 0.dp,
             offset = androidx.compose.ui.unit.DpOffset(0.dp, Spacing.menuGap),
         ) {
@@ -274,7 +274,7 @@ internal fun ChoiceField(
                             expanded = false
                             set(key)
                         }
-                        .padding(horizontal = Spacing.fieldInset - Spacing.menuInset),
+                        .padding(horizontal = Spacing.optionInset),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     ChoiceLabel(key, title, agents)
@@ -291,10 +291,10 @@ private fun RowScope.ChoiceLabel(key: String, title: String, agents: Boolean) {
     if (agents) {
         if (key.isBlank()) Glyph(R.drawable.ic_monitor, 20)
         else AgentIcon(key, active = true)
-        Spacer(Modifier.width(Spacing.controlGap))
+        Spacer(Modifier.width(Spacing.optionGap))
     }
     Text(
-        title, Modifier.weight(1f).padding(end = Spacing.controlGap),
+        title, Modifier.weight(1f).padding(end = Spacing.optionGap),
         fontSize = 14.sp, color = colors.ink, maxLines = 1, overflow = TextOverflow.Ellipsis,
     )
 }

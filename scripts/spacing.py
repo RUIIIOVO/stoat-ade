@@ -9,6 +9,7 @@ TOKENS = """detail-gap control-gap item-gap block-gap group-gap section-gap
 tree-indent tree-icon action-face rail-inset row-inset menu-inset dialog-inset reply-gap
 turn-gap field-gap gutter settings-gap settings-inset settings-row settings-field
 settings-width agent-field form-height menu-row menu-gap menu-trailing
+menu-radius selector-inset option-inset option-gap
 field-inset bubble-inset bubble-vertical hit row bar
 composer-inset composer-text-inset composer-row-gap composer-tool-gap
 composer-radius composer-control-radius composer-line composer-limit send-face""".split()
@@ -60,7 +61,7 @@ desktop_tokens = """grid-unit list-row-gap scroll-handle scroll-gap window-inset
 title-inset title-hit title-action-gap title-cluster-gap title-label-inset title-stack-height
 title-icon title-trailing rail rail-compact rail-narrow drawer-width rail-brand-size
 rail-shortcut-row rail-shortcut-gap rail-row-gap rail-divider-gap rail-project-gap rail-host-gap rail-footer-row
-radius radius-panel radius-dialog menu-radius option-inset compact-gutter overlay-gap
+radius radius-panel radius-dialog compact-gutter overlay-gap
 dialog-width dialog-compact dialog-wide notice-width dialog-header dialog-field dialog-action dialog-icon dialog-action-gap settings-header
 picker-width picker-height picker-filter-width picker-key-height picker-indent picker-section-gap
 choice-width choice-inset choice-row choice-radius project-row project-compact-row project-row-gap

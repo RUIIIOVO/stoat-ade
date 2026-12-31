@@ -1,13 +1,12 @@
 //! Desktop preferences. Only `Settings` belongs to the saved workspace.
 //! Dialogs, the search query and partially recorded shortcuts stay local to this view.
-mod controls;
+use crate::controls;
 mod hosts;
 mod keys;
 mod mobile;
 pub(crate) use mobile::RelayForm;
 mod pages;
 mod sync;
-pub(crate) use controls::{choose, edit_field};
 pub use keys::dispatch;
 
 use crate::spacing as sp;
@@ -107,8 +106,8 @@ impl Default for Settings {
             auto_focus_input: true,
             send_with_command: false,
             start_terminal: false,
-            chat_size: 16.,
-            terminal_size: 14.,
+            chat_size: Self::DEFAULT_CHAT_SIZE,
+            terminal_size: Self::DEFAULT_TERMINAL_SIZE,
             line_height: 1.5,
             ligatures: false,
             cursor: Cursor::Block,
@@ -119,6 +118,8 @@ impl Default for Settings {
 }
 
 impl Settings {
+    const DEFAULT_CHAT_SIZE: f32 = 16.;
+    const DEFAULT_TERMINAL_SIZE: f32 = 14.;
     pub fn zh(&self) -> bool {
         static SYSTEM_ZH: LazyLock<bool> = LazyLock::new(|| {
             sys_locale::get_locale().is_some_and(|locale| {
@@ -533,7 +534,9 @@ pub fn show(ui: &mut Ui, app: &mut App, offset: egui::Vec2) {
         && !Popup::is_any_open(&ctx)
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
     {
-        if app.settings_ui.section == Section::Account && app.settings_ui.sync.dismiss() {
+        if cancel_number_edit(&ctx)
+            || (app.settings_ui.section == Section::Account && app.settings_ui.sync.dismiss())
+        {
             ctx.request_repaint();
         } else {
             app.close_settings();

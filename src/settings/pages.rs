@@ -177,6 +177,7 @@ pub(super) fn appearance(ui: &mut Ui, s: &mut Settings) {
             "chat-size",
             &mut s.chat_size,
             Preferences::CHAT_SIZES,
+            Settings::DEFAULT_CHAT_SIZE,
             zh,
         );
     });
@@ -298,6 +299,7 @@ pub(super) fn terminal(ui: &mut Ui, s: &mut Settings) {
             "terminal-size",
             &mut s.terminal_size,
             Preferences::TERMINAL_SIZES,
+            Settings::DEFAULT_TERMINAL_SIZE,
             zh,
         );
         let rect = row(ui, s.t("行高", "Line height"), false);
@@ -424,7 +426,7 @@ mod tests {
             (terminal, 496., 112.),
         ] {
             let ctx = egui::Context::default();
-            let pos = pos2(x, y);
+            let pos = pos2(x - sp::HIT - sp::CONTROL_GAP, y);
             let button = |pressed| egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,

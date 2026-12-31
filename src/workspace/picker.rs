@@ -532,7 +532,7 @@ impl Picker {
                             .map(|h| (Some(h.id), h.label(&app.state.settings))),
                     );
                     let old = self.host;
-                    crate::settings::choose(ui, filter, "host-filter", &mut self.host, &options);
+                    crate::controls::choose(ui, filter, "host-filter", &mut self.host, &options);
                     reset |= old != self.host;
                 }
                 let x = header.left() + sp::ROW_INSET + sp::TREE_ICON + sp::CONTROL_GAP;

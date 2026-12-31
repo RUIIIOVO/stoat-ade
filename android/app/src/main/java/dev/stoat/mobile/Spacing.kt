@@ -31,6 +31,10 @@ internal object Spacing {
     val menuRow = 48.dp
     val menuGap = 4.dp
     val menuTrailing = 16.dp
+    val menuRadius = 16.dp
+    val selectorInset = 16.dp
+    val optionInset = 8.dp
+    val optionGap = 8.dp
     val fieldInset = 12.dp
     val bubbleInset = 12.dp
     val bubbleVertical = 8.dp

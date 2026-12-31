@@ -1,7 +1,10 @@
 //! Private settings only live in the running process. Never put them in
 //! workspace preferences, QR codes or the setup prompt.
 use super::{Settings, button, group, left_box, palette, paragraph, right_box, row_rect};
-use crate::spacing as sp;
+use crate::{
+    controls::{integer, integer_field},
+    spacing as sp,
+};
 use egui::{TextEdit, Ui};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -57,7 +60,7 @@ impl RelayForm {
             expires_at: if self.expiry.trim().is_empty() {
                 None
             } else {
-                Some(self.expiry.trim().parse().map_err(|_| {
+                Some(integer(&self.expiry, 0..=u64::MAX).ok_or_else(|| {
                     s.t(
                         "有效期请填写 Unix 秒数。",
                         "Enter the expiration time in Unix seconds.",
@@ -170,7 +173,7 @@ fn input(ui: &mut Ui, label: &str, value: &mut String, hint: &str, secret: bool)
     ui.label(egui::RichText::new(label).color(c.ink));
     ui.add_space(sp::CONTROL_GAP);
     let rect = row_rect(ui, sp::FORM_HEIGHT);
-    crate::settings::edit_field(
+    crate::controls::edit_field(
         ui,
         rect,
         TextEdit::singleline(value)
@@ -211,13 +214,23 @@ pub(super) fn editor(ui: &mut Ui, form: &mut RelayForm, s: &Settings, can_clear:
                 "Base64 DER",
                 false,
             );
-            changed |= input(
+            ui.add_space(sp::ITEM_GAP);
+            ui.label(
+                egui::RichText::new(s.t("到期时间（可选）", "Expires at (optional)")).color(p.ink),
+            );
+            ui.add_space(sp::CONTROL_GAP);
+            changed |= integer_field(
                 ui,
-                s.t("到期时间（可选）", "Expires at (optional)"),
                 &mut form.expiry,
                 s.t("Unix 时间戳，单位为秒", "Unix timestamp in seconds"),
-                false,
-            );
+                s.t(
+                    "有效期请填写 Unix 秒数。",
+                    "Enter the expiration time in Unix seconds.",
+                ),
+                0..=u64::MAX,
+                true,
+            )
+            .changed();
         });
         if changed {
             form.dirty = true;

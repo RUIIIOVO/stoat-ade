@@ -398,7 +398,7 @@ impl Menu {
         } else {
             sp::SESSION_MENU_WIDTH
         };
-        let base = 2. * (sp::MENU_INSET + sp::ROW_INSET) + sp::SESSION_MENU_ICON + sp::ITEM_GAP;
+        let base = 2. * sp::SELECTOR_INSET + sp::SESSION_MENU_ICON + sp::ITEM_GAP;
         let needed = items
             .iter()
             .map(|(_, title, action)| {
@@ -417,8 +417,9 @@ impl Menu {
         let w = sp::ceil_to_grid(needed).min(screen.width() - 2. * sp::OVERLAY_GAP);
         let divider = |i: usize| i > 0 && items[i - 1].2.group() != items[i].2.group();
         let gaps = (0..n).filter(|i| divider(*i)).count();
-        let h =
-            2. * sp::MENU_INSET + n as f32 * row_height + gaps as f32 * sp::SESSION_MENU_DIVIDER;
+        let h = 2. * crate::controls::MENU_PADDING_Y
+            + n as f32 * row_height
+            + gaps as f32 * sp::SESSION_MENU_DIVIDER;
         let origin =
             self.anchor
                 .origin(screen, vec2(w, h), matches!(self.target, Target::Folder(_)));
@@ -433,13 +434,15 @@ impl Menu {
             .area(area)
             .backdrop_color(Color32::TRANSPARENT)
             .frame(
-                crate::visual::popup_frame(&ctx.style(), sp::MENU_INSET)
-                    .corner_radius(sp::SESSION_MENU_RADIUS)
-                    .fill(c.surface),
+                crate::controls::menu_frame(&ctx.style(), c.surface)
+                    .corner_radius(sp::SESSION_MENU_RADIUS),
             )
             .show(ctx, |ui| {
                 let start = ui.cursor().min;
-                ui.set_min_size(vec2(w - 2. * sp::MENU_INSET, h - 2. * sp::MENU_INSET));
+                ui.set_min_size(vec2(
+                    w - 2. * sp::MENU_INSET,
+                    h - 2. * crate::controls::MENU_PADDING_Y,
+                ));
                 let mut y = start.y;
                 for (index, (glyph, title, item)) in items.iter().enumerate() {
                     if divider(index) {
@@ -480,7 +483,7 @@ impl Menu {
                         tint.gamma_multiply(crate::visual::fade(ctx, response.id, highlighted)),
                     );
                     let center =
-                        row.left_center() + vec2(sp::ROW_INSET + sp::SESSION_MENU_ICON / 2., 0.);
+                        row.left_center() + vec2(sp::OPTION_INSET + sp::SESSION_MENU_ICON / 2., 0.);
                     icon(
                         p,
                         center,
@@ -488,7 +491,7 @@ impl Menu {
                         sp::SESSION_MENU_ICON,
                         if destructive { c.negative } else { c.muted },
                     );
-                    let mut end = row.right() - sp::ROW_INSET;
+                    let mut end = row.right() - sp::OPTION_INSET;
                     if let Some(binding) = item.shortcut() {
                         let key = app.state.settings.key(binding);
                         if !key.is_empty() {
@@ -502,7 +505,7 @@ impl Menu {
                             end = hint.left() - sp::GROUP_GAP;
                         }
                     }
-                    let left = row.left() + sp::ROW_INSET + sp::SESSION_MENU_ICON + sp::ITEM_GAP;
+                    let left = row.left() + sp::OPTION_INSET + sp::SESSION_MENU_ICON + sp::ITEM_GAP;
                     label(
                         p,
                         rect(left, y, end - left, row_height),
@@ -653,7 +656,7 @@ impl Dialog {
                         .map(|h| (h.id, h.label(settings)))
                         .collect();
                     let old = *host;
-                    crate::settings::choose(ui, area, "space-host", host, &hosts);
+                    crate::controls::choose(ui, area, "space-host", host, &hosts);
                     if old != *host {
                         *path = inherited_path(app, *host);
                     }

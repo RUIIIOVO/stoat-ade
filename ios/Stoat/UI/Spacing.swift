@@ -29,6 +29,10 @@ enum Spacing {
     static let menuRow: CGFloat = 48
     static let menuGap: CGFloat = 4
     static let menuTrailing: CGFloat = 16
+    static let menuRadius: CGFloat = 16
+    static let selectorInset: CGFloat = 16
+    static let optionInset: CGFloat = 8
+    static let optionGap: CGFloat = 8
     static let fieldInset: CGFloat = 12
     static let bubbleInset: CGFloat = 12
     static let bubbleVertical: CGFloat = 8
