@@ -99,6 +99,17 @@ def macos(staging, dist, target):
     shutil.copy2(dist.parent / "release/stoat", contents / "MacOS/Stoat")
     shutil.copy2("assets/logo/macos/stoat.icns", resources)
     shutil.copytree(core / "Herdr Core.app", contents / "Helpers/Herdr Core.app", symlinks=True)
+    # Core checks the inode of its terminal holder. Replacing an identical
+    # executable can strand an already running server on the next launch.
+    helper = Path("Contents/Helpers/Herdr Core.app/Contents/MacOS/herdr-core")
+    previous = dist / app.name / helper
+    fresh = app / helper
+    if (previous.is_file() and not previous.is_symlink()
+            and previous.stat().st_mode == fresh.stat().st_mode
+            and previous.read_bytes() == fresh.read_bytes()):
+        shared = staging / "same-core"
+        os.link(previous, shared)
+        shared.replace(fresh)
     version = licenses(resources / "Licenses", core, target)
     info = dict(
         CFBundleName="Stoat", CFBundleExecutable="Stoat",
