@@ -574,53 +574,31 @@ impl App {
         }
     }
     fn cycle(&mut self, action: &str) {
-        let next = matches!(action, "next" | "nextPane" | "nextAgent");
         let Some(active) = self.state.active else {
             return;
         };
         let Some((s, _)) = self.state.locate(active) else {
             return;
         };
-        let mut tabs: Vec<Vec<u64>> = match action {
-            "next" | "prev" => self.state.tabs_in(s),
-            "nextPane" => self
-                .state
+        let tabs = if action == "nextPane" {
+            self.state
                 .layout(active)
                 .map(Layout::leaves)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|id| vec![id])
-                .collect(),
-            _ => self
-                .state
-                .projects()
-                .flat_map(|s| s.tabs.iter().flat_map(Layout::leaves))
-                .map(|id| vec![id])
-                .collect(),
+                .collect()
+        } else {
+            self.state.tabs_in(s)
         };
-        if tabs.is_empty() {
+        let Some(index) = tabs.iter().position(|tab| tab.contains(&active)) else {
             return;
-        }
-        let index = tabs
-            .iter()
-            .position(|v| v.contains(&active))
-            .unwrap_or_default();
-        tabs.rotate_left(index);
-        if !next {
-            tabs[1..].reverse();
-        }
-        for tab in &tabs[1..] {
-            if let Some(id) = tab.iter().find(|id| {
-                !action.ends_with("Agent")
-                    || self
-                        .state
-                        .panes
-                        .get(id)
-                        .is_some_and(|p| p.kind != Kind::Terminal && self.online(p.host))
-            }) {
-                self.activate(*id);
-                break;
-            }
+        };
+        let step = if action == "prev" { tabs.len() - 1 } else { 1 };
+        if tabs.len() > 1
+            && let Some(&id) = tabs[(index + step) % tabs.len()].first()
+        {
+            self.activate(id);
         }
     }
     pub fn action(&mut self, name: &str) {
@@ -652,7 +630,6 @@ impl App {
                 self.settings_ui.open_mobile();
             }
             "search" => self.workspace_ui.open_search(),
-            "commands" => self.new_chat(self.workspace_ui.tree_project(&self.state), None, None),
             "space" => self.open_space(
                 self.state
                     .current_project()
@@ -662,10 +639,12 @@ impl App {
             "toggle" => {
                 self.workspace_ui.toggle_rail(&mut self.state.collapsed);
             }
-            "new" | "codex" | "claude" | "pi" | "terminal" => {
-                self.new_chat(None, Kind::parse(name), None)
-            }
-            "prev" | "next" | "prevAgent" | "nextAgent" | "nextPane" => self.cycle(name),
+            "new" | "codex" | "claude" | "pi" | "terminal" => self.new_chat(
+                self.workspace_ui.tree_project(&self.state),
+                Kind::parse(name),
+                None,
+            ),
+            "prev" | "next" | "nextPane" => self.cycle(name),
             "focusTree" | "focusSwitch" | "focusEditor" => {
                 if name == "focusEditor"
                     || (name == "focusSwitch" && self.workspace_ui.tree_focused())

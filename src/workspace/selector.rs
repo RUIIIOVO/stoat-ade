@@ -1,12 +1,7 @@
 //! A new chat takes a slot in the layout before it owns a terminal.
 use super::*;
 
-const CHOICES: [(Kind, Key); 4] = [
-    (Kind::Codex, Key::Num1),
-    (Kind::Claude, Key::Num2),
-    (Kind::Pi, Key::Num3),
-    (Kind::Terminal, Key::Num0),
-];
+use crate::settings::CHAT_CHOICES as CHOICES;
 
 // Hover belongs to this pane, including when a different split has keyboard focus.
 #[derive(Clone, Copy, Default)]

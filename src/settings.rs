@@ -21,6 +21,13 @@ use egui::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::LazyLock};
 
+pub(crate) const CHAT_CHOICES: [(Kind, Key); 4] = [
+    (Kind::Codex, Key::Num1),
+    (Kind::Claude, Key::Num2),
+    (Kind::Pi, Key::Num3),
+    (Kind::Terminal, Key::Num0),
+];
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Host {
     pub id: u64,

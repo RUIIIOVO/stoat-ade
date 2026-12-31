@@ -106,6 +106,10 @@ const fn unbound(id: &'static str, zh: &'static str, en: &'static str) -> Action
     }
 }
 const ACTIONS: &[Action] = &[
+    binding("new", "新对话", "New chat", CMD, Key::T),
+    binding("right", "向右分屏", "Split right", CMD, Key::D),
+    binding("down", "向下分屏", "Split down", CMD | SHIFT, Key::D),
+    binding("space", "添加项目", "Add project", CMD, Key::N),
     binding(
         "focusSwitch",
         "在侧栏和主区域间切换焦点",
@@ -153,20 +157,6 @@ const ACTIONS: &[Action] = &[
         Key::ArrowDown,
     ),
     binding(
-        "prevAgent",
-        "上一个智能体",
-        "Previous agent",
-        CMD,
-        Key::OpenBracket,
-    ),
-    binding(
-        "nextAgent",
-        "下一个智能体",
-        "Next agent",
-        CMD,
-        Key::CloseBracket,
-    ),
-    binding(
         "prev",
         "上一个标签页",
         "Previous tab",
@@ -175,23 +165,12 @@ const ACTIONS: &[Action] = &[
     ),
     binding("next", "下一个标签页", "Next tab", CTRL, Key::Tab),
     binding("search", "搜索", "Search", CMD, Key::K),
-    binding(
-        "commands",
-        "在所选项目中新建对话",
-        "New chat in selection",
-        CMD,
-        Key::J,
-    ),
     unbound("codex", "新建 Codex 对话", "New Codex chat"),
     unbound("claude", "新建 Claude Code 对话", "New Claude Code chat"),
     unbound("pi", "新建 Pi 对话", "New Pi chat"),
     unbound("terminal", "新建终端", "New terminal"),
     unbound("focusTree", "聚焦侧栏", "Focus sidebar"),
     unbound("nextPane", "下一个窗格", "Next pane"),
-    binding("space", "添加项目", "Add project", CMD, Key::N),
-    binding("new", "新对话", "New chat", CMD, Key::T),
-    binding("right", "向右分屏", "Split right", CMD, Key::D),
-    binding("down", "向下分屏", "Split down", CMD | SHIFT, Key::D),
     binding(
         "zoom",
         "放大或还原窗格",
@@ -218,7 +197,11 @@ const ACTIONS: &[Action] = &[
         Key::J,
     ),
 ];
-const NEW_ACTIONS: [&str; 4] = ["codex", "claude", "pi", "terminal"];
+// Old v1 backups may still contain these keys. Keep them round-trippable,
+// but never reserve a chord for a command that is no longer dispatched.
+fn retired(id: &str) -> bool {
+    matches!(id, "commands" | "prevAgent" | "nextAgent")
+}
 
 impl Settings {
     pub fn commands(&self) -> Vec<(&'static str, &'static str)> {
@@ -232,9 +215,12 @@ impl Settings {
     fn binding(&self, action: &Action) -> Option<Chord> {
         // An existing custom shortcut takes precedence over new defaults.
         self.bindings.get(action.id).copied().unwrap_or_else(|| {
-            action
-                .default
-                .filter(|key| !self.bindings.values().any(|v| v.as_ref() == Some(key)))
+            action.default.filter(|key| {
+                !self
+                    .bindings
+                    .iter()
+                    .any(|(id, v)| !retired(id) && v.as_ref() == Some(key))
+            })
         })
     }
     fn set_binding(&mut self, action: &Action, key: Option<Chord>) {
@@ -251,12 +237,6 @@ impl Settings {
             .and_then(|a| self.binding(a))
         {
             return key.label();
-        }
-        if let Some(index) = NEW_ACTIONS.iter().position(|&a| a == id) {
-            let prefix = self.key("commands");
-            if !prefix.is_empty() {
-                return format!("{prefix} → {}", index + 1);
-            }
         }
         String::new()
     }
@@ -518,11 +498,15 @@ enum Group {
 impl Action {
     fn group(&self) -> Group {
         match self.id {
-            "new" | "space" | "commands" | "codex" | "claude" | "pi" | "terminal" => Group::Create,
-            "focusSwitch" | "focusEditor" | "focusTree" | "prevAgent" | "nextAgent" | "prev"
-            | "next" | "search" => Group::Navigation,
-            "paneLeft" | "paneRight" | "paneUp" | "paneDown" | "nextPane" | "right" | "down"
-            | "zoom" | "close" => Group::Panes,
+            "new" | "space" | "right" | "down" | "codex" | "claude" | "pi" | "terminal" => {
+                Group::Create
+            }
+            "focusSwitch" | "focusEditor" | "focusTree" | "prev" | "next" | "search" => {
+                Group::Navigation
+            }
+            "paneLeft" | "paneRight" | "paneUp" | "paneDown" | "nextPane" | "zoom" | "close" => {
+                Group::Panes
+            }
             _ => Group::View,
         }
     }
@@ -550,7 +534,7 @@ pub(super) fn show(ui: &mut Ui, s: &mut Settings, editor: &mut SettingsUi) {
         editor.recording = None;
     }
     let reset = s.t("全部重置", "Reset all");
-    let enabled = !s.bindings.is_empty();
+    let enabled = s.bindings.keys().any(|id| !retired(id));
     let response = ui
         .add_enabled_ui(enabled, |ui| button(ui, clear, "reset-all", reset, false))
         .inner;
@@ -564,6 +548,16 @@ pub(super) fn show(ui: &mut Ui, s: &mut Settings, editor: &mut SettingsUi) {
     } else {
         sp::ITEM_GAP
     });
+    let launch_hint = super::CHAT_CHOICES
+        .map(|(kind, key)| {
+            let name = if kind == crate::app::Kind::Terminal {
+                s.t("终端", "Terminal")
+            } else {
+                kind.name()
+            };
+            format!("{} {name}", key.name())
+        })
+        .join(" · ");
     let mut found = false;
     for (category, title) in [
         (Group::Create, s.t("新建与打开", "Create and open")),
@@ -577,9 +571,17 @@ pub(super) fn show(ui: &mut Ui, s: &mut Settings, editor: &mut SettingsUi) {
         let matches: Vec<_> = ACTIONS
             .iter()
             .filter(|action| action.group() == category)
+            // Keep old custom bindings editable. Optional unbound actions
+            // remain discoverable by search without crowding the default list.
+            .filter(|a| {
+                a.default.is_some()
+                    || s.binding(a).is_some()
+                    || (!filter.is_empty() && crate::app::Kind::parse(a.id).is_none())
+            })
             .filter_map(|action| {
                 let binding = s.key(action.id);
                 (filter.is_empty()
+                    || (action.id == "new" && normalise(&launch_hint).contains(&filter))
                     || normalise(&format!(
                         "{} {} {} {}",
                         title, action.zh, action.en, binding
@@ -618,13 +620,12 @@ pub(super) fn show(ui: &mut Ui, s: &mut Settings, editor: &mut SettingsUi) {
                     .size()
                     .x
                     + 24.;
-                let key_box =
-                    right_box(rect, sp::ceil_to_grid(w).max(48.)).translate(vec2(-40., 0.));
+                let key_box = resettable_field(rect, sp::ceil_to_grid(w).max(48.));
                 title_detail(
                     ui,
                     Rect::from_min_max(rect.min, egui::pos2(key_box.left() - 12., rect.bottom())),
                     label,
-                    "",
+                    if action.id == "new" { &launch_hint } else { "" },
                 );
                 let key = hit(ui, key_box, ("key", action.id), label);
                 if key.clicked() {
@@ -641,11 +642,10 @@ pub(super) fn show(ui: &mut Ui, s: &mut Settings, editor: &mut SettingsUi) {
                     if recording { p.accent } else { p.ink },
                 );
                 let reset = s.t("重置", "Reset");
-                if icon_button(
+                if reset_button(
                     ui,
-                    right_box(rect, 32.),
-                    ("reset", action.id),
-                    "rotate-ccw",
+                    rect,
+                    action.id,
                     reset,
                     s.binding(action) != action.default,
                 )
@@ -812,7 +812,7 @@ impl Settings {
         let mut next = self.clone();
         next.bindings.clear();
         for (id, value) in bindings {
-            if !ACTIONS.iter().any(|a| a.id == id) {
+            if !retired(id) && !ACTIONS.iter().any(|a| a.id == id) {
                 return Err(());
             }
             let chord = if let Some(b) = value {

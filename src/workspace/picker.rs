@@ -54,8 +54,8 @@ fn action_icon(app: &App, id: &str) -> &'static str {
         "hosts" => "server",
         "mobile" => "smartphone",
         "search" => "search",
-        "next" | "nextAgent" | "paneRight" => "arrow-right",
-        "prev" | "prevAgent" | "paneLeft" => "arrow-left",
+        "next" | "paneRight" => "arrow-right",
+        "prev" | "paneLeft" => "arrow-left",
         "paneUp" => "arrow-up",
         "paneDown" => "arrow-down",
         _ => "command",
@@ -275,7 +275,7 @@ impl Picker {
                 } else {
                     name
                 };
-                if matches!(id, "commands" | "search" | "terminalKey") {
+                if matches!(id, "search" | "terminalKey") {
                     continue;
                 }
                 if !terms.is_empty()
@@ -454,7 +454,7 @@ impl Picker {
         if self.source.is_none()
             && self.tab.is_none()
             && !composing
-            && app.state.settings.action(ctx) == Some("commands")
+            && app.state.settings.action(ctx) == Some("new")
         {
             if let Some(item) = self.items(app).get(self.cursor) {
                 self.context = match item.choice {
