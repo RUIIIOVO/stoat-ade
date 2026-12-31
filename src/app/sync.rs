@@ -841,6 +841,12 @@ impl App {
                         _ => "未能应用模型或推理强度设置，请检查智能体状态。",
                     });
                 }
+                Event::Failed(e) if e == "Claude Code folder prompt changed" => {
+                    self.notice(self.state.settings.t(
+                        "文件夹确认状态已变化，请重新查看 Claude Code 的提示。",
+                        "The folder prompt changed. Review the current Claude Code prompt.",
+                    ));
+                }
                 Event::Failed(e) if e == "Herdr is offline" && self.service_offline() => {}
                 Event::Failed(e) => {
                     let s = &self.state.settings;

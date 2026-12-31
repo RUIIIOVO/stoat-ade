@@ -357,7 +357,12 @@ impl Client {
                     ready = false;
                     continue;
                 }
-                if !input_clear(agent, &text) {
+                // Home-folder trust expires on every Claude restart. Publish the
+                // new session for the user to decide, without answering for them.
+                let trust = agent == "claude"
+                    && current.cwd == t.cwd
+                    && claude_folder_prompt(current.status.as_ref(), &text, &t.cwd).is_some();
+                if !trust && !input_clear(agent, &text) {
                     ready = false;
                     continue;
                 }

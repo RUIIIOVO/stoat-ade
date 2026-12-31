@@ -27,7 +27,7 @@ impl Size {
     }
 }
 
-fn frame(ctx: &Context, inset: f32) -> Frame {
+pub(crate) fn frame(ctx: &Context, inset: f32) -> Frame {
     let p = palette(ctx);
     visual::popup_frame(&ctx.style(), inset)
         .corner_radius(sp::RADIUS_DIALOG)
@@ -62,7 +62,7 @@ fn layout(ui: &mut Ui, size: Size) {
     ui.spacing_mut().item_spacing = vec2(sp::CONTROL_GAP, 0.);
 }
 
-fn title(ui: &mut Ui, text: &str) {
+pub(crate) fn title(ui: &mut Ui, text: &str) {
     let family = FontFamily::Name("Strong".into());
     let font = if ui.fonts(|f| f.families().contains(&family)) {
         FontId::new(16., family)

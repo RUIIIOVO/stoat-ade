@@ -450,6 +450,132 @@ pub fn codex_resume_locked(content: &str) -> bool {
             || banner.contains("rretryffork"))
 }
 
+/// Only recognise Claude's live two-choice startup dialog, never an arbitrary
+/// permission request or a mention of the prompt in the transcript.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ClaudeFolderPrompt {
+    pub temporary: bool,
+    yes_first: bool,
+    selected_first: bool,
+}
+
+pub fn claude_folder_prompt(
+    status: Option<&Status>,
+    screen: &str,
+    cwd: &str,
+) -> Option<ClaudeFolderPrompt> {
+    if !status.is_some_and(|s| {
+        s.app == "claude-code"
+            && s.state == "blocked"
+            && s.kind.as_deref() == Some("permission")
+            && s.msg.eq_ignore_ascii_case("trust this folder")
+    }) || cwd.is_empty()
+    {
+        return None;
+    }
+    let (before, dialog) = screen.rsplit_once("Trust this folder?")?;
+    if !before.rsplit('\n').next()?.trim().is_empty()
+        || !dialog.split('\n').next()?.trim().is_empty()
+    {
+        return None;
+    }
+    if !dialog.lines().any(|l| l.trim() == cwd) {
+        return None;
+    }
+    let mut lines = dialog
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if !lines
+        .next()?
+        .eq_ignore_ascii_case("enter to confirm · esc to cancel")
+    {
+        return None;
+    }
+    let second = lines.next()?;
+    let first = lines.next()?;
+    if first.starts_with('❯') == second.starts_with('❯') {
+        return None;
+    }
+    let label = |s: &str| match s.trim_start_matches('❯').trim() {
+        "Yes, I trust this folder" => Some(true),
+        "No, exit" => Some(false),
+        _ => None,
+    };
+    let yes_first = label(first)?;
+    (yes_first != label(second)?).then_some(ClaudeFolderPrompt {
+        temporary: dialog
+            .lines()
+            .any(|l| l.trim() != cwd && l.contains("this session only")),
+        yes_first,
+        selected_first: first.starts_with('❯'),
+    })
+}
+
+impl Client {
+    pub fn answer_claude_folder(
+        &self,
+        terminal: &Terminal,
+        cwd: &str,
+        launch_id: &str,
+        prompt: ClaudeFolderPrompt,
+        trust: bool,
+    ) -> Result<(), String> {
+        let _lock = configure::SWITCH.lock().unwrap();
+        let changed = "Claude Code folder prompt changed";
+        let address = &terminal.address;
+        let read_prompt = || -> Result<ClaudeFolderPrompt, String> {
+            // The terminal can change while the CLI is moving the selection.
+            let mut live: Terminal =
+                decode(self.rpc("terminal.get", json!({"terminal": address}))?)?;
+            live.normalize();
+            if live.address != *address
+                || live.state != "live"
+                || live.created_ms != terminal.created_ms
+                || live.cwd != cwd
+                || live.agent.as_deref() != Some("claude")
+                || live.labels.get("stoat").map(String::as_str) != Some("1")
+                || live.launch_id() != Some(launch_id)
+            {
+                return Err(changed.into());
+            }
+            let frame = self.rpc("terminal.read", json!({"terminal":address, "lines":0}))?;
+            if frame["complete"] != true || frame["how"] != "screen" {
+                return Err(changed.into());
+            }
+            let screen = frame["text"].as_str().ok_or(changed)?;
+            claude_folder_prompt(live.status.as_ref(), screen, cwd).ok_or_else(|| changed.into())
+        };
+        if read_prompt()? != prompt {
+            return Err(changed.into());
+        }
+        let want_first = prompt.yes_first == trust;
+        if want_first != prompt.selected_first {
+            self.keys(
+                address,
+                &[if prompt.selected_first { "down" } else { "up" }],
+            )?;
+            let expected = ClaudeFolderPrompt {
+                selected_first: want_first,
+                ..prompt
+            };
+            for _ in 0..12 {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                let current = read_prompt()?;
+                if current == expected {
+                    return self.keys(address, &["enter"]);
+                }
+                if current != prompt {
+                    break;
+                }
+            }
+            return Err(changed.into());
+        }
+        self.keys(address, &["enter"])
+    }
+}
+
 /// Some native menus await user input even before OSC status is available.
 /// Never infer a choice or send Enter from the chat composer while one is open.
 pub fn interactive_prompt(content: &str) -> bool {

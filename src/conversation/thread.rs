@@ -327,6 +327,112 @@ fn welcome(ui: &Ui, app: &App, id: u64, rect: Rect, c: Palette) {
     p.galley(path_top - vec2(path.size().x / 2., 0.), path, c.muted);
 }
 
+// The prompt belongs to one pane. Use the dialog styling without a modal
+// backdrop or global keyboard shortcuts that would block other sessions.
+pub(super) fn folder_prompt(
+    ui: &mut Ui,
+    app: &App,
+    id: u64,
+    rect: Rect,
+    c: Palette,
+    prompt: stoat_herdr::ClaudeFolderPrompt,
+) {
+    use crate::dialog::{self, Button};
+    let prefs = &app.state.settings;
+    let pane = &app.state.panes[&id];
+    let exit = Button::secondary(prefs.t("退出 Claude Code", "Exit Claude Code"));
+    let trust = Button::primary(if prompt.temporary {
+        prefs.t("仅本次信任", "Trust for this session")
+    } else {
+        prefs.t("信任此文件夹", "Trust this folder")
+    });
+    let width = rect.width().min(sp::DIALOG_WIDTH);
+    let content = (width - 2. * sp::DIALOG_INSET).max(1.);
+    let stacked = exit.width(ui) + sp::CONTROL_GAP + trust.width(ui) > content;
+    let actions = sp::DIALOG_ACTION
+        + if stacked {
+            sp::DIALOG_ACTION + sp::CONTROL_GAP
+        } else {
+            0.
+        };
+    let message = prefs.t(
+        "信任后，此文件夹中的代码可能会自动运行。",
+        "Code in this folder may run without asking for permission.",
+    );
+    let path_inset = sp::DIALOG_ICON + sp::CONTROL_GAP;
+    let path = ui.painter().layout(
+        pane.cwd.clone(),
+        FontId::proportional(14.),
+        c.ink,
+        (content - path_inset).max(1.),
+    );
+    let note = ui
+        .painter()
+        .layout(message.into(), FontId::proportional(14.), c.muted, content);
+    let body = sp::DIALOG_HEADER
+        + sp::CONTROL_GAP
+        + path.size().y.max(sp::DIALOG_ICON)
+        + sp::CONTROL_GAP
+        + note.size().y;
+    let reserved = 2. * sp::DIALOG_INSET + sp::DIALOG_ACTION_GAP + actions;
+    let height = (reserved + body).min(rect.height());
+    let area = Rect::from_center_size(rect.center(), vec2(width, height));
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .id_salt(("claude-folder", id))
+            .max_rect(area),
+    );
+    child.set_clip_rect(ui.clip_rect().intersect(rect.expand(sp::ITEM_GAP)));
+    child.spacing_mut().item_spacing = vec2(sp::CONTROL_GAP, 0.);
+    dialog::frame(ui.ctx(), sp::DIALOG_INSET).show(&mut child, |ui| {
+        ui.set_width(content);
+        ScrollArea::vertical()
+            .max_height((height - reserved).max(1.))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                dialog::title(ui, prefs.t("信任此文件夹？", "Trust this folder?"));
+                ui.add_space(sp::CONTROL_GAP);
+                let row = ui
+                    .allocate_space(vec2(content, path.size().y.max(sp::DIALOG_ICON)))
+                    .1;
+                icon(
+                    ui.painter(),
+                    row.left_top() + vec2(sp::DIALOG_ICON / 2., sp::DIALOG_ICON / 2.),
+                    "folder-open",
+                    sp::DIALOG_ICON,
+                    c.muted,
+                );
+                ui.painter()
+                    .galley(row.min + vec2(path_inset, 0.), path, c.ink);
+                ui.add_space(sp::CONTROL_GAP);
+                let row = ui.allocate_space(note.size()).1;
+                ui.painter().galley(row.min, note, c.muted);
+            });
+        ui.add_space(sp::DIALOG_ACTION_GAP);
+        let row = ui.allocate_space(vec2(content, actions)).1;
+        let enabled = app.online(pane.host) && !app.blocked();
+        let ok = Rect::from_min_size(
+            row.max - vec2(trust.width(ui), sp::DIALOG_ACTION),
+            vec2(trust.width(ui), sp::DIALOG_ACTION),
+        );
+        let end = if stacked {
+            row.right()
+        } else {
+            ok.left() - sp::CONTROL_GAP
+        };
+        let back = Rect::from_min_size(
+            egui::pos2(end - exit.width(ui), row.top()),
+            vec2(exit.width(ui), sp::DIALOG_ACTION),
+        );
+        if exit.enabled(enabled).at(ui, back, "exit").clicked() {
+            app.answer_claude_folder(id, prompt, false);
+        }
+        if trust.enabled(enabled).at(ui, ok, "trust").clicked() {
+            app.answer_claude_folder(id, prompt, true);
+        }
+    });
+}
+
 pub(super) fn show(ui: &mut Ui, app: &mut App, id: u64, mut rect: Rect, session: &mut Session) {
     let c = palette(ui.ctx());
     let pane = &app.state.panes[&id];

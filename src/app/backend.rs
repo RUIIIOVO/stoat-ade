@@ -76,6 +76,13 @@ pub struct Launch {
     pub cli: bool,
 }
 pub enum Request {
+    ClaudeFolder {
+        target: Target,
+        cwd: String,
+        launch_id: String,
+        prompt: stoat_herdr::ClaudeFolderPrompt,
+        trust: bool,
+    },
     Configure(u64, Target, String, String),
     RetryResume(Target),
     PreserveCodex {
@@ -498,6 +505,15 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
             Request::RetryResume(target) => target
                 .live(client)
                 .and_then(|t| client.retry_stale_resume(&t)),
+            Request::ClaudeFolder {
+                target,
+                cwd,
+                launch_id,
+                prompt,
+                trust,
+            } => target
+                .live(client)
+                .and_then(|t| client.answer_claude_folder(&t, &cwd, &launch_id, prompt, trust)),
             Request::Configure(id, target, model, effort) => {
                 let result = target.live(client).and_then(|t| {
                     target.confirm_agent(&t)?;

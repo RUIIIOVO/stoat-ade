@@ -150,6 +150,28 @@ impl App {
         self.activate(id);
         self.state.zoom = enabled.then_some(id);
     }
+    pub fn answer_claude_folder(
+        &self,
+        id: u64,
+        prompt: stoat_herdr::ClaudeFolderPrompt,
+        trust: bool,
+    ) {
+        if let Some(p) = self.state.panes.get(&id)
+            && p.kind == Kind::Claude
+            && p.host == 0
+            && !p.cli
+            && !p.shell
+            && let Some(launch_id) = &p.launch_id
+        {
+            self.backend.request(Request::ClaudeFolder {
+                target: self.target(p),
+                cwd: p.cwd.clone(),
+                launch_id: launch_id.clone(),
+                prompt,
+                trust,
+            });
+        }
+    }
     pub fn configure(&mut self, id: u64, model: String, effort: String) {
         if let Some(p) = self.state.panes.get(&id)
             && self.configuring.insert(id)

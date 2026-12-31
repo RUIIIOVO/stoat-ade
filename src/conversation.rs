@@ -205,10 +205,32 @@ pub fn show(ui: &mut Ui, app: &mut App, id: u64, multi: bool) {
         let area = ui.available_rect_before_wrap();
         let width = (area.width() - 2. * gutter(area.width())).clamp(1., sp::THREAD_WIDTH);
         let mut body = Rect::from_center_size(area.center(), egui::vec2(width, area.height()));
-        body.max.y =
-            composer::show(ui, app, id, body, &mut session, request, multi) - sp::THREAD_EDGE_GAP;
+        let pane = &app.state.panes[&id];
+        let folder = if pane.kind == Kind::Claude
+            && pane.waiting.is_some()
+            && pane.host == 0
+            && !pane.shell
+            && pane.launch_id.is_some()
+        {
+            let screen = session.terminal.live_screen();
+            stoat_herdr::claude_folder_prompt(pane.waiting.as_ref(), &screen, &pane.cwd)
+        } else {
+            None
+        };
+        // Keep the trust decision reachable in short split panes, even if
+        // the disabled composer contains a multi-line draft.
+        if folder.is_none()
+            || (body.height() >= sp::PANE_MIN_HEIGHT + sp::COMPOSER_LIMIT
+                && pane.draft.is_empty()
+                && pane.recipient.is_none())
+        {
+            body.max.y = composer::show(ui, app, id, body, &mut session, request, multi)
+                - sp::THREAD_EDGE_GAP;
+        }
         body.min.y += sp::THREAD_EDGE_GAP;
-        if body.is_positive() {
+        if let Some(prompt) = folder {
+            thread::folder_prompt(ui, app, id, body, c, prompt);
+        } else if body.is_positive() {
             thread::show(ui, app, id, body, &mut session);
         }
     }
