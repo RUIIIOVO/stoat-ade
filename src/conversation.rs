@@ -20,6 +20,7 @@ struct Session {
     entries: Vec<Entry>,
     composing: bool,
     choices: stoat_link::Choices,
+    permission: Option<stoat_herdr::Permission>,
     earlier: usize,
     hold_scroll: bool,
     selection: thread::Selection,
@@ -59,8 +60,15 @@ pub fn begin_handoff(state: &mut ConversationUi, id: u64) {
         Some(std::time::Instant::now() + std::time::Duration::from_millis(600));
 }
 
-pub fn choices(state: &mut ConversationUi, id: u64, choices: stoat_link::Choices) {
-    state.sessions.entry(id).or_default().choices = choices;
+pub fn choices(
+    state: &mut ConversationUi,
+    id: u64,
+    choices: stoat_link::Choices,
+    permission: Option<stoat_herdr::Permission>,
+) {
+    let session = state.sessions.entry(id).or_default();
+    session.choices = choices;
+    session.permission = permission;
 }
 
 pub fn transcript(state: &mut ConversationUi, id: u64, entries: Vec<Entry>) {
@@ -140,7 +148,7 @@ fn scroll_selection(ui: &Ui, viewport: Rect) {
     }
 }
 
-pub fn show(ui: &mut Ui, app: &mut App, id: u64, multi: bool) {
+pub fn show(ui: &mut Ui, app: &mut App, id: u64) {
     let Some(pane) = app.state.panes.get(&id) else {
         return;
     };
@@ -222,10 +230,11 @@ pub fn show(ui: &mut Ui, app: &mut App, id: u64, multi: bool) {
         if folder.is_none()
             || (body.height() >= sp::PANE_MIN_HEIGHT + sp::COMPOSER_LIMIT
                 && pane.draft.is_empty()
+                && pane.references.is_empty()
                 && pane.recipient.is_none())
         {
-            body.max.y = composer::show(ui, app, id, body, &mut session, request, multi)
-                - sp::THREAD_EDGE_GAP;
+            body.max.y =
+                composer::show(ui, app, id, body, &mut session, request) - sp::THREAD_EDGE_GAP;
         }
         body.min.y += sp::THREAD_EDGE_GAP;
         if let Some(prompt) = folder {

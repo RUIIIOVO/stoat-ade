@@ -68,11 +68,20 @@ choice-width choice-inset choice-row choice-radius project-row project-compact-r
 project-radius choice-key-width choice-key-height choice-status-height session-menu-width
 session-menu-min session-menu-radius session-menu-icon session-menu-divider
 thread-width thread-edge-gap welcome-icon message-icon message-action
-message-time-width message-meta-gap code-inset list-indent bubble-radius recipient-height""".split()
+message-time-width message-meta-gap code-inset list-indent bubble-radius reference-height reference-max-width reference-menu-width
+composer-icon composer-small-icon composer-part-gap composer-tool-inset composer-tool-leading
+composer-tool-padding composer-add-width composer-model-width composer-effort-width
+composer-permission-width composer-menu-pitch composer-menu-row""".split()
 
 # The first icon column, top controls and footer share the same center inset.
 if resolve(desktop, "rail-footer") != resolve(desktop, "bar") + 2 * resolve(desktop, "window-inset"):
     raise ValueError("rail and title bar must have equal optical center insets")
+# Text roles follow the type scale. Only geometric lengths use the spacing grid.
+for role in ("composer-font", "composer-tool-font", "composer-menu-font", "composer-detail-font"):
+    alias = re.fullmatch(r"var\(--([\w-]+)\)", desktop[role])[1]
+    size = int(desktop[alias].removesuffix("px"))
+    rust += f"pub const {role.upper().replace('-', '_')}: f32 = {size}.;\n"
+
 for name in desktop_tokens:
     rust += f"pub const {name.upper().replace('-', '_')}: f32 = {resolve(desktop, name)}.;\n"
 for name in TOKENS:

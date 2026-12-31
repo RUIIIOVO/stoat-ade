@@ -77,6 +77,8 @@ pub struct Pane {
     pub draft: String,
     #[serde(skip)]
     pub mirror: stoat_link::DraftMirror,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<u64>,
     pub recipient: Option<u64>,
     pub shell: bool,
 }
@@ -93,6 +95,8 @@ pub struct Space {
 #[derive(Serialize, Deserialize)]
 pub struct Unsent {
     pub source: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<u64>,
     pub recipient: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_host: Option<u64>,
@@ -120,6 +124,7 @@ impl Unsent {
         panes.get(&self.source).is_some_and(|p| {
             self.source_host == Some(p.host)
                 && p.draft.is_empty()
+                && p.references.is_empty()
                 && (p.recipient.is_none() || p.recipient == self.recipient)
         }) && self.recipient.is_none_or(|id| {
             panes
@@ -179,6 +184,11 @@ impl State {
         let mut m = Unsent {
             source,
             recipient,
+            references: self
+                .panes
+                .get(&source)
+                .map(|p| p.references.clone())
+                .unwrap_or_default(),
             source_host: None,
             recipient_host: None,
             text,
@@ -394,6 +404,11 @@ impl State {
         // An interrupted delivery belongs to the original thread even
         // though the resumed thread keeps the live terminal and its ID.
         for pane in self.panes.values_mut() {
+            for id in &mut pane.references {
+                if *id == old {
+                    *id = new;
+                }
+            }
             if pane.recipient == Some(old) {
                 pane.recipient = Some(new);
             }
@@ -405,6 +420,11 @@ impl State {
         {
             if message.source == old {
                 message.source = new;
+            }
+            for id in &mut message.references {
+                if *id == old {
+                    *id = new;
+                }
             }
             if message.recipient == Some(old) {
                 message.recipient = Some(new);
@@ -656,6 +676,7 @@ mod tests {
             renamed: false,
             draft: String::new(),
             mirror: Default::default(),
+            references: Vec::new(),
             recipient: None,
             shell: true,
         };

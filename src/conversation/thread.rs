@@ -17,7 +17,15 @@ use egui::{
 const COPY_SIZE: f32 = sp::MESSAGE_ACTION;
 const TIME_SPACE: f32 = sp::MESSAGE_TIME_WIDTH;
 
-fn copy_button(ui: &Ui, message: Rect, button: Rect, content: &Message, hint: &str, c: Palette) {
+fn copy_button(
+    ui: &Ui,
+    message: Rect,
+    button: Rect,
+    content: &Message,
+    visible_text: &str,
+    hint: &str,
+    c: Palette,
+) {
     let id = ui.make_persistent_id("copy-message");
     let response = ui
         .interact(button, id, Sense::click())
@@ -26,7 +34,7 @@ fn copy_button(ui: &Ui, message: Rect, button: Rect, content: &Message, hint: &s
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, hint));
     let now = ui.input(|i| i.time);
     if response.clicked() {
-        ui.ctx().copy_text(content.text.clone());
+        ui.ctx().copy_text(visible_text.to_owned());
         ui.data_mut(|d| d.insert_temp(id, now));
     }
     if !ui.is_rect_visible(button) {
@@ -85,8 +93,30 @@ fn user(
     let font = FontId::proportional(size);
     let natural = ui.fonts_mut(|f| f.row_height(&font));
     let leading = (size * 1.45 - natural).max(0.);
+    let quoted = crate::transcripts::quoted_message(&message.text);
+    let body = if let Some((body, quotes)) = &quoted {
+        for quote in quotes {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(quote.label())
+                            .size(sp::COMPOSER_TOOL_FONT)
+                            .color(c.accent),
+                    )
+                    .truncate(),
+                )
+                .on_hover_ui(|ui| {
+                    ui.label(quote.preview());
+                });
+            });
+            ui.add_space(sp::DETAIL_GAP);
+        }
+        *body
+    } else {
+        &message.text
+    };
     let mut job = egui::text::LayoutJob::simple(
-        message.text.clone(),
+        body.to_owned(),
         font,
         c.ink,
         (ui.available_width() * 0.82 - 2. * sp::BUBBLE_INSET).max(1.),
@@ -120,7 +150,7 @@ fn user(
         bubble.right_bottom() + vec2(-width, sp::MESSAGE_META_GAP),
         egui::Vec2::splat(COPY_SIZE),
     );
-    copy_button(ui, bubble, button, message, hint, c);
+    copy_button(ui, bubble, button, message, body, hint, c);
     ui.add_space(sp::REPLY_GAP.max(COPY_SIZE + 2. * sp::MESSAGE_META_GAP));
     bubble
 }
@@ -139,6 +169,7 @@ fn reply(ui: &mut Ui, content: &Message, prefs: &Settings, c: Palette, blocks: &
         message,
         button,
         content,
+        &content.text,
         prefs.t("复制回复", "Copy response"),
         c,
     );

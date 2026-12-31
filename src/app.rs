@@ -53,6 +53,7 @@ pub struct App {
     last_focus: Option<u64>,
     visible: Vec<u64>,
     close_pending: Option<close::Pending>,
+    permission_pending: Option<(u64, backend::Target, stoat_herdr::Permission)>,
     recovering: bool,
     notification: Option<Temporary>,
     offline: Option<Offline>,
@@ -102,6 +103,7 @@ impl App {
             visible: vec![],
             retry: HashMap::new(),
             close_pending: None,
+            permission_pending: None,
             recovering: false,
             notification,
             offline: None,
@@ -115,6 +117,7 @@ impl App {
             || conversation::paste_pending(&self.conversation_ui)
             || self.settings_open
             || self.close_pending.is_some()
+            || self.permission_pending.is_some()
             || self.recovering
     }
     pub fn layout(&self) -> Option<Layout> {
@@ -175,11 +178,23 @@ impl App {
         }
     }
     pub fn configure(&mut self, id: u64, model: String, effort: String) {
+        self.change_setting(id, backend::Setting::Model(model, effort));
+    }
+    pub fn set_permission(&mut self, id: u64, mode: stoat_herdr::Permission) {
+        if mode.unrestricted() {
+            if let Some(p) = self.state.panes.get(&id) {
+                self.permission_pending = Some((id, self.target(p), mode));
+            }
+        } else {
+            self.change_setting(id, backend::Setting::Permission(mode));
+        }
+    }
+    fn change_setting(&mut self, id: u64, setting: backend::Setting) {
         if let Some(p) = self.state.panes.get(&id)
             && self.configuring.insert(id)
         {
             self.backend
-                .request(Request::Configure(id, self.target(p), model, effort));
+                .request(Request::Configure(id, self.target(p), setting));
         }
     }
     pub fn retry_resume(&self, id: u64) {
@@ -254,6 +269,7 @@ impl App {
             && p.kind != Kind::Terminal
             && p.status == Status::Idle
             && p.draft.is_empty()
+            && p.references.is_empty()
             && p.recipient.is_none()
             && !p.mirror.pending
             && p.mirror.original.is_none()
@@ -264,7 +280,7 @@ impl App {
                 .state
                 .panes
                 .values()
-                .any(|other| other.recipient == Some(id))
+                .any(|other| other.recipient == Some(id) || other.references.contains(&id))
             && !self
                 .state
                 .unsent
@@ -529,15 +545,17 @@ impl App {
         let Some(p) = self.state.panes.get_mut(&id) else {
             return;
         };
-        let recipient = p.recipient.take();
+        // Older workspaces may still have a directed draft. Do not silently
+        // deliver it to either conversation before the user clears that target.
+        if p.recipient.is_some() {
+            p.draft = text;
+            return;
+        }
         p.mirror.pending = false;
-        let expected_editor = if recipient.is_none() {
-            p.mirror.original.clone()
-        } else {
-            None
-        };
-        let mut message = self.state.message(id, recipient, text);
-        let target = recipient.unwrap_or(id);
+        let expected_editor = p.mirror.original.clone();
+        let mut message = self.state.message(id, None, text);
+        self.state.panes.get_mut(&id).unwrap().references.clear();
+        let target = id;
         let Some(p) = self
             .state
             .panes
@@ -553,12 +571,34 @@ impl App {
             return;
         };
         let target = self.target(p);
+        let references = message
+            .references
+            .iter()
+            .map(|key| {
+                let source = self.state.panes.get(key)?;
+                (source.host == 0 && source.launch_id.is_some() && *key != id)
+                    .then(|| (self.target(source), self.workspace_ui.title(source)))
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(references) = references else {
+            message.error = self
+                .state
+                .settings
+                .t(
+                    "引用的对话已关闭，请移除后重试。",
+                    "Remove the closed conversation reference and try again.",
+                )
+                .into();
+            self.reject(message);
+            return;
+        };
         let ticket = self.state.next_id();
         let request = Request::Send {
             ticket,
             pending: std::sync::Arc::downgrade(&message.pending),
             target,
             expected_editor,
+            references,
             text: message.text.clone(),
         };
         self.state.pending_messages.insert(ticket, message);
@@ -570,6 +610,7 @@ impl App {
             && let Some(p) = self.state.panes.get_mut(&message.source)
         {
             p.recipient = message.recipient;
+            p.references = message.references;
             p.draft = message.text;
             self.notify(Notice::new(NoticeKind::Error, message.error));
             return;
@@ -800,6 +841,7 @@ impl App {
                 {
                     p.draft = message.text;
                     p.recipient = message.recipient;
+                    p.references = message.references;
                     self.activate(message.source);
                 }
             } else {
@@ -835,6 +877,51 @@ impl App {
                     self.focus = self.state.auto_focus_target();
                 }
                 None => {}
+            }
+        }
+        if let Some((id, target, mode)) = &self.permission_pending {
+            let (id, mode) = (*id, *mode);
+            let valid = self
+                .state
+                .panes
+                .get(&id)
+                .is_some_and(|p| self.target(p) == *target);
+            let (heading, body) = if mode == stoat_herdr::Permission::FullAccess {
+                (
+                    t("允许完全访问？", "Allow full access?"),
+                    t(
+                        "Codex 将能访问工作区外的文件和网络。仅在可信的环境中启用。",
+                        "Codex will have access to files outside the workspace and to the network. Use only in trusted environments.",
+                    ),
+                )
+            } else {
+                (
+                    t("跳过权限检查？", "Bypass permissions?"),
+                    t(
+                        "Claude Code 可直接修改文件和执行命令，不再询问。仅在可信的环境中启用。",
+                        "Claude Code can edit files and run commands without asking. Use only in trusted environments.",
+                    ),
+                )
+            };
+            let decision = if valid {
+                dialog::confirm(
+                    ctx,
+                    ("permission-confirm", id),
+                    Size::Compact,
+                    heading,
+                    t("取消", "Cancel"),
+                    Button::danger(t("确认启用", "Enable")),
+                    |ui| dialog::paragraph(ui, body, visual::palette(ctx).ink),
+                )
+            } else {
+                Some(false)
+            };
+            if let Some(accept) = decision {
+                self.permission_pending = None;
+                if accept {
+                    self.change_setting(id, backend::Setting::Permission(mode));
+                }
+                self.focus = self.state.auto_focus_target();
             }
         }
         self.show_notices(ctx);
@@ -878,6 +965,7 @@ impl App {
         if !self.workspace_ui.modal_open()
             && !conversation::paste_pending(&self.conversation_ui)
             && self.close_pending.is_none()
+            && self.permission_pending.is_none()
             && !self.recovering
             && !self.settings_open
         {

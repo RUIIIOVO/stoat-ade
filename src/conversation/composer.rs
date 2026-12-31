@@ -1,3 +1,4 @@
+mod permission;
 use super::mix;
 use crate::spacing as sp;
 use crate::{
@@ -6,11 +7,27 @@ use crate::{
 };
 use egui::{
     Align2, Color32, Event, FontId, Id, ImeEvent, Key, KeyboardShortcut, Modifiers, Popup, Rect,
-    ScrollArea, Sense, StrokeKind, TextEdit, Ui, UiBuilder, pos2, vec2,
+    ScrollArea, Sense, TextEdit, Ui, UiBuilder, pos2, vec2,
 };
 
 const CONTROL_RADIUS: u8 = sp::COMPOSER_CONTROL_RADIUS as u8;
-const METER: f32 = 16.;
+// A button owns its inner padding. The row adds only the gap between buttons.
+fn tool_width(ui: &Ui, title: &str) -> f32 {
+    let label = ui.painter().layout_no_wrap(
+        title.into(),
+        FontId::proportional(sp::COMPOSER_TOOL_FONT),
+        Color32::WHITE,
+    );
+    sp::ceil_to_grid(label.size().x) + sp::COMPOSER_TOOL_PADDING + sp::COMPOSER_TOOL_LEADING
+}
+
+fn tool_icon_center(rect: Rect, compact: bool) -> egui::Pos2 {
+    if compact {
+        rect.center()
+    } else {
+        rect.left_center() + vec2(sp::COMPOSER_TOOL_INSET + sp::COMPOSER_ICON / 2., 0.)
+    }
+}
 
 // egui puts explicit line-height padding below the glyphs and stretches the
 // caret to that height. Keep the natural font box for editing and center it
@@ -28,7 +45,9 @@ fn draft_layout(
         .layout(text.to_owned(), FontId::proportional(size), color, width);
     let galley = std::sync::Arc::make_mut(&mut layout);
     let scale = galley.pixels_per_point;
-    let line = (size * 1.5).max(sp::COMPOSER_LINE).round_to_pixels(scale);
+    let line = sp::ceil_to_grid(size * 1.5)
+        .max(sp::COMPOSER_LINE)
+        .round_to_pixels(scale);
     let mut top = 0.;
     galley.mesh_bounds = Rect::NOTHING;
     for row in &mut galley.rows {
@@ -82,7 +101,7 @@ fn editor(
     composing: &mut bool,
     request: bool,
     c: Palette,
-) -> (bool, bool) {
+) -> (Option<usize>, bool) {
     let key = Id::new(("draft", id));
     let can_focus = !app.blocked() && ui.is_enabled();
     if app.state.active != Some(id) {
@@ -93,7 +112,7 @@ fn editor(
     }
     let prefs = &app.state.settings;
     let command = prefs.send_with_command;
-    let size = prefs.chat_size;
+    let size = sp::COMPOSER_FONT;
     let submit =
         if can_focus && !request && app.state.active == Some(id) && ui.memory(|m| m.has_focus(key))
         {
@@ -115,7 +134,9 @@ fn editor(
             .offer_copy(id, range.slice_str(&pane.draft).to_owned());
     }
     let hint = if pane.recipient.is_some() {
-        prefs.t("输入要转发的消息", "Write a message").to_owned()
+        prefs
+            .t("请先移除旧收件人", "Remove the previous recipient first")
+            .to_owned()
     } else {
         format!("{}{}", prefs.t("发消息给 ", "Message "), pane.kind.name())
     };
@@ -166,7 +187,30 @@ fn editor(
         pane.mirror.pending = false;
         ui.ctx().request_repaint();
     }
-    (input.response.has_focus(), submit)
+    let at = input.cursor_range.and_then(|range| {
+        let index = range.primary.index.checked_sub(1)?;
+        if !input.response.changed()
+            || !range.is_empty()
+            || !ui.input(|i| {
+                i.events.iter().any(
+                    |e| matches!(e, Event::Text(s) | Event::Ime(ImeEvent::Commit(s)) if s == "@"),
+                )
+            })
+        {
+            return None;
+        }
+        let mut chars = pane.draft.chars();
+        let previous = if index == 0 {
+            None
+        } else {
+            chars.nth(index - 1)
+        };
+        (chars.next() == Some('@')
+            && previous
+                .is_none_or(|ch| !ch.is_ascii_alphanumeric() && !matches!(ch, '.' | '_' | '-')))
+        .then_some(index)
+    });
+    (at, submit)
 }
 
 fn show_draft(ui: &mut Ui, rect: Rect, edit: TextEdit<'_>) -> egui::text_edit::TextEditOutput {
@@ -230,24 +274,19 @@ fn add_menu(ui: &mut Ui, app: &mut App, id: u64, rect: Rect, c: Palette) {
         ui,
         rect,
         Id::new(("add", id)),
-        prefs.t("附件与智能体", "Attach or mention"),
+        prefs.t("添加引用", "Add reference"),
         true,
     );
     let pane = &app.state.panes[&id];
-    let local = pane
-        .recipient
-        .and_then(|v| app.state.panes.get(&v))
-        .unwrap_or(pane)
-        .host
-        == 0;
+    let local = pane.host == 0;
     let mut pick = None;
     Popup::menu(&button)
         .frame(crate::controls::menu_frame(ui.style(), c.surface))
         .align(egui::RectAlign::TOP_START)
         .gap(sp::MENU_GAP)
-        .width(216.)
+        .width(sp::COMPOSER_ADD_WIDTH)
         .show(|ui| {
-            ui.set_width(216. - 2. * sp::MENU_INSET);
+            ui.set_width(sp::COMPOSER_ADD_WIDTH - 2. * sp::MENU_INSET);
             ui.spacing_mut().item_spacing.y = 0.;
             for (peer, name, title) in [
                 (
@@ -255,9 +294,13 @@ fn add_menu(ui: &mut Ui, app: &mut App, id: u64, rect: Rect, c: Palette) {
                     "paperclip",
                     prefs.t("引用本机文件", "Reference local files"),
                 ),
-                (true, "at-sign", prefs.t("发送给智能体", "Send to agent")),
+                (true, "at-sign", prefs.t("引用其他对话", "Reference a chat")),
             ] {
-                let enabled = peer || local;
+                let enabled = if peer {
+                    pane.recipient.is_none()
+                } else {
+                    local
+                };
                 let (row, response) = ui.allocate_exact_size(
                     vec2(ui.available_width(), sp::MENU_ROW),
                     if enabled {
@@ -276,19 +319,34 @@ fn add_menu(ui: &mut Ui, app: &mut App, id: u64, rect: Rect, c: Palette) {
                 }
                 icon(
                     ui.painter(),
-                    row.left_center() + vec2(sp::OPTION_INSET + sp::TREE_ICON * 0.5, 0.),
+                    row.left_center() + vec2(sp::OPTION_INSET + sp::COMPOSER_ICON * 0.5, 0.),
                     name,
-                    18.,
+                    sp::COMPOSER_ICON,
                     c.muted,
                 );
                 ui.painter().text(
-                    row.left_center() + vec2(sp::OPTION_INSET + sp::TREE_ICON + sp::ITEM_GAP, 0.),
+                    row.left_center()
+                        + vec2(sp::OPTION_INSET + sp::COMPOSER_ICON + sp::OPTION_GAP, 0.),
                     Align2::LEFT_CENTER,
                     title,
-                    FontId::proportional(14.),
+                    FontId::proportional(sp::COMPOSER_MENU_FONT),
                     fg,
                 );
-                if !enabled {
+                if peer {
+                    icon(
+                        ui.painter(),
+                        row.right_center()
+                            - vec2(sp::OPTION_INSET + sp::COMPOSER_SMALL_ICON / 2., 0.),
+                        "chevron-right",
+                        sp::COMPOSER_SMALL_ICON,
+                        c.muted,
+                    );
+                }
+                if !enabled && peer {
+                    response.on_hover_text(
+                        prefs.t("请先移除旧收件人", "Remove the previous recipient first"),
+                    );
+                } else if !enabled {
                     response.on_hover_text(prefs.t(
                         "远端主机无法读取本机文件",
                         "Remote hosts cannot read local files",
@@ -304,14 +362,14 @@ fn add_menu(ui: &mut Ui, app: &mut App, id: u64, rect: Rect, c: Palette) {
     let bg = if open {
         c.selected
     } else {
-        mix(c.surface, c.muted, 0.08 + hot * 0.06)
+        c.hover.gamma_multiply(hot)
     };
     round_button_face(ui.painter(), &button, bg, c);
     icon(
         ui.painter(),
         rect.center(),
         "plus",
-        20.,
+        sp::COMPOSER_ICON,
         if open {
             c.accent
         } else {
@@ -319,10 +377,9 @@ fn add_menu(ui: &mut Ui, app: &mut App, id: u64, rect: Rect, c: Palette) {
         },
     );
     match pick {
-        Some(true) => app.workspace_ui.select_recipient(id),
+        Some(true) => app.workspace_ui.select_reference(id, rect.left_top(), None),
         Some(false) => {
-            // The native client receives only the visible, editable text.
-            // File paths are explicit references. No hidden upload or prompt.
+            // Local files are inserted as editable paths, without uploading them.
             if let Some(files) = rfd::FileDialog::new().pick_files() {
                 let draft = &mut app.state.panes.get_mut(&id).unwrap().draft;
                 for path in files {
@@ -344,73 +401,108 @@ fn add_menu(ui: &mut Ui, app: &mut App, id: u64, rect: Rect, c: Palette) {
     }
 }
 
-fn recipient(ui: &Ui, app: &mut App, id: u64, target: u64, rect: Rect, c: Palette) {
+fn references(ui: &mut Ui, app: &mut App, id: u64, rect: Rect, c: Palette) {
+    let pane = &app.state.panes[&id];
     let prefs = &app.state.settings;
-    let contact = app.state.panes.get(&target);
-    let title = contact.map_or_else(
-        || prefs.t("会话已关闭", "Closed session").to_owned(),
-        |p| app.workspace_ui.title(p),
-    );
-    let context = contact.map_or_else(String::new, |p| {
-        let host = app.host(p.host).map_or("", |h| h.label(prefs));
-        format!("{} · {} · {}", p.kind.name(), host, p.cwd)
-    });
-    let p = ui.painter();
-    let name = p.layout_no_wrap(title.clone(), FontId::proportional(13.), c.accent);
-    let info = p.layout_no_wrap(context.clone(), FontId::proportional(12.), c.muted);
-    let leading = sp::ITEM_GAP + sp::MENU_TRAILING + sp::CONTROL_GAP;
-    let trailing = sp::CONTROL_GAP + sp::MENU_TRAILING + sp::DETAIL_GAP;
-    let width = (leading + name.size().x.max(info.size().x) + trailing + sp::HIT).min(rect.width());
-    let rect = Rect::from_min_size(rect.min, vec2(width, rect.height()));
-    p.rect_filled(rect, CONTROL_RADIUS, c.selected);
-    let remove = Rect::from_center_size(
-        rect.right_center() - vec2(sp::HIT / 2., 0.),
-        egui::Vec2::splat(sp::HIT),
-    );
-    let change = Rect::from_min_max(rect.min, pos2(remove.left(), rect.bottom()));
-    icon(
-        p,
-        rect.left_center() + vec2(sp::ITEM_GAP + sp::MENU_TRAILING / 2., 0.),
-        "at-sign",
-        sp::MENU_TRAILING,
-        c.accent,
-    );
-    crate::visual::chevron(
-        p,
-        Id::new(("recipient-chevron", id)),
-        change.right_center() - vec2(sp::DETAIL_GAP + sp::MENU_TRAILING / 2., 0.),
-        crate::visual::Chevron::Menu,
-        app.workspace_ui.choosing_recipient(id),
-        c.accent,
-    );
-    icon(p, remove.center(), "x", 16., c.muted);
-    let space = change.width() - leading - trailing;
-    let center = change.left_center() + vec2(leading, 0.);
-    let offset = (sp::BLOCK_GAP + sp::DETAIL_GAP) / 2.;
-    let mut clipped = false;
-    for (line, y, size, color) in [(name, -offset, 13., c.accent), (info, offset, 12., c.muted)] {
-        let (label, shortened) = fit_label(p, line, space, size, color);
-        clipped |= shortened;
-        p.galley(center + vec2(0., y - label.size().y / 2.), label, color);
-    }
-    let detail = if clipped {
-        format!("{title}\n{context}")
-    } else {
-        String::new()
-    };
-    if action(ui, change, Id::new(("change-peer", id)), &detail, true).clicked() {
-        app.workspace_ui.select_recipient(id);
-    }
-    if action(
-        ui,
-        remove,
-        Id::new(("remove-peer", id)),
-        prefs.t("移除收件人", "Remove recipient"),
-        true,
-    )
-    .clicked()
-    {
-        app.state.panes.get_mut(&id).unwrap().recipient = None;
+    let mut remove = None;
+    let leading = sp::CONTROL_GAP + sp::COMPOSER_SMALL_ICON + sp::COMPOSER_PART_GAP;
+    let padding = leading + sp::REFERENCE_HEIGHT;
+    let mut child = ui.new_child(UiBuilder::new().id_salt(("references", id)).max_rect(rect));
+    child.set_clip_rect(ui.clip_rect().intersect(rect));
+    ScrollArea::horizontal()
+        .auto_shrink([false, false])
+        .stick_to_right(true)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(&mut child, |ui| {
+            ui.spacing_mut().item_spacing.x = sp::CONTROL_GAP;
+            ui.horizontal(|ui| {
+                for key in pane.recipient.iter().chain(&pane.references) {
+                    let source = app.state.panes.get(key);
+                    let legacy = pane.recipient == Some(*key);
+                    let mut name = source.map_or_else(
+                        || prefs.t("对话已关闭", "Closed chat").into(),
+                        |p| app.workspace_ui.title(p),
+                    );
+                    if legacy {
+                        name = format!(
+                            "{} · {name}",
+                            prefs.t("请移除旧收件人", "Remove previous recipient")
+                        );
+                    }
+                    let color = if source.is_none() || legacy {
+                        c.negative
+                    } else {
+                        c.accent
+                    };
+                    let text = ui.painter().layout_no_wrap(
+                        name.clone(),
+                        FontId::proportional(sp::COMPOSER_TOOL_FONT),
+                        color,
+                    );
+                    let width = (sp::ceil_to_grid(text.size().x) + padding)
+                        .min(rect.width().min(sp::REFERENCE_MAX_WIDTH));
+                    let (_, chip) = ui.allocate_space(vec2(width, sp::REFERENCE_HEIGHT));
+                    let (text, _) = fit_label(
+                        ui.painter(),
+                        text,
+                        width - padding,
+                        sp::COMPOSER_TOOL_FONT,
+                        color,
+                    );
+                    ui.painter().rect_filled(chip, CONTROL_RADIUS, c.selected);
+                    icon(
+                        ui.painter(),
+                        chip.left_center()
+                            + vec2(sp::CONTROL_GAP + sp::COMPOSER_SMALL_ICON / 2., 0.),
+                        "at-sign",
+                        sp::COMPOSER_SMALL_ICON,
+                        color,
+                    );
+                    ui.painter().galley(
+                        chip.left_center() + vec2(leading, -text.size().y / 2.),
+                        text,
+                        color,
+                    );
+                    let x = Rect::from_center_size(
+                        chip.right_center() - vec2(sp::REFERENCE_HEIGHT / 2., 0.),
+                        egui::Vec2::splat(sp::REFERENCE_HEIGHT),
+                    );
+                    icon(
+                        ui.painter(),
+                        x.center(),
+                        "x",
+                        sp::COMPOSER_SMALL_ICON,
+                        color,
+                    );
+                    let hint = if legacy {
+                        prefs.t("移除旧收件人", "Remove previous recipient")
+                    } else {
+                        prefs.t("移除引用", "Remove reference")
+                    };
+                    if action(ui, x, Id::new(("remove-reference", id, key)), hint, true).clicked() {
+                        remove = Some(*key);
+                    }
+                    ui.interact(
+                        Rect::from_min_max(chip.min, x.left_bottom()),
+                        Id::new(("reference", id, key)),
+                        Sense::hover(),
+                    )
+                    .on_hover_text(format!(
+                        "{name}\n{}",
+                        prefs.t(
+                            "发送时引用最近 12 条消息，最多 6000 字",
+                            "Up to 12 recent messages, 6,000 characters total"
+                        )
+                    ));
+                }
+            });
+        });
+    if let Some(key) = remove {
+        let p = app.state.panes.get_mut(&id).unwrap();
+        if p.recipient == Some(key) {
+            p.recipient = None;
+        }
+        p.references.retain(|v| *v != key);
         app.focus = Some(id);
     }
 }
@@ -453,11 +545,11 @@ fn selectors(
     bounds: Rect,
     c: Palette,
     waiting: bool,
-    choices: &stoat_link::Choices,
+    session: &super::Session,
 ) {
     let prefs = &app.state.settings;
     let pane = &app.state.panes[&id];
-    if pane.recipient.is_some() || bounds.width() < 2. * sp::HIT + sp::DETAIL_GAP {
+    if bounds.width() < sp::HIT {
         return;
     }
     if app.configuring.contains(&id) {
@@ -467,16 +559,42 @@ fn selectors(
                 bounds.left_center(),
                 Align2::LEFT_CENTER,
                 prefs.t("正在应用设置…", "Applying settings…"),
-                FontId::proportional(13.),
+                FontId::proportional(sp::COMPOSER_TOOL_FONT),
                 c.muted,
             );
         return;
     }
-    if choices.models.is_empty() && choices.model.is_empty() {
+    let mut bounds = bounds;
+    let available = !waiting && pane.status != Status::Running && app.online(pane.host);
+    let kind = pane.kind;
+    let choices = &session.choices;
+    let mut reserved = 0.;
+    if let Some(model) = choices.current() {
+        reserved = tool_width(ui, &model.label).min(4. * sp::HIT);
+        if !model.efforts.is_empty() {
+            reserved +=
+                sp::COMPOSER_TOOL_GAP + tool_width(ui, effort_name(&choices.effort, prefs.zh()));
+        }
+    } else if !choices.model.is_empty() {
+        reserved = tool_width(ui, &choices.model).min(4. * sp::HIT);
+    }
+    permission::control(
+        ui,
+        app,
+        id,
+        &mut bounds,
+        c,
+        available,
+        session.permission,
+        reserved,
+    );
+    let prefs = &app.state.settings;
+    if bounds.width() < sp::HIT || choices.models.is_empty() && choices.model.is_empty() {
         return;
     }
-    let available = !waiting && pane.status != Status::Running && app.online(pane.host);
-    if let Some((model, effort)) = choice_controls(ui, id, bounds, c, prefs, available, choices) {
+    if let Some((model, effort)) =
+        choice_controls(ui, id, bounds, c, prefs, available, choices, kind)
+    {
         app.configure(id, model, effort)
     }
 }
@@ -515,44 +633,35 @@ fn fit_label(
     (painter.layout_job(job), true)
 }
 
-fn effort_meter(
-    p: &egui::Painter,
-    center: egui::Pos2,
-    value: &str,
-    levels: &[String],
-    color: Color32,
-) {
-    // The same UI serves agents with different sets of ordered levels.
-    // Automatic and persistent modes are not points on that scale.
-    const SCALE: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
-    let off = matches!(value, "off" | "none");
-    if !off && !SCALE.contains(&value) {
-        icon(p, center, "sliders", METER, color);
-        return;
-    }
-    let steps = SCALE
-        .iter()
-        .filter(|step| levels.iter().any(|e| e == **step));
-    let count = steps.clone().count().max(1);
-    let filled = steps.take_while(|step| **step != value).count() + 1;
-    let pitch = (METER / count as f32).min(4.);
-    for i in 0..count {
-        let height = 4. + 9. * i as f32 / (count - 1).max(1) as f32;
-        let x = (i as f32 - (count - 1) as f32 * 0.5) * pitch;
-        let bar = Rect::from_center_size(
-            center + vec2(x, 6. - height * 0.5),
-            vec2(if count > 4 { 1.5 } else { 2. }, height),
-        );
-        p.rect_filled(
-            bar,
-            1,
-            if !off && i < filled {
-                color
-            } else {
-                color.gamma_multiply(0.24)
-            },
+fn effort_meter(p: &egui::Painter, center: egui::Pos2, value: &str, color: Color32) {
+    let angle: f32 = match value {
+        "none" | "off" => -105.,
+        "minimal" => -82.,
+        "low" => -52.,
+        "medium" => 25.,
+        "high" => 51.,
+        "xhigh" => 76.,
+        "max" | "ultra" => 100.,
+        _ => 0.,
+    };
+    let scale = sp::COMPOSER_ICON / 20.;
+    let origin = center + vec2(0., 2.8 * scale);
+    let ray = |degrees: f32| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        vec2(sin, -cos) * scale
+    };
+    let arc = (0..=32)
+        .map(|i| origin + ray(-111. + 222. * i as f32 / 32.) * 8.25)
+        .collect();
+    p.add(egui::Shape::line(arc, (1.55, color)));
+    for tick in [-90., -45., 0., 45., 90.] {
+        p.line_segment(
+            [origin + ray(tick) * 5.6, origin + ray(tick) * 6.7],
+            (1.35, color),
         );
     }
+    p.line_segment([origin, origin + ray(angle) * 5.3], (1.6, color));
+    p.circle_filled(origin, 1.6 * scale, color);
 }
 
 // Read the popup state after show(): Escape, outside clicks, selection and
@@ -592,7 +701,10 @@ fn picker_face(
             c.hover.gamma_multiply(hot)
         },
     );
-    let center = rect.right_center() - vec2(inset + sp::MENU_TRAILING / 2., 0.);
+    if inset == 0. {
+        return (open, color);
+    }
+    let center = rect.right_center() - vec2(inset + sp::COMPOSER_SMALL_ICON / 2., 0.);
     crate::visual::chevron(
         ui.painter(),
         button.id,
@@ -612,41 +724,47 @@ fn choice_controls(
     prefs: &crate::settings::Settings,
     available: bool,
     choices: &stoat_link::Choices,
+    kind: Kind,
 ) -> Option<(String, String)> {
     let model = choices.current();
     let label = model.map(|m| m.label.as_str()).unwrap_or(&choices.model);
     let zh = prefs.zh();
     let level = effort_name(&choices.effort, zh);
-    let names = [prefs.t("模型", "Model"), prefs.t("推理强度", "Reasoning")];
+    let names = [
+        prefs.t("模型", "Model"),
+        prefs.t("思考强度", "Reasoning effort"),
+    ];
     let label = if label.is_empty() { names[0] } else { label };
     let levels = model.map_or(&[][..], |m| m.efforts.as_slice());
     let has_effort = !levels.is_empty();
     let strength = if level.is_empty() { names[1] } else { level };
-    let inset = if bounds.width() < 160. {
-        sp::DETAIL_GAP
+    let inset = sp::COMPOSER_TOOL_INSET;
+    let gap = sp::COMPOSER_TOOL_GAP;
+    let room = bounds.width() - gap;
+    let has_effort = has_effort && room >= 2. * sp::HIT;
+    let full_effort = tool_width(ui, strength);
+    let model_width = tool_width(ui, label);
+    // Leave room for a readable model label before expanding the effort button.
+    let min_label = sp::COMPOSER_TOOL_PADDING + sp::HIT;
+    let effort_width = if !has_effort {
+        0.
+    } else if room < full_effort + min_label + sp::COMPOSER_TOOL_LEADING {
+        sp::HIT
     } else {
-        sp::CONTROL_GAP
+        full_effort
     };
-    let button_padding = 2. * inset + sp::DETAIL_GAP + sp::MENU_TRAILING;
-    let width_for = |s: &str| {
-        let text = ui
-            .painter()
-            .layout_no_wrap(s.to_owned(), FontId::proportional(13.), c.muted);
-        sp::ceil_to_grid(text.size().x) + button_padding
-    };
-    let natural = width_for(label);
-    let room = bounds.width() - sp::CONTROL_GAP;
-    let meter_width =
-        if has_effort && natural + width_for(strength) + METER + sp::CONTROL_GAP <= room {
-            METER + sp::CONTROL_GAP
-        } else {
-            0.
-        };
-    let effort_width = width_for(strength) + meter_width;
-    let first_width = if has_effort {
-        natural.min(room - effort_width.min(room / 2.))
+    let space = if has_effort {
+        room - effort_width
     } else {
-        natural.min(bounds.width())
+        bounds.width()
+    };
+    let model_icon = space >= model_width || space < min_label;
+    let first_width = if space < min_label {
+        sp::HIT
+    } else if model_icon {
+        model_width
+    } else {
+        space.min(model_width - sp::COMPOSER_TOOL_LEADING)
     };
     let mut x = bounds.left();
     let mut controls = Vec::with_capacity(2);
@@ -672,14 +790,7 @@ fn choice_controls(
             effort_width.min(bounds.right() - x)
         };
         let rect = Rect::from_min_size(pos2(x, bounds.top()), vec2(width, sp::HIT));
-        if i == 1 {
-            ui.painter().vline(
-                x - sp::DETAIL_GAP,
-                rect.shrink(sp::CONTROL_GAP).y_range(),
-                (1., c.line),
-            );
-        }
-        x += width + sp::CONTROL_GAP;
+        x += width + gap;
         let enabled = !options.is_empty() && available;
         let hint = if options.is_empty() {
             prefs.t("当前会话不支持此选项", "Unavailable in this session")
@@ -716,41 +827,62 @@ fn choice_controls(
         let selected = options.iter().position(|(key, _)| key == current);
         let choose = if enabled && Popup::is_id_open(ui.ctx(), Popup::default_response_id(&button))
         {
-            choice_menu(ui, &button, i, names[i], &options, selected, levels, c)
+            choice_menu(ui, &button, i, names[i], &options, selected, c)
         } else {
             None
         };
-        let (open, color) = picker_face(ui, &button, enabled, inset, c);
-        let meter = if i == 1 { meter_width } else { 0. };
-        if meter > 0. {
-            effort_meter(
+        let compact = rect.width() <= sp::HIT;
+        let (_, color) = picker_face(ui, &button, enabled, if compact { 0. } else { inset }, c);
+        let center = tool_icon_center(rect, compact);
+        let leading = if i == 1 {
+            effort_meter(ui.painter(), center, &choices.effort, color);
+            sp::COMPOSER_TOOL_LEADING
+        } else if model_icon || compact {
+            let agent = kind;
+            icon(
                 ui.painter(),
-                rect.left_center() + vec2(inset + METER / 2., 0.),
-                &choices.effort,
-                levels,
-                if open || !enabled { color } else { c.muted },
+                center,
+                agent.icon(),
+                sp::COMPOSER_ICON,
+                if agent == Kind::Claude {
+                    c.claude
+                } else {
+                    color
+                },
+            );
+            sp::COMPOSER_TOOL_LEADING
+        } else {
+            0.
+        };
+        let mut clipped = compact;
+        if !compact {
+            let text = ui.painter().layout_no_wrap(
+                title.to_owned(),
+                FontId::proportional(sp::COMPOSER_TOOL_FONT),
+                color,
+            );
+            let (g, shortened) = fit_label(
+                ui.painter(),
+                text,
+                rect.width() - sp::COMPOSER_TOOL_PADDING - leading,
+                sp::COMPOSER_TOOL_FONT,
+                color,
+            );
+            clipped = shortened;
+            ui.painter().galley(
+                rect.left_center() + vec2(inset + leading, -g.size().y / 2.),
+                g,
+                color,
             );
         }
-        let text = ui
-            .painter()
-            .layout_no_wrap(title.to_owned(), FontId::proportional(13.), color);
-        let (g, clipped) = fit_label(
-            ui.painter(),
-            text,
-            rect.width() - button_padding - meter,
-            13.,
-            color,
-        );
-        if !open && !options.is_empty() && (clipped || i == 1) {
+        if !Popup::is_id_open(ui.ctx(), Popup::default_response_id(&button))
+            && !options.is_empty()
+            && (clipped || i == 1)
+        {
             button
                 .clone()
                 .on_hover_text(format!("{} · {title}", names[i]));
         }
-        ui.painter().galley(
-            rect.left_center() + vec2(inset + meter, -g.size().y / 2.),
-            g,
-            color,
-        );
         if let Some(index) = choose
             && Some(index) != selected
         {
@@ -777,12 +909,15 @@ fn choice_menu(
     caption_text: &str,
     options: &[(&str, &str)],
     selected: Option<usize>,
-    levels: &[String],
     c: Palette,
 ) -> Option<usize> {
     let opening = button.clicked();
     let mut choose = None;
-    let menu_width = if i == 0 { 232. } else { 168. };
+    let menu_width = if i == 0 {
+        sp::COMPOSER_MODEL_WIDTH
+    } else {
+        sp::COMPOSER_EFFORT_WIDTH
+    };
     Popup::menu(button)
         .open_memory(None)
         .frame(crate::controls::menu_frame(ui.style(), c.surface))
@@ -799,7 +934,7 @@ fn choice_menu(
                 caption.left_center() + vec2(sp::OPTION_INSET, 0.),
                 Align2::LEFT_CENTER,
                 caption_text,
-                FontId::proportional(12.),
+                FontId::proportional(sp::COMPOSER_DETAIL_FONT),
                 c.muted,
             );
             ui.add_space(sp::DETAIL_GAP);
@@ -840,16 +975,15 @@ fn choice_menu(
                         if i == 1 {
                             effort_meter(
                                 ui.painter(),
-                                area.left_center() + vec2(inset + METER / 2., 0.),
+                                area.left_center() + vec2(inset + sp::COMPOSER_ICON / 2., 0.),
                                 key,
-                                levels,
                                 if chosen { c.accent } else { c.muted },
                             );
-                            inset += METER + sp::OPTION_GAP;
+                            inset += sp::COMPOSER_ICON + sp::OPTION_GAP;
                         }
                         let mut title = egui::text::LayoutJob::simple_singleline(
                             text.to_string(),
-                            FontId::proportional(14.),
+                            FontId::proportional(sp::COMPOSER_MENU_FONT),
                             color,
                         );
                         title.wrap = egui::text::TextWrapping::truncate_at_width(
@@ -899,21 +1033,19 @@ pub(super) fn show(
     body: Rect,
     session: &mut super::Session,
     request: bool,
-    multi: bool,
 ) -> f32 {
     let c = palette(ui.ctx());
     let pane = &app.state.panes[&id];
-    let target = pane.recipient;
+    let has_references = pane.recipient.is_some() || !pane.references.is_empty();
     let waiting = pane.status == Status::Waiting || session.terminal.interactive_prompt();
-    let size = app.state.settings.chat_size;
-    // The recipient and draft share one card. Only the first row pays the
-    // top inset, and the bottom gutter matches the pane's horizontal gutters.
+    let size = sp::COMPOSER_FONT;
     let gutter = super::gutter(ui.max_rect().width());
-    let field_top = if target.is_some() {
-        sp::COMPOSER_INSET + sp::RECIPIENT_HEIGHT + sp::COMPOSER_ROW_GAP
-    } else {
-        sp::COMPOSER_TEXT_INSET
-    };
+    let field_top = sp::COMPOSER_TEXT_INSET
+        + if has_references {
+            sp::REFERENCE_HEIGHT + sp::COMPOSER_INSET
+        } else {
+            0.
+        };
     let field_width = (body.width() - 2. * sp::COMPOSER_TEXT_INSET).max(1.);
     let chrome = field_top + sp::COMPOSER_ROW_GAP + sp::HIT + sp::COMPOSER_INSET;
     let max = (body.height() - gutter - chrome - sp::SECTION_GAP)
@@ -928,27 +1060,19 @@ pub(super) fn show(
         pos2(body.right(), body.bottom() - gutter),
     );
     let painter = ui.painter().clone();
-    let shadow = egui::epaint::Shadow {
-        offset: [0, 3],
-        blur: 12,
-        spread: 0,
-        color: Color32::from_black_alpha(if ui.visuals().dark_mode { 32 } else { 12 }),
-    };
     let radius = sp::COMPOSER_RADIUS as u8;
-    painter.add(shadow.as_shape(card, radius));
-    painter.rect_filled(card, radius, c.surface);
-    if let Some(peer) = target {
-        recipient(
-            ui,
-            app,
-            id,
-            peer,
-            Rect::from_min_size(
-                card.min + egui::Vec2::splat(sp::COMPOSER_INSET),
-                vec2(card.width() - 2. * sp::COMPOSER_INSET, sp::RECIPIENT_HEIGHT),
-            ),
-            c,
+    let bg = if ui.visuals().dark_mode {
+        c.surface
+    } else {
+        mix(c.panel, c.canvas, 0.08)
+    };
+    painter.rect_filled(card, radius, bg);
+    if has_references {
+        let row = Rect::from_min_size(
+            card.min + egui::Vec2::splat(sp::COMPOSER_TEXT_INSET),
+            vec2(field_width, sp::REFERENCE_HEIGHT),
         );
+        references(ui, app, id, row, c);
     }
     let field = Rect::from_min_size(
         card.min + vec2(sp::COMPOSER_TEXT_INSET, field_top),
@@ -958,14 +1082,14 @@ pub(super) fn show(
     let writing = Rect::from_min_max(
         pos2(
             card.left(),
-            (field.top() - sp::COMPOSER_ROW_GAP).max(card.top()),
+            (field.top() - sp::COMPOSER_INSET).max(card.top()),
         ),
         pos2(card.right(), field.bottom() + sp::COMPOSER_ROW_GAP),
     );
     let padding = ui
         .interact(writing, Id::new(("draft-padding", id)), Sense::CLICK)
         .on_hover_cursor(egui::CursorIcon::Text);
-    let (focused, submit) = editor(
+    let (at, submit) = editor(
         ui,
         app,
         id,
@@ -974,15 +1098,6 @@ pub(super) fn show(
         request || padding.clicked(),
         c,
     );
-    // A split already has a focus outline. Never flash a second one as
-    // focus moves from the old draft to the new pane.
-    let stroke = if multi {
-        c.outline
-    } else {
-        let amount = crate::visual::fade(ui.ctx(), Id::new(("draft-outline", id)), focused);
-        c.outline.lerp_to_gamma(c.accent, 0.55 * amount)
-    };
-    painter.rect_stroke(card, radius, (1., stroke), StrokeKind::Inside);
     let tools = card.shrink(sp::COMPOSER_INSET);
     let left = Rect::from_min_size(
         tools.left_bottom() - vec2(0., sp::HIT),
@@ -992,12 +1107,11 @@ pub(super) fn show(
         tools.max - egui::Vec2::splat(sp::HIT),
         egui::Vec2::splat(sp::HIT),
     );
+    if at.is_some() && app.state.panes[&id].recipient.is_none() {
+        app.workspace_ui.select_reference(id, left.left_top(), at);
+    }
     add_menu(ui, app, id, left, c);
-    let gap = if card.width() <= sp::PANE_MIN_WIDTH {
-        sp::DETAIL_GAP
-    } else {
-        sp::COMPOSER_TOOL_GAP
-    };
+    let gap = sp::COMPOSER_TOOL_GAP;
     selectors(
         ui,
         app,
@@ -1008,29 +1122,18 @@ pub(super) fn show(
         ),
         c,
         waiting,
-        &session.choices,
+        session,
     );
 
     let source = &app.state.panes[&id];
-    let target = source
-        .recipient
-        .map_or(Some(source), |peer| app.state.panes.get(&peer));
-    let stop = source.status == Status::Running && source.recipient.is_none();
-    let target_blocked = source.recipient.is_some_and(|id| {
-        app.conversation_ui
-            .sessions
-            .get_mut(&id)
-            .is_some_and(|other| other.terminal.interactive_prompt())
-    });
+    let stop = source.status == Status::Running;
     let send = !app.configuring.contains(&id)
         && !waiting
-        && !target_blocked
+        && !stop
+        && source.recipient.is_none()
         && !source.draft.trim().is_empty()
-        && target.is_some_and(|t| {
-            t.kind != Kind::Terminal
-                && app.online(t.host)
-                && !matches!(t.status, Status::Running | Status::Waiting)
-        });
+        && source.kind != Kind::Terminal
+        && app.online(source.host);
     let hint = if stop {
         app.state.settings.t("停止", "Stop")
     } else {
@@ -1053,12 +1156,18 @@ pub(super) fn show(
     };
     round_button_face(&painter, &button, bg, c);
     if stop {
-        icon(&painter, right.center(), "stop", 16., fg);
+        icon(
+            &painter,
+            right.center(),
+            "stop",
+            sp::COMPOSER_SMALL_ICON,
+            fg,
+        );
         if button.clicked() {
             app.interrupt(id);
         }
     } else {
-        icon(&painter, right.center(), "arrow-up", 20., fg);
+        icon(&painter, right.center(), "arrow-up", sp::COMPOSER_ICON, fg);
         if send && (submit || button.clicked()) && !app.blocked() {
             let text = std::mem::take(&mut app.state.panes.get_mut(&id).unwrap().draft);
             app.send(id, text);
@@ -1113,6 +1222,7 @@ mod tests {
                             &prefs,
                             true,
                             &choices,
+                            Kind::Codex,
                         ) {
                             result = Some(pick);
                         }
@@ -1122,7 +1232,7 @@ mod tests {
             result
         };
         frame(vec![]);
-        for (x, expected) in [(44., ("Two", "medium")), (105., ("One", "high"))] {
+        for (x, expected) in [(44., ("Two", "medium")), (140., ("One", "high"))] {
             let pos = pos2(x, 366.);
             for pressed in [true, false] {
                 frame(vec![

@@ -1,10 +1,12 @@
-//! Shared keyboard and pointer navigation for search, new sessions and recipients.
+//! Shared keyboard and pointer navigation for search, new sessions and references.
 use super::*;
 use std::collections::HashMap;
 
 pub(super) struct Picker {
     query: String,
-    pub(super) source: Option<u64>,
+    source: Option<u64>,
+    anchor: Option<Pos2>,
+    at: Option<usize>,
     host: Option<u64>,
     cursor: usize,
     first: bool,
@@ -109,12 +111,21 @@ impl Picker {
         Self {
             query: String::new(),
             source,
+            anchor: None,
+            at: None,
             host: None,
             cursor: 0,
             first: true,
             context,
             menu: None,
             tab: None,
+        }
+    }
+    pub(super) fn references(id: u64, anchor: Pos2, at: Option<usize>) -> Self {
+        Self {
+            anchor: Some(anchor),
+            at,
+            ..Self::new(Some(id), None)
         }
     }
     pub(super) fn panes(id: u64) -> Self {
@@ -165,7 +176,7 @@ impl Picker {
             }
             for space in spaces {
                 if self.host.is_some_and(|h| h != space.host)
-                    || self.source.is_some() && !app.online(space.host)
+                    || self.source.is_some() && (space.host != 0 || !app.online(space.host))
                 {
                     continue;
                 }
@@ -217,10 +228,16 @@ impl Picker {
                     .collect();
                 panes.sort_by_key(|p| Some(p.id) != active);
                 for pane in panes {
-                    if self
-                        .source
-                        .is_some_and(|id| id == pane.id || pane.kind == Kind::Terminal)
-                    {
+                    if self.source.is_some_and(|id| {
+                        id == pane.id
+                            || pane.kind == Kind::Terminal
+                            || pane.launch_id.is_none()
+                            || app
+                                .state
+                                .panes
+                                .get(&id)
+                                .is_none_or(|p| p.references.contains(&pane.id))
+                    }) {
                         continue;
                     }
                     let name = app.workspace_ui.title(pane);
@@ -386,9 +403,7 @@ impl Picker {
             }
             Choice::Pane(id) => {
                 let pane = &app.state.panes[&id];
-                let selected = self.source.map_or(app.state.active, |source| {
-                    app.state.panes.get(&source).and_then(|p| p.recipient)
-                }) == Some(id);
+                let selected = app.state.active == Some(id);
                 agent(p, center, pane.kind.icon(), sp::TREE_ICON, selected);
                 let detail = status_label(app, id);
                 let extra = if selected && detail.is_some() {
@@ -449,6 +464,202 @@ impl Picker {
         response.on_hover_cursor(CursorIcon::PointingHand).clicked()
     }
 
+    fn reference_menu(
+        &mut self,
+        ctx: &Context,
+        app: &mut App,
+        c: &Palette,
+        source: u64,
+        anchor: Pos2,
+        composing: bool,
+    ) -> bool {
+        if app.state.active != Some(source) || !app.state.panes.contains_key(&source) {
+            return true;
+        }
+        let id = Id::new(("reference-search", source));
+        let bounds = ctx.content_rect().shrink(sp::CONTROL_GAP);
+        let width = sp::REFERENCE_MENU_WIDTH.min(bounds.width());
+        let icon_center = sp::OPTION_INSET + sp::COMPOSER_ICON / 2.;
+        let text_start = sp::OPTION_INSET + sp::COMPOSER_ICON + sp::OPTION_GAP;
+        let baseline = sp::COMPOSER_MENU_PITCH / 2.;
+        let area = egui::Area::new(id)
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .pivot(Align2::LEFT_BOTTOM)
+            .fixed_pos(anchor - vec2(0., sp::MENU_GAP))
+            .constrain_to(bounds);
+        let first = self.first;
+        let mut picked = None;
+        let modal = egui::Modal::new(id)
+            .area(area)
+            .backdrop_color(Color32::TRANSPARENT)
+            .frame(crate::controls::menu_frame(&ctx.style(), c.surface))
+            .show(ctx, |ui| {
+                ui.set_width(width - sp::MENU_INSET * 2.);
+                ui.spacing_mut().item_spacing.y = 0.;
+                let (header, _) = ui
+                    .allocate_exact_size(vec2(ui.available_width(), sp::MENU_ROW), Sense::hover());
+                icon(
+                    ui.painter(),
+                    header.left_center() + vec2(icon_center, 0.),
+                    "search",
+                    sp::COMPOSER_ICON,
+                    c.muted,
+                );
+                let input = Rect::from_min_max(
+                    header.min + vec2(text_start, 0.),
+                    header.max - vec2(sp::OPTION_INSET, 0.),
+                );
+                let edit = within(ui, input, "search").add_sized(
+                    input.size(),
+                    egui::TextEdit::singleline(&mut self.query)
+                        .hint_text(tr(app, "搜索其他对话", "Search other chats"))
+                        .frame(false)
+                        .vertical_align(Align::Center)
+                        .font(FontId::proportional(sp::COMPOSER_MENU_FONT)),
+                );
+                if first {
+                    edit.request_focus();
+                    self.first = false;
+                }
+                if edit.changed() {
+                    self.cursor = 0;
+                }
+                let mut rows = self.items(app);
+                rows.sort_by_cached_key(|item| match item.choice {
+                    Choice::Pane(id) => {
+                        std::cmp::Reverse(app.workspace_ui.recent.iter().rposition(|v| *v == id))
+                    }
+                    _ => std::cmp::Reverse(None),
+                });
+                let (enter, scroll) = if composing {
+                    (false, false)
+                } else {
+                    self.navigate(ctx, &rows)
+                };
+                if !composing
+                    && (enter || edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                {
+                    picked = rows.get(self.cursor).map(|item| item.choice);
+                    if picked.is_none() {
+                        edit.request_focus();
+                    }
+                }
+                ui.separator();
+                let chrome = sp::MENU_ROW
+                    + sp::REFERENCE_HEIGHT
+                    + 2. * sp::MENU_INSET
+                    + 2. * sp::CONTROL_GAP;
+                let height = (anchor.y - bounds.top() - chrome)
+                    .clamp(sp::COMPOSER_MENU_ROW, 5. * sp::COMPOSER_MENU_ROW);
+                ScrollArea::vertical()
+                    .max_height(height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if rows.is_empty() {
+                            ui.add_space(sp::ITEM_GAP);
+                            ui.vertical_centered(|ui| {
+                                ui.label(tr(app, "没有匹配的本机对话", "No matching local chats"));
+                            });
+                            ui.add_space(sp::ITEM_GAP);
+                        }
+                        for (i, item) in rows.iter().enumerate() {
+                            let Choice::Pane(id) = item.choice else {
+                                continue;
+                            };
+                            let (r, row) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), sp::COMPOSER_MENU_ROW),
+                                Sense::click(),
+                            );
+                            if row.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO)
+                            {
+                                self.cursor = i;
+                            }
+                            if self.cursor == i {
+                                ui.painter().rect_filled(
+                                    crate::visual::list_highlight(r),
+                                    sp::RADIUS,
+                                    c.hover,
+                                );
+                                if scroll || edit.changed() {
+                                    row.scroll_to_me(None);
+                                }
+                            }
+                            icon(
+                                ui.painter(),
+                                r.left_center() + vec2(icon_center, 0.),
+                                "message-square",
+                                sp::COMPOSER_ICON,
+                                c.muted,
+                            );
+                            let mut slot = r.shrink2(vec2(sp::OPTION_INSET, 0.));
+                            slot.min.x = r.left() + text_start;
+                            let clipped = draw_label(
+                                ui.painter(),
+                                slot.translate(vec2(0., -baseline)),
+                                &item.name,
+                                sp::COMPOSER_MENU_FONT,
+                                c.ink,
+                            )
+                            .1;
+                            let detail =
+                                format!("{} · {}", item.group, app.state.panes[&id].kind.name());
+                            label(
+                                ui.painter(),
+                                slot.translate(vec2(0., baseline)),
+                                &detail,
+                                sp::COMPOSER_DETAIL_FONT,
+                                c.muted,
+                            );
+                            if clipped {
+                                row.clone().on_hover_text(&item.name);
+                            }
+                            if row.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                picked = Some(item.choice);
+                            }
+                        }
+                    });
+                ui.separator();
+                let (_, foot) = ui.allocate_space(vec2(ui.available_width(), sp::REFERENCE_HEIGHT));
+                label(
+                    ui.painter(),
+                    foot.shrink2(vec2(sp::OPTION_INSET, 0.)),
+                    tr(
+                        app,
+                        "引用最近的消息，仍在当前对话发送",
+                        "Quote recent messages in this chat",
+                    ),
+                    sp::COMPOSER_DETAIL_FONT,
+                    c.muted,
+                );
+            });
+        if !first && modal.should_close() {
+            app.focus = Some(source);
+            return true;
+        }
+        if let Some(Choice::Pane(id)) = picked {
+            let p = app.state.panes.get_mut(&source).unwrap();
+            if let Some(at) = self.at
+                && let Some((byte, '@')) = p.draft.char_indices().nth(at)
+            {
+                p.draft.remove(byte);
+                let key = Id::new(("draft", source));
+                let mut state = egui::TextEdit::load_state(ctx, key).unwrap_or_default();
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(
+                        egui::text::CCursor::new(at),
+                    )));
+                state.store(ctx, key);
+            }
+            p.references.push(id);
+            p.mirror.pending = false;
+            app.focus = Some(source);
+            return true;
+        }
+        false
+    }
+
     fn run(&mut self, ctx: &Context, app: &mut App, c: &Palette) -> bool {
         let composing = guard_ime(ctx, Id::new("workspace-picker-ime"), self.first);
         if self.source.is_none()
@@ -466,6 +677,9 @@ impl Picker {
             self.create(app, None);
             return true;
         }
+        if let (Some(source), Some(anchor)) = (self.source, self.anchor) {
+            return self.reference_menu(ctx, app, c, source, anchor, composing);
+        }
         let mut cancel = false;
         let mut choice = None;
         // The mode may change as the user types. Keep the window and the input
@@ -482,11 +696,8 @@ impl Picker {
                 ui.set_width(w - 2. * sp::MENU_INSET);
                 ui.set_height(sp::BAR + h + sp::ROW);
                 ui.spacing_mut().item_spacing.y = 0.;
-                let source = self.source.is_some();
                 let hint = if self.tab.is_some() {
                     tr(app, "切换窗格", "Switch pane")
-                } else if source {
-                    tr(app, "选择收件人", "Choose a recipient")
                 } else {
                     tr(
                         app,
@@ -501,7 +712,7 @@ impl Picker {
                 icon(
                     ui.painter(),
                     pos2(header.left() + sp::ROW_INSET + sp::TREE_ICON / 2., y),
-                    if source { "at-sign" } else { "search" },
+                    "search",
                     sp::TREE_ICON,
                     c.muted,
                 );
@@ -528,7 +739,6 @@ impl Picker {
                             .settings
                             .hosts
                             .iter()
-                            .filter(|h| !source || app.online(h.id))
                             .map(|h| (Some(h.id), h.label(&app.state.settings))),
                     );
                     let old = self.host;
@@ -682,16 +892,7 @@ impl Picker {
         };
         app.workspace_ui.close_tree();
         match choice {
-            Choice::Pane(id) => {
-                if let Some(source) = self.source {
-                    if let Some(p) = app.state.panes.get_mut(&source) {
-                        p.recipient = Some(id);
-                    }
-                    app.focus = Some(source);
-                } else {
-                    app.activate(id)
-                }
-            }
+            Choice::Pane(id) => app.activate(id),
             Choice::Action("shortcuts") => {
                 app.action("settings");
                 app.settings_ui.open_shortcuts();

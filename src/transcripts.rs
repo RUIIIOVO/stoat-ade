@@ -1,7 +1,9 @@
 //! Read-only native histories. Never infer a session from a directory's most
 //! recent file. Only explicitly visible messages, summaries and tool results belong here.
 mod codex;
+mod quotes;
 use crate::conversation::Entry;
+pub(crate) use quotes::{append_quotes, quote, quoted_message};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},

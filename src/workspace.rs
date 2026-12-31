@@ -159,14 +159,9 @@ impl WorkspaceUi {
         self.folded_spaces.remove(&id);
         self.pending_project = Some(id);
     }
-    pub fn select_recipient(&mut self, id: u64) {
+    pub fn select_reference(&mut self, id: u64, anchor: Pos2, at: Option<usize>) {
         self.close_tree();
-        self.picker = Some(picker::Picker::new(Some(id), None));
-    }
-    pub fn choosing_recipient(&self, id: u64) -> bool {
-        self.picker
-            .as_ref()
-            .is_some_and(|picker| picker.source == Some(id))
+        self.picker = Some(picker::Picker::references(id, anchor, at));
     }
     pub fn open_space(&mut self, host: u64, selector: Option<u64>) {
         self.close_tree();
@@ -1178,7 +1173,7 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, leading: f32, multi: bo
     view.enter(ui, app.workspace_ui.tab_opacity);
     let mut content = within(ui, body, "body");
     if online {
-        crate::conversation::show(&mut content, app, id, multi);
+        crate::conversation::show(&mut content, app, id);
     } else {
         icon(
             content.painter(),
@@ -1252,6 +1247,7 @@ mod tests {
                 renamed: false,
                 draft: String::new(),
                 mirror: Default::default(),
+                references: Vec::new(),
                 recipient: None,
                 shell: true,
             };

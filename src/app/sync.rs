@@ -360,6 +360,7 @@ impl App {
             waiting: waiting_status(&t),
             draft: String::new(),
             mirror: Default::default(),
+            references: Vec::new(),
             recipient: None,
             shell: kind == Kind::Terminal,
         };
@@ -430,6 +431,7 @@ impl App {
         resumed.status = state_of(&live);
         resumed.waiting = waiting_status(&live);
         resumed.renamed = false;
+        resumed.references.clear();
         resumed.recipient = None;
         resumed.draft.clear();
         resumed.mirror = Default::default();
@@ -635,6 +637,10 @@ impl App {
             Err(error) => {
                 let s = &self.state.settings;
                 message.error = match error.split_once(':').map(|(code, _)| code) {
+                    Some("reference") => s.t(
+                        "无法读取引用对话的消息。草稿已保留，请检查或移除引用。",
+                        "No readable messages in the referenced chat. Draft saved. Check or remove the reference.",
+                    ).to_owned(),
                     Some("editor") => s
                         .t(
                             "无法确认终端输入框是否为空。草稿已保留，请到终端核对后发送。",
@@ -675,8 +681,8 @@ impl App {
                     let s = &self.state.settings;
                     self.failure(
                         s.t(
-                            "模型切换中断，请先在 Herdr 核对终端。",
-                            "Model switch interrupted. Check the terminals in Herdr.",
+                            "会话设置切换中断，请先在 Herdr 核对终端。",
+                            "Session switch interrupted. Check the terminals in Herdr.",
                         ),
                         names,
                     );
@@ -684,13 +690,13 @@ impl App {
                 Event::Configured(id) => {
                     self.configuring.remove(&id);
                 }
-                Event::Choices(address, created, choices) => {
+                Event::Choices(address, created, choices, mode) => {
                     if let Some(p) = self.state.panes.values().find(|p| {
                         self.visible.contains(&p.id)
                             && p.address == address
                             && p.created_ms == created
                     }) {
-                        conversation::choices(&mut self.conversation_ui, p.id, choices);
+                        conversation::choices(&mut self.conversation_ui, p.id, choices, mode);
                     }
                 }
                 Event::Transcript(address, created, entries) => {
@@ -858,7 +864,7 @@ impl App {
                 Event::Failed(e) if e.starts_with("configure:") && self.state.settings.zh() => {
                     self.notice(match e.trim_start_matches("configure: ") {
                         "Codex conversation still in use" => {
-                            "其他窗口仍在使用这条对话，未更改模型。请先关闭占用它的窗口。"
+                            "其他窗口仍在使用这条对话，未更改设置。请先关闭占用它的窗口。"
                         }
                         "Finish the current prompt first" => "请先处理终端内的草稿或待确认项。",
                         "Waiting for Codex session identity" => "Codex 仍在启动，请稍后再试。",
@@ -866,7 +872,7 @@ impl App {
                         "Session changed or busy" | "Session changed during model selection" => {
                             "会话正在运行或已变化，未应用设置。"
                         }
-                        _ => "未能应用模型或推理强度设置，请检查智能体状态。",
+                        _ => "未能应用会话设置，请检查智能体是否支持所选选项。",
                     });
                 }
                 Event::Failed(e) if e == "Claude Code folder prompt changed" => {
@@ -891,7 +897,7 @@ impl App {
                             "The agent in this terminal has stopped.",
                         ),
                         _ if e.starts_with("configure:") => {
-                            s.t("未能应用模型设置", "Could not apply model settings")
+                            s.t("未能应用会话设置", "Could not apply session settings")
                         }
                         _ => s.t("终端操作失败", "Terminal operation failed"),
                     };
@@ -1046,6 +1052,7 @@ mod continuity_tests {
                     renamed: false,
                     draft: "keep".into(),
                     mirror: Default::default(),
+                    references: Vec::new(),
                     recipient: (i != first).then_some(first),
                     shell: false,
                 },

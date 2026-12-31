@@ -1,4 +1,8 @@
 // Generated from design/tokens.css by python3 scripts/spacing.py.
+pub const COMPOSER_FONT: f32 = 14.;
+pub const COMPOSER_TOOL_FONT: f32 = 12.;
+pub const COMPOSER_MENU_FONT: f32 = 13.;
+pub const COMPOSER_DETAIL_FONT: f32 = 12.;
 pub const GRID_UNIT: f32 = 4.;
 pub const LIST_ROW_GAP: f32 = 4.;
 pub const SCROLL_HANDLE: f32 = 8.;
@@ -76,7 +80,21 @@ pub const MESSAGE_META_GAP: f32 = 4.;
 pub const CODE_INSET: f32 = 12.;
 pub const LIST_INDENT: f32 = 20.;
 pub const BUBBLE_RADIUS: f32 = 20.;
-pub const RECIPIENT_HEIGHT: f32 = 52.;
+pub const REFERENCE_HEIGHT: f32 = 28.;
+pub const REFERENCE_MAX_WIDTH: f32 = 288.;
+pub const REFERENCE_MENU_WIDTH: f32 = 312.;
+pub const COMPOSER_ICON: f32 = 16.;
+pub const COMPOSER_SMALL_ICON: f32 = 12.;
+pub const COMPOSER_PART_GAP: f32 = 4.;
+pub const COMPOSER_TOOL_INSET: f32 = 4.;
+pub const COMPOSER_TOOL_LEADING: f32 = 20.;
+pub const COMPOSER_TOOL_PADDING: f32 = 24.;
+pub const COMPOSER_ADD_WIDTH: f32 = 208.;
+pub const COMPOSER_MODEL_WIDTH: f32 = 224.;
+pub const COMPOSER_EFFORT_WIDTH: f32 = 160.;
+pub const COMPOSER_PERMISSION_WIDTH: f32 = 272.;
+pub const COMPOSER_MENU_PITCH: f32 = 20.;
+pub const COMPOSER_MENU_ROW: f32 = 48.;
 pub const DETAIL_GAP: f32 = 4.;
 pub const CONTROL_GAP: f32 = 8.;
 pub const ITEM_GAP: f32 = 12.;
@@ -117,12 +135,12 @@ pub const BAR: f32 = 52.;
 pub const COMPOSER_INSET: f32 = 8.;
 pub const COMPOSER_TEXT_INSET: f32 = 16.;
 pub const COMPOSER_ROW_GAP: f32 = 12.;
-pub const COMPOSER_TOOL_GAP: f32 = 8.;
+pub const COMPOSER_TOOL_GAP: f32 = 4.;
 pub const COMPOSER_RADIUS: f32 = 16.;
 pub const COMPOSER_CONTROL_RADIUS: f32 = 8.;
 pub const COMPOSER_LINE: f32 = 24.;
 pub const COMPOSER_LIMIT: f32 = 144.;
-pub const SEND_FACE: f32 = 32.;
+pub const SEND_FACE: f32 = 28.;
 
 /// Reserve whole spacing units without rounding glyph or stroke positions.
 pub fn ceil_to_grid(value: f32) -> f32 {

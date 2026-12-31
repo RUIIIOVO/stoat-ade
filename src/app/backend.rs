@@ -11,7 +11,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use stoat_herdr::{Attachment, Client, Snapshot, Terminal};
+use stoat_herdr::{Attachment, Client, Permission, Snapshot, Terminal};
+
+pub enum Setting {
+    Model(String, String),
+    Permission(Permission),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
@@ -84,7 +89,7 @@ pub enum Request {
         prompt: stoat_herdr::ClaudeFolderPrompt,
         trust: bool,
     },
-    Configure(u64, Target, String, String),
+    Configure(u64, Target, Setting),
     RetryResume(Target),
     PreserveCodex {
         pane: u64,
@@ -102,6 +107,7 @@ pub enum Request {
         pending: Weak<()>,
         target: Target,
         expected_editor: Option<String>,
+        references: Vec<(Target, String)>,
         text: String,
     },
     Interrupt(Target),
@@ -128,7 +134,7 @@ pub enum Input {
     Focus(Option<u64>),
 }
 pub enum Event {
-    Choices(String, u64, stoat_link::Choices),
+    Choices(String, u64, stoat_link::Choices, Option<Permission>),
     Configured(u64),
     Delivery(u64, Result<Option<u64>, String>),
     Snapshot(Snapshot),
@@ -318,6 +324,7 @@ struct Message {
     pending: Weak<()>,
     target: Target,
     expected_editor: Option<String>,
+    references: Vec<(Target, String)>,
     text: String,
 }
 
@@ -328,6 +335,22 @@ fn send_queue(rx: Receiver<Message>, sink: Sink) {
         }
         let result = message.target.live(&message.client).and_then(|terminal| {
             message.target.confirm_agent(&terminal)?;
+            let mut text = message.text;
+            let mut quotes = Vec::new();
+            for (source, title) in &message.references {
+                let t = source
+                    .live(&message.client)
+                    .map_err(|_| "reference: closed")?;
+                if t.address == terminal.address
+                    || t.launch_id().is_none()
+                    || t.agent.as_deref() != Some(source.kind.id())
+                    || t.thread != source.codex_thread
+                {
+                    return Err("reference: changed".into());
+                }
+                quotes.push(crate::transcripts::quote(&t, title).ok_or("reference: unavailable")?);
+            }
+            crate::transcripts::append_quotes(&mut text, &quotes);
             // Resolving the target may have taken time. Either endpoint's
             // host may have been removed before delivery started.
             if message.pending.upgrade().is_none() {
@@ -337,7 +360,7 @@ fn send_queue(rx: Receiver<Message>, sink: Sink) {
             // Core to recheck their reported state at delivery time.
             message.client.send_message(
                 &terminal,
-                &message.text,
+                &text,
                 message.target.shell,
                 message.expected_editor.as_deref(),
             )
@@ -407,9 +430,16 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
                     };
                     sink.emit(Event::Snapshot(snapshot));
                     for t in &history.terminals {
-                        let choices =
-                            stoat_link::desktop::models::choices(client.as_ref().unwrap(), t);
-                        sink.emit(Event::Choices(t.address.clone(), t.created_ms, choices));
+                        let client = client.as_ref().unwrap();
+                        let screen = client.read(&t.address, 0).unwrap_or_default();
+                        let (choices, mode) =
+                            stoat_link::desktop::models::session_choices(client, t, &screen);
+                        sink.emit(Event::Choices(
+                            t.address.clone(),
+                            t.created_ms,
+                            choices,
+                            mode,
+                        ));
                     }
                     let _ = history_tx.send(history);
                     refresh = last_query
@@ -515,10 +545,15 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
             } => target
                 .live(client)
                 .and_then(|t| client.answer_claude_folder(&t, &cwd, &launch_id, prompt, trust)),
-            Request::Configure(id, target, model, effort) => {
+            Request::Configure(id, target, setting) => {
                 let result = target.live(client).and_then(|t| {
                     target.confirm_agent(&t)?;
-                    stoat_link::desktop::models::configure(client, &t, &model, &effort)
+                    match setting {
+                        Setting::Model(model, effort) => {
+                            stoat_link::desktop::models::configure(client, &t, &model, &effort)
+                        }
+                        Setting::Permission(mode) => client.set_permission(&t, mode),
+                    }
                 });
                 sink.emit(Event::Configured(id));
                 result.map_err(|e| format!("configure: {e}"))
@@ -558,6 +593,7 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
                 pending,
                 target,
                 expected_editor,
+                references,
                 text,
             } => {
                 if messages
@@ -567,6 +603,7 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
                         pending,
                         target,
                         expected_editor,
+                        references,
                         text,
                     })
                     .is_err()
