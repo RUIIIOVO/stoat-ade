@@ -7,7 +7,7 @@ use crate::{
 use egui::Key;
 use serde::{Deserialize, Serialize};
 
-const DIGITS: [Key; 10] = [
+const AGENT_DIGITS: [Key; 9] = [
     Key::Num1,
     Key::Num2,
     Key::Num3,
@@ -17,7 +17,6 @@ const DIGITS: [Key; 10] = [
     Key::Num7,
     Key::Num8,
     Key::Num9,
-    Key::Num0,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -49,8 +48,9 @@ impl Program {
         }
     }
 
-    // Elevation must never move when ordinary launch keys are reassigned.
-    pub(crate) fn admin_key(self) -> Option<Key> {
+    // Shell defaults also identify the Windows Shift shortcuts, which must
+    // never move when ordinary launch keys are reassigned.
+    pub(crate) fn shell_key(self) -> Option<Key> {
         match self {
             Self::Standard(Kind::Terminal) => Some(Key::Num0),
             Self::PowerShell => Some(Key::P),
@@ -93,28 +93,41 @@ impl Launch {
         }
     }
 
-    pub(in crate::settings) fn default_label(self, s: &Settings) -> &'static str {
+    pub(in crate::settings) fn default_key(self) -> Option<Key> {
         match self {
-            Self::Project => "F",
-            Self::Program(_) => s.t("自动分配", "Automatic"),
+            Self::Project => Some(Key::F),
+            Self::Program(program) => program.shell_key(),
         }
+    }
+
+    pub(in crate::settings) fn default_label(self, s: &Settings) -> &'static str {
+        self.default_key()
+            .map_or_else(|| s.t("自动分配", "Automatic"), |key| key.name())
     }
 
     pub(in crate::settings) fn modified(self, s: &Settings) -> bool {
         s.launcher.pinned.contains_key(self.id())
     }
 
-    pub(in crate::settings) fn fixed(self, s: &Settings) -> Option<Chord> {
-        match s.launcher.pinned.get(self.id()) {
-            None if self == Self::Project => Some(Chord::plain(Key::F)),
-            Some(Some(Stored::Single(v))) => Key::from_name(v).map(Chord::plain),
-            Some(Some(Stored::Combo(chord))) => Some(*chord),
-            _ => None,
+    fn custom(self, s: &Settings) -> Option<Chord> {
+        match s.launcher.pinned.get(self.id())?.as_ref()? {
+            Stored::Single(v) => Key::from_name(v).map(Chord::plain),
+            Stored::Combo(chord) => Some(*chord),
         }
     }
 
+    pub(in crate::settings) fn fixed(self, s: &Settings) -> Option<Chord> {
+        if self.modified(s) {
+            return self.custom(s);
+        }
+        let default = Chord::plain(self.default_key()?);
+        // An older workspace may already have assigned 0 or P to an agent.
+        // Preserve that explicit choice without registering a duplicate.
+        (!s.launcher.targets().any(|t| t.custom(s) == Some(default))).then_some(default)
+    }
+
     pub(in crate::settings) fn assign(self, s: &mut Settings, key: Option<Chord>) {
-        if self == Self::Project && key == Some(Chord::plain(Key::F)) {
+        if key.is_some() && key == self.default_key().map(Chord::plain) {
             self.restore(s);
         } else {
             s.launcher
@@ -156,11 +169,6 @@ impl Settings {
         detected: &[Kind],
         local: bool,
     ) -> Vec<(Program, Option<Chord>)> {
-        let programs = self
-            .visible_agents(detected)
-            .into_iter()
-            .map(Program::Standard)
-            .chain(shells(local));
         // Reserve explicit keys even for absent programs. A key should never
         // silently launch something else when the active host changes.
         let reserved: Vec<_> = self
@@ -168,11 +176,13 @@ impl Settings {
             .targets()
             .filter_map(|t| t.fixed(self))
             .collect();
-        let mut free = DIGITS
+        let mut free = AGENT_DIGITS
             .into_iter()
             .map(Chord::plain)
             .filter(|k| !reserved.contains(k));
-        programs
+        self.visible_agents(detected)
+            .into_iter()
+            .map(Program::Standard)
             .map(|program| {
                 let action = Launch::Program(program);
                 let key = if action.modified(self) {
@@ -182,6 +192,7 @@ impl Settings {
                 };
                 (program, key)
             })
+            .chain(shells(local).map(|program| (program, Launch::Program(program).fixed(self))))
             .collect()
     }
 }

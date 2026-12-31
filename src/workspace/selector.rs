@@ -448,7 +448,7 @@ pub(super) fn show(
                                 .copied()
                                 .find(|(program, shortcut)| {
                                     if elevated {
-                                        program.admin_key() == Some(*key)
+                                        program.shell_key() == Some(*key)
                                     } else {
                                         *shortcut == Some(Chord::from_event(*key, *modifiers))
                                     }
@@ -650,7 +650,7 @@ pub(super) fn show(
                 }
                 let shortcut_label = shortcut.map(Chord::label);
                 let (lead, mut text, key) = columns(row, p, shortcut_label.as_deref());
-                if local_windows && let Some(shortcut) = program.admin_key() {
+                if local_windows && let Some(shortcut) = program.shell_key() {
                     let title = tr(app, "管理员", "Admin");
                     let label = if text.width() > 215. {
                         format!("{title} ↗  Shift+{}", shortcut.name())
@@ -788,7 +788,7 @@ pub(super) fn show(
             }
             if let Some((program, _)) = start {
                 let k = program.kind();
-                if local_windows && let Some(shortcut) = program.admin_key() {
+                if local_windows && let Some(shortcut) = program.shell_key() {
                     #[cfg(windows)]
                     windows::launch(app, id, shortcut, admin);
                     #[cfg(not(windows))]

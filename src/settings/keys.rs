@@ -531,12 +531,13 @@ impl Edit {
         match self {
             Self::Restore => match target {
                 Target::Global(action) => target.assign(s, editor, action.default),
-                Target::Local(Launch::Project) => {
-                    target.assign(s, editor, Some(Chord::plain(Key::F)))
-                }
                 Target::Local(local) => {
-                    local.restore(s);
-                    editor.recording = None;
+                    if let Some(key) = local.default_key() {
+                        target.assign(s, editor, Some(Chord::plain(key)));
+                    } else {
+                        local.restore(s);
+                        editor.recording = None;
+                    }
                 }
             },
             Self::Clear => target.assign(s, editor, None),
@@ -821,7 +822,7 @@ pub(super) fn show(
                             hint = s.t("当前项目未显示", "Hidden for this project");
                         } else if cfg!(windows)
                             && local
-                            && let Some(admin) = program.admin_key()
+                            && let Some(admin) = program.shell_key()
                         {
                             hint = if admin == Key::P {
                                 s.t("管理员 · Shift+P", "Admin · Shift+P")
@@ -835,7 +836,7 @@ pub(super) fn show(
                     }
                 };
                 let binding = current.map(Chord::label).unwrap_or_else(|| {
-                    if local_action.modified(s) {
+                    if local_action.modified(s) || local_action.default_key().is_some() {
                         String::new()
                     } else {
                         s.t("自动分配", "Automatic").to_owned()
@@ -891,8 +892,8 @@ pub(super) fn show(
                 }
                 ui.add_space(sp::DETAIL_GAP);
                 let hint = s.t(
-                    "仅在选择页生效。数字按显示顺序分配，手动设置的快捷键保持不变。",
-                    "Only active in the picker. Numbers follow the display order. Custom shortcuts stay fixed.",
+                    "仅智能体按显示顺序分配 1–9，终端和手动设置的快捷键保持不变。",
+                    "Only agents are numbered 1–9 in display order. Terminal and custom shortcuts stay fixed.",
                 );
                 dialog::detail(ui, hint);
             }
