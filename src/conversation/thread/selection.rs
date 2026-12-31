@@ -29,6 +29,7 @@ struct Block {
     #[cfg(target_os = "macos")]
     shaped: Option<crate::visual::shaped::Text>,
     clip: Rect,
+    formulas: Vec<(usize, String)>,
 }
 
 impl Block {
@@ -113,7 +114,14 @@ impl Blocks {
             #[cfg(target_os = "macos")]
             shaped,
             clip: ui.clip_rect(),
+            formulas: Vec::new(),
         });
+    }
+
+    pub(super) fn formula(&mut self, index: usize, source: String) {
+        if let Some(run) = self.runs.last_mut() {
+            run.formulas.push((index, source));
+        }
     }
 
     fn nearest(&self, pos: Pos2) -> Option<&Block> {
@@ -287,7 +295,26 @@ impl Blocks {
                         "\n"
                     });
                 }
-                text.push_str(range.slice_str(galley.text()));
+                let selected = range.slice_str(galley.text());
+                if block.formulas.is_empty() {
+                    text.push_str(selected);
+                } else {
+                    let mut formulas = block
+                        .formulas
+                        .iter()
+                        .filter(|(i, _)| *i >= from.index)
+                        .peekable();
+                    for (offset, ch) in selected.chars().enumerate() {
+                        if formulas
+                            .peek()
+                            .is_some_and(|(i, _)| *i == from.index + offset)
+                        {
+                            text.push_str(&formulas.next().unwrap().1);
+                        } else {
+                            text.push(ch);
+                        }
+                    }
+                }
                 previous = Some(rect);
             }
             if let Some(shape) = block.shape {

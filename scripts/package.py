@@ -74,13 +74,13 @@ def licenses(dest, core, target):
                       file=out)
             files = [f for f in directory.iterdir() if f.is_file() and
                      f.name.lower().startswith(("license", "licence", "notice", "copying"))]
-            if name == "epaint_default_fonts":
+            if name in ("epaint_default_fonts", "ratex-katex-fonts"):
                 files.extend((directory / "fonts").glob("*.txt"))
             for path in sorted(files):
                 out.write(path.read_text(encoding="utf-8", errors="replace") + "\n")
             if not files and pkg["license"] == "MIT":
                 # Several Apple bindings omit the workspace's shared MIT license.
-                authors = ", ".join(pkg["authors"]) or "objc2 contributors"
+                authors = ", ".join(pkg["authors"]) or f"{name} contributors"
                 mit = (ROOT / "LICENSE").read_text(encoding="utf-8").split("\n\n", 2)[2]
                 out.write(f"MIT License\n\nCopyright (c) {authors}\n\n{mit}")
     return next(p["version"] for p in meta["packages"] if p["id"] == meta["resolve"]["root"])

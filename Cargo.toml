@@ -11,7 +11,12 @@ license = "MIT"
 [dependencies]
 eframe = { version = "0.33.3", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
 egui = "0.33.3"
-resvg = { version = "0.45", default-features = false }
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
+ratex-parser = "0.1.16"
+ratex-layout = "0.1.16"
+ratex-types = "0.1.16"
+ratex-render = { version = "0.1.16", features = ["embed-fonts"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sys-locale = "0.3"

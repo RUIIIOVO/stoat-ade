@@ -1,5 +1,6 @@
 //! Render text and links in the same galley so mixed scripts, selections
 //! and wrapped links share the same line breaks.
+mod render;
 use super::{Blocks, Palette, Settings, icon};
 use crate::spacing as sp;
 use egui::{
@@ -7,6 +8,7 @@ use egui::{
     UiBuilder, text::LayoutJob, vec2,
 };
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use render::{Kind, Picture, picture};
 use std::{mem, ops::Range};
 use url::Url;
 
@@ -47,6 +49,7 @@ impl Link {
 struct Paragraph {
     job: LayoutJob,
     chars: usize,
+    formulas: Vec<(usize, usize, Picture, String)>,
     links: Vec<(Range<usize>, Link)>,
 }
 
@@ -76,12 +79,58 @@ impl Paragraph {
         self.append(&text[start..], format, None, c);
     }
 
+    fn math(&mut self, ui: &Ui, source: &str, inline: bool, mut format: TextFormat, c: Palette) {
+        let delimiter = if inline { "$" } else { "$$" };
+        let raw = format!("{delimiter}{source}{delimiter}");
+        let kind = Kind::Math {
+            inline,
+            ink: format.color,
+        };
+        if let Some(image) = picture(ui, source, kind, format.font_id.size) {
+            // One space reserves an indivisible run. Size it at draw time, when
+            // we know the actual column width (including inside tables).
+            self.formulas
+                .push((self.chars, self.job.sections.len(), image, raw));
+            format.color = egui::Color32::TRANSPARENT;
+            self.append(" ", format, None, c);
+        } else {
+            self.append(&raw, format, None, c);
+        }
+    }
+
     fn draw(mut self, ui: &mut Ui, prefs: &Settings, align: Align, blocks: &mut Blocks) {
         self.job.wrap.max_width = ui.available_width().max(1.);
+        for (_, section, image, _) in &mut self.formulas {
+            let fmt = &mut self.job.sections[*section].format;
+            image.size *= (self.job.wrap.max_width / image.size.x).min(1.);
+            let width = ui.fonts_mut(|f| f.glyph_width(&fmt.font_id, ' '));
+            fmt.font_id.size *= image.size.x / width.max(1.);
+            fmt.line_height = Some(fmt.line_height.unwrap_or_default().max(image.size.y + 2.));
+        }
         let galley = ui.painter().layout_job(self.job);
         let offset = (ui.available_width() - galley.size().x).max(0.) * align.to_factor();
         let rect = Rect::from_min_size(ui.next_widget_position() + vec2(offset, 0.), galley.size());
         let label = blocks.place(ui, rect, rect.min, galley.clone());
+        for (index, _, image, source) in self.formulas {
+            let cursor = egui::text::CCursor {
+                index,
+                prefer_next_row: true,
+            };
+            let caret = galley.pos_from_cursor(cursor);
+            let origin = rect.min + vec2(caret.left(), caret.center().y - image.size.y / 2.);
+            let area = Rect::from_min_size(origin, image.size);
+            if ui.is_rect_visible(area) {
+                ui.painter().image(
+                    image.texture.id(),
+                    area,
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                    egui::Color32::WHITE,
+                );
+                ui.interact(area, label.with(("math", index)), Sense::hover())
+                    .on_hover_text(&source);
+            }
+            blocks.formula(index, source);
+        }
         if self.links.is_empty() || !ui.is_rect_visible(rect) {
             return;
         }
@@ -182,10 +231,30 @@ fn code(
                 .split_whitespace()
                 .next()
                 .unwrap_or_else(|| prefs.t("代码", "Code"));
+            let kind = match language.to_ascii_lowercase().as_str() {
+                "mermaid" | "mmd" => Some(Kind::Mermaid {
+                    dark: ui.visuals().dark_mode,
+                }),
+                "math" | "latex" | "tex" | "katex" => Some(Kind::Math {
+                    inline: false,
+                    ink: c.ink,
+                }),
+                _ => None,
+            };
+            let preview = kind.and_then(|kind| picture(ui, text, kind, size));
+            let toggle = Rect::from_center_size(
+                copy.left_center() - vec2(36., 0.),
+                vec2(64., copy.height()),
+            );
+            let title_end = if preview.is_some() {
+                toggle.left()
+            } else {
+                copy.left()
+            };
             let mut title =
                 LayoutJob::simple_singleline(language.into(), FontId::monospace(12.), c.muted);
             title.wrap = egui::text::TextWrapping::truncate_at_width(
-                (header.width() - copy.width() - sp::CONTROL_GAP).max(1.),
+                (title_end - header.left() - sp::CONTROL_GAP).max(1.),
             );
             let galley = ui.painter().layout_job(title);
             ui.painter().galley(
@@ -194,6 +263,52 @@ fn code(
                 c.muted,
             );
             ui.add_space(sp::CONTROL_GAP);
+            if let Some(image) = preview {
+                let key = ui.next_auto_id().with("source");
+                let mut raw = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+                let action = if raw {
+                    prefs.t("预览", "Preview")
+                } else {
+                    prefs.t("源码", "Source")
+                };
+                if ui
+                    .place(toggle, egui::Button::new(action).frame(false))
+                    .clicked()
+                {
+                    raw = !raw;
+                    ui.data_mut(|d| d.insert_temp(key, raw));
+                }
+                if !raw {
+                    let zoom = key.with("zoom");
+                    let full = ui.data(|d| d.get_temp::<bool>(zoom)).unwrap_or(false);
+                    let wide = image.size.x > ui.available_width();
+                    let fit = (ui.available_width() / image.size.x).min(1.);
+                    let dimensions = image.size * if full { 1. } else { fit };
+                    ScrollArea::horizontal()
+                        .id_salt(zoom)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            let (rect, response) = ui.allocate_exact_size(
+                                vec2(ui.available_width().max(dimensions.x), dimensions.y),
+                                if wide { Sense::click() } else { Sense::hover() },
+                            );
+                            let area = Rect::from_center_size(rect.center(), dimensions);
+                            egui::Image::new(&image.texture).paint_at(ui, area);
+                            if wide
+                                && response
+                                    .on_hover_cursor(if full {
+                                        egui::CursorIcon::ZoomOut
+                                    } else {
+                                        egui::CursorIcon::ZoomIn
+                                    })
+                                    .clicked()
+                            {
+                                ui.data_mut(|d| d.insert_temp(zoom, !full));
+                            }
+                        });
+                    return;
+                }
+            }
             let mut job = LayoutJob::simple(
                 text.strip_suffix('\n').unwrap_or(text).into(),
                 FontId::monospace(size - 1.),
@@ -270,10 +385,12 @@ pub(super) fn show(
     let mut columns = Vec::new();
     let mut rows = Vec::<Vec<Paragraph>>::new();
     let mut header = false;
-    let mut parser = Parser::new_ext(
-        text,
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
-    );
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH;
+    let text = delimiters(text, options);
+    let mut parser = Parser::new_ext(&text, options);
     while let Some(event) = parser.next() {
         let scale = match heading {
             1 => 1.42,
@@ -383,6 +500,22 @@ pub(super) fn show(
                 columns.clear();
                 header = false;
             }
+            Event::InlineMath(s) => paragraph.math(ui, &s, true, format, c),
+            Event::DisplayMath(s) => {
+                if columns.is_empty() && !paragraph.job.text.is_empty() {
+                    mem::take(&mut paragraph).draw(ui, prefs, Align::Min, blocks);
+                }
+                paragraph.math(ui, &s, false, format, c);
+                if columns.is_empty() {
+                    mem::take(&mut paragraph).draw(ui, prefs, Align::Center, blocks);
+                    ui.add_space(sp::ITEM_GAP);
+                }
+            }
+            Event::InlineHtml(ref s)
+                if matches!(s.to_ascii_lowercase().as_str(), "<br>" | "<br/>" | "<br />") =>
+            {
+                paragraph.append("\n", format, link, c)
+            }
             Event::Text(s) if links.is_empty() => paragraph.plain(&s, format, c),
             Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => {
                 paragraph.append(&s, format, link, c)
@@ -392,7 +525,9 @@ pub(super) fn show(
                 format.background = c.panel;
                 paragraph.append(&s, format, link, c);
             }
-            Event::SoftBreak | Event::HardBreak => paragraph.append("\n", format, link, c),
+            Event::SoftBreak | Event::HardBreak if !paragraph.job.text.is_empty() => {
+                paragraph.append("\n", format, link, c)
+            }
             Event::Rule => {
                 ui.separator();
                 ui.add_space(sp::CONTROL_GAP);
@@ -413,4 +548,70 @@ pub(super) fn show(
             _ => {}
         }
     }
+}
+
+// Convert paired TeX delimiters before CommonMark consumes the backslashes.
+// Use parser offsets to keep examples, links and existing math byte-for-byte.
+fn delimiters(text: &str, options: Options) -> std::borrow::Cow<'_, str> {
+    if !text.contains(r"\(") && !text.contains(r"\[") {
+        return text.into();
+    }
+    let mut protected = Parser::new_ext(text, options)
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            matches!(
+                event,
+                Event::Code(_)
+                    | Event::Start(Tag::CodeBlock(_) | Tag::Image { .. } | Tag::Link { .. })
+                    | Event::InlineMath(_)
+                    | Event::DisplayMath(_)
+                    | Event::Html(_)
+                    | Event::InlineHtml(_)
+            )
+            .then_some(range)
+        })
+        .peekable();
+    let mut out = String::new();
+    let mut start = 0;
+    let mut open = None;
+    let mut skip = 0;
+    for (at, _) in text.match_indices('\\') {
+        if at < skip {
+            continue;
+        }
+        while protected.peek().is_some_and(|r| r.end <= at) {
+            if open.is_some_and(|(i, _)| protected.peek().unwrap().start > i) {
+                open = None;
+            }
+            protected.next();
+        }
+        if protected.peek().is_some_and(|r| r.contains(&at)) {
+            open = None;
+            continue;
+        }
+        match text.as_bytes().get(at + 1) {
+            Some(b'\\') => skip = at + 2,
+            Some(b'(') => open = Some((at, b')')),
+            Some(b'[') => open = Some((at, b']')),
+            Some(&ch) if open.is_some_and(|(_, end)| end == ch) => {
+                let (i, _) = open.take().unwrap();
+                let body = text[i + 2..at].trim();
+                if body.is_empty() || body.contains("\n\n") {
+                    continue;
+                }
+                let delimiter = if ch == b')' { "$" } else { "$$" };
+                out.push_str(&text[start..i]);
+                out.push_str(delimiter);
+                out.push_str(body);
+                out.push_str(delimiter);
+                start = at + 2;
+            }
+            _ => {}
+        }
+    }
+    if start == 0 {
+        return text.into();
+    }
+    out.push_str(&text[start..]);
+    out.into()
 }
