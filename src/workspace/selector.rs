@@ -126,30 +126,25 @@ fn header(
     ui: &mut Ui,
     app: &mut App,
     id: u64,
-    frame: motion::PaneFrame,
+    area: Rect,
     leading: f32,
     multi: bool,
     c: &Palette,
 ) -> bool {
-    let area = frame.area;
     let active = app.state.active == Some(id);
-    let radius = sp::PANE_RADIUS as u8;
-    ui.painter().rect_filled(frame.visible, radius, c.canvas);
-    if multi {
-        ui.painter().rect_stroke(
-            frame.visible,
-            radius,
-            (
-                1.,
-                if active {
-                    c.accent.gamma_multiply(0.6)
-                } else {
-                    c.line
-                },
-            ),
-            StrokeKind::Inside,
-        );
-    }
+    let stroke = if multi {
+        Stroke::new(
+            1.0_f32,
+            if active {
+                c.accent.gamma_multiply(0.6)
+            } else {
+                c.line
+            },
+        )
+    } else {
+        Stroke::NONE
+    };
+    pane_surface(ui, area, c, stroke);
     if !active
         && !app.workspace_ui.session_pointer
         && !app.blocked()
@@ -283,7 +278,7 @@ pub(super) fn show(
     ui: &mut Ui,
     app: &mut App,
     id: u64,
-    frame: motion::PaneFrame,
+    area: Rect,
     leading: f32,
     multi: bool,
     c: &Palette,
@@ -294,8 +289,7 @@ pub(super) fn show(
     let project = app.state.spaces[s].id;
     let host = app.state.spaces[s].host;
     let busy = app.launching.contains(&id);
-    let area = frame.area;
-    if header(ui, app, id, frame, leading, multi, c) {
+    if header(ui, app, id, area, leading, multi, c) {
         app.close(id);
         ui.ctx().request_discard("close selector");
         return;

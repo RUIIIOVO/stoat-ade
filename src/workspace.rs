@@ -599,7 +599,21 @@ pub fn show(ui: &mut Ui, app: &mut App, offset: egui::Vec2) {
     {
         app.workspace_ui.close_tree();
     }
+    let drawer = app.workspace_ui.drawer;
+    let reveal = slide(ui.ctx(), "workspace-drawer", drawer);
+    let drawer_area = rect(
+        bounds.left() - sp::DRAWER_WIDTH * (1. - reveal),
+        bounds.top(),
+        sp::DRAWER_WIDTH,
+        bounds.height(),
+    );
+    // The drawer covers the grid without resizing terminals or changing split ratios.
     let mut panel = within(ui, stage, "workspace-page");
+    if reveal > 0. && (drawer || !permanent) {
+        let mut clip = panel.clip_rect();
+        clip.min.x = clip.left().max(drawer_area.right());
+        panel.set_clip_rect(clip);
+    }
     let shift = crate::visual::motion::page(&mut panel, "tab", (page, empty), vec2(0., 10.));
     let stage = stage.translate(shift);
     if let Some(layout) = layout {
@@ -636,9 +650,7 @@ pub fn show(ui: &mut Ui, app: &mut App, offset: egui::Vec2) {
                 }
             });
     } else {
-        panel
-            .painter()
-            .rect_filled(stage, sp::PANE_RADIUS, c.canvas);
+        pane_surface(&panel, stage, &c, Stroke::NONE);
         let drag_left = stage.left().max(toggle.right());
         drag_title(
             ui,
@@ -646,16 +658,8 @@ pub fn show(ui: &mut Ui, app: &mut App, offset: egui::Vec2) {
         );
         selector::empty(&mut panel, app, stage, &c);
     }
-    let drawer = app.workspace_ui.drawer;
-    let reveal = slide(ui.ctx(), "workspace-drawer", drawer);
     if reveal > 0. {
-        let width = sp::DRAWER_WIDTH;
-        let area = rect(
-            bounds.left() - width * (1. - reveal),
-            bounds.top(),
-            width,
-            bounds.height(),
-        );
+        let area = drawer_area;
         let backdrop = Color32::from_black_alpha((40. * reveal).round() as u8);
         if drawer {
             let id = Id::new("tree-drawer");
@@ -828,20 +832,19 @@ fn split(
 ) -> Rect {
     match node {
         Layout::Pane(id) => {
-            let frame = app.workspace_ui.grid.pane(ui, *id, area);
             let motion::PaneFrame {
                 area,
                 visible,
                 opacity,
-            } = frame;
+            } = app.workspace_ui.grid.pane(ui, *id, area);
             app.workspace_ui.pane_rects.push((*id, visible));
             let mut child = within(ui, area, ("pane", id));
             child.shrink_clip_rect(visible);
             child.multiply_opacity(opacity);
             if app.state.selectors.contains_key(id) {
-                selector::show(&mut child, app, *id, frame, leading, multi, c);
+                selector::show(&mut child, app, *id, area, leading, multi, c);
             } else {
-                pane(&mut child, app, *id, frame, leading, multi, c);
+                pane(&mut child, app, *id, area, leading, multi, c);
             }
             visible
         }
@@ -1007,16 +1010,21 @@ fn view_button(ui: &Ui, app: &mut App, id: u64, button: Rect, cli: bool, c: &Pal
     }
 }
 
-fn pane(
-    ui: &mut Ui,
-    app: &mut App,
-    id: u64,
-    frame: motion::PaneFrame,
-    leading: f32,
-    multi: bool,
-    c: &Palette,
-) {
-    let area = frame.area;
+// Round the exposed surface, not the hidden edge behind a drawer or scroll viewport.
+fn pane_surface(ui: &Ui, area: Rect, c: &Palette, border: Stroke) {
+    let visible = area.intersect(ui.clip_rect());
+    if visible.is_positive() {
+        ui.painter().rect(
+            visible,
+            sp::PANE_RADIUS,
+            c.canvas,
+            border,
+            StrokeKind::Inside,
+        );
+    }
+}
+
+fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, leading: f32, multi: bool, c: &Palette) {
     let Some(p) = app.state.panes.get(&id) else {
         return;
     };
@@ -1027,10 +1035,7 @@ fn pane(
     let row = title_row(ui, area);
     let mut body = area;
     body.min.y += BAR;
-    let painter = ui.painter();
-    let radius = sp::PANE_RADIUS as u8;
-    painter.rect_filled(frame.visible, radius, c.canvas);
-    let emphasis = if multi {
+    let (emphasis, stroke) = if multi {
         let emphasis = ui.ctx().animate_bool_with_time_and_easing(
             Id::new(("pane-emphasis", id)),
             active,
@@ -1040,16 +1045,11 @@ fn pane(
         let foreground = ui.input(|i| i.focused) && !app.workspace_ui.sidebar_open();
         let strength = emphasis * if foreground { 1. } else { 0.4 };
         let border = c.line.lerp_to_gamma(c.accent, 0.40 * strength);
-        painter.rect_stroke(
-            frame.visible,
-            radius,
-            (1. + 0.5 * strength, border),
-            StrokeKind::Inside,
-        );
-        emphasis
+        (emphasis, Stroke::new(1. + 0.5 * strength, border))
     } else {
-        1.
+        (1., Stroke::NONE)
     };
+    pane_surface(ui, area, c, stroke);
     let mut right = area.right() - sp::TITLE_INSET;
     let stride = sp::TITLE_HIT + sp::TITLE_ACTION_GAP;
     // Keep close accessible even in the smallest split. The sidebar and
