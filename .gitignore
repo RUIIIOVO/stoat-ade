@@ -1,5 +1,6 @@
 /target/
 /.idea/
+/design/历史logo/
 
 # Local account, relay and signing credentials
 .env

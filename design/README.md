@@ -2,6 +2,14 @@
 
 以[桌面客户端](../src/workspace.rs)和[产品需求](../docs/product-requirements.md)为准。[图标、字体和许可](assets/)供客户端构建使用。
 
+## 应用图标
+
+[蓝底白鼬半身像](../assets/logo/original/stoat.png)是 Stoat 的定稿。[各平台目录](../assets/logo/)存放打包资源。macOS 使用 [Icon Composer 工程](../assets/logo/macos/Stoat.icon/)，iOS 和应用商店使用不带圆角的方图，Android 自适应图标另用[透明前景](../assets/logo/transparent/stoat.png)。Windows 可执行文件使用 ICO，窗口和 Linux 共用 256 像素的 PNG。
+
+桌面端和 iOS 读取[应用内图标](assets/stoat.png)。更新时同步替换 [Android 图标](../android/app/src/main/res/drawable-nodpi/ic_stoat.png)和[网站图标](../website/assets/stoat.png)。
+
+[Claude 图标](assets/claude.svg)取自 [Anthropic 官方媒体包](https://www.anthropic.com/press-kit)中的 `Claude Spark - Clay.svg`。桌面端和 iOS 使用 [icons.svg](assets/icons.svg) 中的 `i-claude`，Android 使用 [ic_claude.xml](../android/app/src/main/res/drawable/ic_claude.xml)。两处沿用官方文件的 94 × 94 画布和原始路径。
+
 ## 主题色
 
 桌面、iOS 和 Android 共用 [tokens.css](tokens.css)。浅色和深色各设置一个 `--primary` 蓝色。按钮、开关和勾选框用主色填充，前景用 `--on-primary`。链接和图标用 `--accent`，焦点边框用 `--focus`，选中背景用 `--selected`，用户消息用 `--message`。这些蓝色随主色一起变化。弹窗沿用全局配色。状态、危险操作和智能体品牌使用各自的颜色变量。
