@@ -329,3 +329,78 @@ fn multilingual_korean_drag_past_viewport() {
         [OutputCommand::CopyText(sample.into())]
     );
 }
+
+#[test]
+fn project_link_requests_preview_instead_of_opening_an_executable() {
+    let ctx = Context::default();
+    let prefs = Settings::default();
+    let requested = std::cell::RefCell::new(None);
+    let root = tempfile::tempdir().unwrap();
+    let draw = |ui: &mut Ui| {
+        let mut blocks = Blocks::default();
+        blocks.root = Some(root.path().into());
+        reply(
+            ui,
+            &"[source](src/main.rs#L12)".into(),
+            &prefs,
+            palette(&ctx),
+            &mut blocks,
+        );
+        if let Some(preview) = blocks.preview {
+            requested.replace(Some(preview));
+        }
+    };
+    let output = frame(&ctx, vec![], draw);
+    let label = labels(&output)
+        .find(|t| t.galley.text() == "source")
+        .unwrap();
+    let out = click(&ctx, label.pos + label.galley.rect.center().to_vec2(), draw);
+    assert!(out.platform_output.commands.is_empty());
+    assert_eq!(&*requested.into_inner().unwrap().source, "src/main.rs#L12");
+}
+
+#[test]
+fn markdown_image_loads_as_a_clickable_preview() {
+    let ctx = Context::default();
+    let prefs = Settings::default();
+    let requested = std::cell::RefCell::new(None);
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("icon.png"),
+        include_bytes!("../../../assets/logo/android/res/mipmap-xhdpi/ic_launcher.png"),
+    )
+    .unwrap();
+    let draw = |ui: &mut Ui| {
+        let mut blocks = Blocks::default();
+        blocks.root = Some(root.path().to_owned());
+        markdown::show(
+            ui,
+            "![icon](icon.png)",
+            16.,
+            &prefs,
+            palette(&ctx),
+            &mut blocks,
+        );
+        if let Some(request) = blocks.preview {
+            requested.replace(Some(request));
+        }
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let rect = loop {
+        let output = frame(&ctx, vec![], draw);
+        if let Some(rect) = output.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.brush.is_some() => Some(r.rect),
+            _ => None,
+        }) {
+            break rect;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "thumbnail did not render"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let out = click(&ctx, rect.center(), draw);
+    assert!(out.platform_output.commands.is_empty());
+    assert_eq!(&*requested.into_inner().unwrap().source, "icon.png");
+}

@@ -17,6 +17,15 @@ impl Log {
         };
         let id = p["call_id"].as_str().unwrap_or("");
         match (record["type"].as_str(), kind) {
+            (Some("event_msg"), "token_count") => {
+                if let Some(usage) = super::Usage::codex(&p["info"])
+                    && self.usage != Some(usage)
+                {
+                    self.usage = Some(usage);
+                    return true;
+                }
+                false
+            }
             (Some("event_msg"), "item_completed") => {
                 let item = &p["item"];
                 self.codex_item(item["id"].as_str().unwrap_or(""), item)
@@ -51,8 +60,18 @@ impl Log {
             (Some("response_item"), "function_call" | "custom_tool_call" | "local_shell_call") => {
                 let name = p["name"].as_str().unwrap_or("shell");
                 // The exec wrapper emits its own nested CommandExecution,
-                // FileChange etc. with independent IDs. Don't echo its script.
-                if self.completed.contains_key(id) || (kind == "custom_tool_call" && name == "exec")
+                // FileChange etc. with independent IDs. Agent actions have
+                // their own SubAgentActivity rows and child tabs.
+                if self.completed.contains_key(id)
+                    || (kind == "custom_tool_call" && name == "exec")
+                    || matches!(
+                        name,
+                        "spawn_agent"
+                            | "wait_agent"
+                            | "send_message"
+                            | "followup_task"
+                            | "interrupt_agent"
+                    )
                 {
                     return false;
                 }
@@ -126,6 +145,8 @@ impl Log {
             return false;
         };
         let dirty = match kind {
+            "SubAgentActivity" | "subAgentActivity" | "sub_agent_activity" => self.activity(item),
+            "ImageView" => self.attachment(item),
             "UserMessage" | "user_message" | "userMessage" | "AgentMessage" | "agent_message"
             | "agentMessage" => {
                 let role = if kind.starts_with(['U', 'u']) {
@@ -140,7 +161,11 @@ impl Log {
                     .filter(|part| matches!(part["type"].as_str(), Some("text" | "Text")))
                     .filter_map(|part| part["text"].as_str())
                     .collect::<String>();
-                self.codex_text(role, &text, true)
+                let mut changed = self.codex_text(role, &text, true);
+                for part in item["content"].as_array().into_iter().flatten() {
+                    changed |= self.attachment(part);
+                }
+                changed
             }
             "Reasoning" | "reasoning" => {
                 let summary = item["summary_text"]
@@ -233,7 +258,11 @@ impl Log {
             _ => false,
         };
         if dirty && !id.is_empty() {
-            let index = self.pending.get(id).copied().unwrap_or(before);
+            let index = self
+                .pending
+                .get(id)
+                .copied()
+                .unwrap_or(before.min(self.entries.len().saturating_sub(1)));
             self.completed.insert(id.into(), index);
         }
         dirty

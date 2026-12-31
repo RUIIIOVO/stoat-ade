@@ -261,6 +261,7 @@ impl App {
     fn forget(&mut self, id: u64) {
         let was_active = self.state.active == Some(id);
         self.preserving.remove(&id);
+        self.configuring.remove(&id);
         self.state.forget(id);
         self.backend.input(Input::Detach(id));
         self.attaching.remove(&id);
@@ -509,6 +510,23 @@ impl App {
                 self.created(t, None);
                 continue;
             };
+            // A dedicated picker owns no earlier chat. Adopt its first
+            // verified selection directly, leaving the source pane untouched.
+            if t.agent.as_deref() == Some("codex")
+                && t.launch_id().is_some()
+                && t.argv.len() == 4
+                && t.argv[3] == "resume"
+                && let Some(history) = &t.codex_resume
+                && let Some(p) = self.state.panes.get_mut(&id)
+                && p.codex_thread.is_none()
+            {
+                p.codex_thread = Some(history.id.clone());
+                p.cli = false;
+                self.state.conversations.insert(id);
+                if self.state.active == Some(id) {
+                    self.focus = self.state.auto_focus_target();
+                }
+            }
             if let Some(previous) = t.codex_resume.as_ref().and_then(|h| h.previous.as_ref())
                 && let Some(p) = self.state.panes.get_mut(&id)
                 && p.codex_thread.is_none()
@@ -614,29 +632,45 @@ impl App {
             self.focus = self.state.auto_focus_target();
         }
     }
-    fn delivery(&mut self, ticket: u64, result: Result<Option<u64>, String>) {
+    fn delivery(&mut self, ticket: u64, result: Result<backend::Delivered, String>) {
         // A removed host has already discarded these records. A late reply
         // must never recreate the message or restore its recipient.
         let Some(mut message) = self.state.pending_messages.remove(&ticket) else {
             return;
         };
-        if result.is_ok() {
+        if matches!(result, Ok(backend::Delivered::Chat(_))) {
             self.state
                 .conversations
                 .insert(message.recipient.unwrap_or(message.source));
         }
         match result {
-            Ok(Some(created)) => {
+            Ok(backend::Delivered::Command(created)) => {
+                if let Some(p) = self.state.panes.get_mut(&message.source)
+                    && p.created_ms == created
+                {
+                    p.cli = true;
+                    p.mirror = Default::default();
+                    if self.state.active == Some(p.id) {
+                        self.focus = Some(p.id);
+                    }
+                }
+            }
+            Ok(backend::Delivered::Chat(Some(created))) => {
                 if let Some(p) = self.state.panes.get_mut(&message.source)
                     && p.created_ms == created
                 {
                     p.mirror.original = None;
                 }
             }
-            Ok(None) => {}
+            Ok(backend::Delivered::Chat(None)) => {}
             Err(error) => {
                 let s = &self.state.settings;
                 message.error = match error.split_once(':').map(|(code, _)| code) {
+                    Some("login") => s.t("Claude Code 尚未登录，请切换到终端运行 /login。草稿已保留。","Sign in with /login in Terminal. Your draft is saved.").to_owned(),
+                    Some("command") => s.t(
+                        "请在本机对话中单独输入命令。含引用、多行或过长的命令请在终端处理。",
+                        "Use a standalone command in local chat. Review references, long or multiline commands in Terminal.",
+                    ).to_owned(),
                     Some("reference") => s.t(
                         "无法读取引用对话的消息。草稿已保留，请检查或移除引用。",
                         "No readable messages in the referenced chat. Draft saved. Check or remove the reference.",
@@ -669,6 +703,8 @@ impl App {
                 self.reject(message)
             }
         }
+        // Persist the receipt alongside the restored draft or terminal view.
+        self.save_workspace();
     }
     pub(super) fn pump(&mut self, ctx: &Context) {
         let start = Instant::now();
@@ -699,18 +735,36 @@ impl App {
                         conversation::choices(&mut self.conversation_ui, p.id, choices, mode);
                     }
                 }
-                Event::Transcript(address, created, entries) => {
+                Event::ChildHistory(watch, entries) => {
+                    if self.visible.contains(&watch.window)
+                        && let Some(child) = self.state.children.get(&watch.window)
+                        && child.key == watch.key
+                        && self.state.panes.get(&child.parent).is_some_and(|p| {
+                            p.address == watch.address && p.created_ms == watch.created
+                        })
+                    {
+                        conversation::transcript(
+                            &mut self.conversation_ui,
+                            watch.window,
+                            entries,
+                            None,
+                        );
+                    }
+                }
+                Event::Transcript(address, created, entries, usage) => {
                     if let Some(p) = self
                         .state
                         .panes
                         .values()
                         .find(|p| p.address == address && p.created_ms == created)
                     {
+                        let id = p.id;
                         if !entries.is_empty() {
-                            self.state.conversations.insert(p.id);
+                            self.state.conversations.insert(id);
+                            self.state.sync_children(id, &entries);
                         }
-                        if self.visible.contains(&p.id) {
-                            conversation::transcript(&mut self.conversation_ui, p.id, entries);
+                        if self.visible.contains(&id) {
+                            conversation::transcript(&mut self.conversation_ui, id, entries, usage);
                         }
                     }
                 }
@@ -914,6 +968,20 @@ impl App {
                         self.attached.insert(id);
                         self.retry.remove(&id);
                         conversation::reset(&mut self.conversation_ui, id, w, h);
+                        // A persisted chat draft can be a mirror of text still
+                        // in the PTY. Rebuild its baseline after reconnecting.
+                        if let Some(p) = self.state.panes.get_mut(&id)
+                            && !p.cli
+                            && !p.shell
+                            && p.host == 0
+                            && p.recipient.is_none()
+                            && matches!(p.kind, Kind::Codex | Kind::Claude | Kind::Pi)
+                            && !p.draft.is_empty()
+                            && p.mirror.original.is_none()
+                        {
+                            p.mirror.pending = true;
+                            conversation::begin_handoff(&mut self.conversation_ui, id);
+                        }
                         if let Some(&(cols, rows)) = self.sizes.get(&id).filter(|s| **s != (w, h)) {
                             self.backend.input(Input::Resize(id, cols, rows));
                         }
@@ -947,20 +1015,41 @@ impl App {
         };
         // A selector keeps its ID on launch. Subscribe only once the slot
         // represents a live terminal, even when the layout itself is unchanged.
-        visible.retain(|id| self.state.panes.contains_key(id));
+        visible
+            .retain(|id| self.state.panes.contains_key(id) || self.state.children.contains_key(id));
+        // The reader follows the parent log while showing a child. Retain
+        // the same parent UI cache so Back never waits for another message.
+        let parents = visible
+            .iter()
+            .filter_map(|id| self.state.children.get(id).map(|c| c.parent))
+            .collect::<Vec<_>>();
+        for parent in parents {
+            if !visible.contains(&parent) {
+                visible.push(parent);
+            }
+        }
         if visible != self.visible {
             for id in &self.visible {
                 if !visible.contains(id) {
                     conversation::remove(&mut self.conversation_ui, *id);
                 }
             }
-            self.backend.request(Request::Visible(
-                visible
-                    .iter()
-                    .filter_map(|id| self.state.panes.get(id))
-                    .map(|p| (p.address.clone(), p.created_ms))
-                    .collect(),
-            ));
+            let watch = visible.iter().find_map(|id| {
+                let child = self.state.children.get(id)?;
+                let p = self.state.panes.get(&child.parent)?;
+                Some(crate::transcripts::children::Watch {
+                    window: *id,
+                    address: p.address.clone(),
+                    created: p.created_ms,
+                    key: child.key.clone(),
+                })
+            });
+            let targets = visible
+                .iter()
+                .filter_map(|id| self.state.panes.get(id))
+                .map(|p| (p.address.clone(), p.created_ms))
+                .collect::<Vec<_>>();
+            self.backend.request(Request::Visible(targets, watch));
             self.visible = visible.clone();
         }
         self.attached.retain(|id| {

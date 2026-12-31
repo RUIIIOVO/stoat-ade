@@ -1,7 +1,7 @@
 //! Render text and links in the same galley so mixed scripts, selections
 //! and wrapped links share the same line breaks.
 mod render;
-use super::{Blocks, Palette, Settings, icon};
+use super::{Blocks, Palette, Settings, copy_action};
 use crate::spacing as sp;
 use egui::{
     Align, FontFamily, FontId, Frame, Label, Rect, ScrollArea, Sense, Stroke, TextFormat, Ui,
@@ -152,6 +152,20 @@ impl Paragraph {
                     let response = ui
                         .interact(area, label.with((start, range.start)), Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let description = match target {
+                        Link::Web(url) => url.to_owned(),
+                        Link::Path(path) => format!(
+                            "{} {path}",
+                            if blocks.root.is_some() {
+                                prefs.t("预览文件", "Preview file")
+                            } else {
+                                prefs.t("复制路径", "Copy path")
+                            }
+                        ),
+                    };
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Link, true, &description)
+                    });
                     let amount = crate::visual::hover(&response);
                     if amount > 0. {
                         ui.painter().hline(
@@ -180,9 +194,16 @@ impl Paragraph {
                             }
                         }
                         Link::Path(path) => {
-                            let hint = prefs.t("复制路径", "Copy path");
-                            if response.on_hover_text(format!("{hint}\n{path}")).clicked() {
-                                ui.ctx().copy_text(path.to_owned());
+                            if response.on_hover_text(description).clicked() {
+                                if let Some(root) = blocks.root.clone() {
+                                    blocks.preview = Some(super::preview::Preview {
+                                        root,
+                                        source: path.as_str().into(),
+                                        native: false,
+                                    });
+                                } else {
+                                    ui.ctx().copy_text(path.to_owned());
+                                }
                             }
                         }
                     }
@@ -212,21 +233,18 @@ fn code(
         .inner_margin(sp::CODE_INSET as i8)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let (header, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), sp::ACTION_FACE), Sense::hover());
-            let copy = Rect::from_center_size(
-                header.right_center() - vec2(sp::ACTION_FACE / 2., 0.),
-                egui::Vec2::splat(sp::ACTION_FACE),
-            );
-            let r = ui
-                .interact(copy, ui.next_auto_id().with("copy-code"), Sense::click())
-                .on_hover_text(prefs.t("复制代码", "Copy code"));
-            ui.painter()
-                .rect_filled(copy, 6, crate::visual::tint(&r, c.hover));
-            if r.clicked() {
+            let header = crate::controls::row_rect(ui, sp::HIT);
+            let copy = crate::controls::right_box(header, sp::HIT);
+            let key = ui.next_auto_id().with(("source", language));
+            if copy_action(
+                ui,
+                copy,
+                key.with("copy"),
+                prefs.t("复制代码", "Copy code"),
+                true,
+            ) {
                 ui.ctx().copy_text(text.to_owned());
             }
-            icon(ui.painter(), copy.center(), "copy", 16., c.muted);
             let language = language
                 .split_whitespace()
                 .next()
@@ -242,10 +260,7 @@ fn code(
                 _ => None,
             };
             let preview = kind.and_then(|kind| picture(ui, text, kind, size));
-            let toggle = Rect::from_center_size(
-                copy.left_center() - vec2(36., 0.),
-                vec2(64., copy.height()),
-            );
+            let toggle = copy.translate(-vec2(sp::HIT + sp::TITLE_ACTION_GAP, 0.));
             let title_end = if preview.is_some() {
                 toggle.left()
             } else {
@@ -264,17 +279,13 @@ fn code(
             );
             ui.add_space(sp::CONTROL_GAP);
             if let Some(image) = preview {
-                let key = ui.next_auto_id().with("source");
                 let mut raw = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
-                let action = if raw {
-                    prefs.t("预览", "Preview")
+                let (glyph, action) = if raw {
+                    ("eye", prefs.t("显示预览", "Show preview"))
                 } else {
-                    prefs.t("源码", "Source")
+                    ("code", prefs.t("查看源码", "View source"))
                 };
-                if ui
-                    .place(toggle, egui::Button::new(action).frame(false))
-                    .clicked()
-                {
+                if crate::controls::icon_button(ui, toggle, key, glyph, action, true).clicked() {
                     raw = !raw;
                     ui.data_mut(|d| d.insert_temp(key, raw));
                 }
@@ -433,6 +444,40 @@ pub(super) fn show(
             Event::End(TagEnd::Strikethrough) => strike -= 1,
             Event::Start(Tag::BlockQuote(_)) => quote += 1,
             Event::End(TagEnd::BlockQuote(_)) => quote -= 1,
+            Event::Start(Tag::Image { dest_url, .. }) if columns.is_empty() => {
+                let mut alt = String::new();
+                for part in parser.by_ref() {
+                    match part {
+                        Event::Text(t) | Event::Code(t) => alt.push_str(&t),
+                        Event::End(TagEnd::Image) => break,
+                        _ => {}
+                    }
+                }
+                let target = Link::parse(&dest_url);
+                if blocks.root.is_some()
+                    && (matches!(target, Some(Link::Path(_)))
+                        || dest_url.starts_with("data:image/"))
+                {
+                    if !paragraph.job.text.is_empty() {
+                        mem::take(&mut paragraph).draw(ui, prefs, Align::Min, blocks);
+                        ui.add_space(sp::DETAIL_GAP);
+                    }
+                    super::preview::thumbnail(
+                        ui,
+                        blocks,
+                        dest_url.as_ref().into(),
+                        false,
+                        &alt,
+                        prefs,
+                    );
+                    ui.add_space(sp::DETAIL_GAP);
+                } else {
+                    if alt.is_empty() {
+                        alt = prefs.t("查看图片", "View image").to_string();
+                    }
+                    paragraph.append(&alt, format, target.as_ref(), c);
+                }
+            }
             Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
                 links.push(Link::parse(&dest_url))
             }

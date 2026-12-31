@@ -364,6 +364,13 @@ mod tests {
                             menu = Some(r.rect)
                         }
                         egui::Shape::Text(t) if t.galley.text() == "Codex" => columns.push(t.pos.x),
+                        // The selector uses a stroked chevron. The selected
+                        // row uses a textured check mark.
+                        egui::Shape::Path(path)
+                            if path.points.len() == 3 && area.contains(path.points[1]) =>
+                        {
+                            icons.push(path.points[1].x)
+                        }
                         egui::Shape::Mesh(m) => icons.push(m.calc_bounds().center().x),
                         _ => {}
                     }
@@ -373,7 +380,8 @@ mod tests {
                 assert_eq!(menu.top() - area.bottom(), sp::MENU_GAP);
                 assert_eq!(columns.len(), 2);
                 assert_eq!(columns[0], columns[1]);
-                assert_eq!(icons[0], icons[1]);
+                assert_eq!(icons.len(), 2);
+                assert!((icons[0] - icons[1]).abs() <= 0.5);
             }
             assert_eq!(selected, "Claude");
             assert!(!Popup::is_any_open(&ctx));

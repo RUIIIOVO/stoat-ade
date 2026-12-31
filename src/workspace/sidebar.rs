@@ -115,7 +115,7 @@ fn rows(ui: &Ui, app: &App) -> Vec<Line> {
                 .tabs
                 .iter()
                 .flat_map(Layout::leaves)
-                .filter(|&id| app.state.in_sidebar(id))
+                .filter(|&id| app.state.in_sidebar(id) && !app.state.children.contains_key(&id))
                 .collect();
             let count = ids.len();
             if count > 6 {
@@ -125,6 +125,7 @@ fn rows(ui: &Ui, app: &App) -> Vec<Line> {
                 let pinned = app
                     .state
                     .active
+                    .map(|id| app.state.children.get(&id).map_or(id, |c| c.parent))
                     .filter(|id| ids[5..].contains(id))
                     .unwrap_or(ids[4]);
                 for (i, id) in ids.into_iter().enumerate() {
@@ -146,6 +147,32 @@ fn rows(ui: &Ui, app: &App) -> Vec<Line> {
                     ids.into_iter()
                         .map(|id| Line::new(Row::Session(id), sp::RAIL_ROW_GAP)),
                 );
+            }
+            // Children move with the parent and don't consume the folder's
+            // visible-session budget. Keep siblings in creation order.
+            if !app.state.children.is_empty() {
+                let parents = out.split_off(start);
+                for line in parents {
+                    let row = line.row;
+                    let opacity = line.opacity;
+                    let navigable = line.navigable;
+                    out.push(line);
+                    if let Row::Session(parent) = row {
+                        for (&id, _) in app
+                            .state
+                            .children
+                            .iter()
+                            .filter(|(_, child)| child.parent == parent)
+                        {
+                            let mut child = Line::new(Row::Session(id), sp::RAIL_ROW_GAP);
+                            child.opacity = opacity;
+                            child.height *= opacity;
+                            child.gap *= opacity;
+                            child.navigable = navigable;
+                            out.push(child);
+                        }
+                    }
+                }
             }
             reveal(&mut out[start..], progress, open);
         }
@@ -233,6 +260,9 @@ fn keys(ui: &Ui, app: &mut App, items: &[Row]) -> Option<Key> {
             .iter()
             .rposition(|r| match row {
                 Row::Folder(_) => matches!(r, Row::Host(_)),
+                Row::Session(id) if app.state.children.contains_key(&id) => {
+                    *r == Row::Session(app.state.children[&id].parent)
+                }
                 Row::Session(_) | Row::More(..) => matches!(r, Row::Folder(_)),
                 _ => false,
             })
@@ -561,6 +591,9 @@ fn entry(
                 14.,
             )
         }
+        Row::Session(id) if app.state.children.contains_key(&id) => {
+            (app.state.children[&id].name.clone(), "bot", None, None, 13.)
+        }
         Row::Session(id) if app.state.selectors.contains_key(&id) => (
             app.state.selector_title(id).to_owned(),
             "square-pen",
@@ -595,7 +628,19 @@ fn entry(
         _ => return,
     };
     let indent = matches!(row, Row::Session(_) | Row::More(..));
-    let icon_x = columns.icon + if indent { sp::TREE_INDENT } else { 0. };
+    let child = if let Row::Session(id) = row {
+        app.state.children.get(&id)
+    } else {
+        None
+    };
+    let icon_x = columns.icon
+        + if child.is_some() {
+            2. * sp::TREE_INDENT
+        } else if indent {
+            sp::TREE_INDENT
+        } else {
+            0.
+        };
     let center = pos2(icon_x, area.center().y);
     let x = if indent {
         icon_x + sp::TREE_ICON / 2. + sp::CONTROL_GAP
@@ -611,7 +656,7 @@ fn entry(
         sp::HIT
     };
     let button = columns.action(area, button_width);
-    let text_right = if action.is_some() {
+    let text_right = if action.is_some() || child.is_some() {
         button.left() - sp::DETAIL_GAP
     } else {
         area.right() - sp::ROW_INSET
@@ -681,6 +726,7 @@ fn entry(
         ROW,
     );
     let response = if let Row::Session(id) = row
+        && child.is_none()
         && !app.launching.contains(&id)
     {
         dock::drag_source(
@@ -693,6 +739,19 @@ fn entry(
     } else {
         hit(ui, title, ("nav", row))
     };
+    if let Some(child) = child {
+        let (label, color) = child.state.presentation(&app.state.settings, c);
+        let hint = format!("{} · {name} · {label}", tr(app, "子智能体", "Subagent"));
+        describe(ui, &response, &hint);
+        p.circle_filled(button.center(), sp::GRID_UNIT, color);
+        if response.clicked() {
+            choose(app, row);
+            ui.ctx().request_repaint();
+        } else {
+            response.on_hover_text(hint);
+        }
+        return;
+    }
     describe(ui, &response, &name);
     if response.clicked() {
         ui.ctx().request_repaint();

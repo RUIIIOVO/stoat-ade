@@ -117,7 +117,7 @@ fn reused_addresses_clear_stale_transcripts() {
             terminals: vec![t],
             ..Default::default()
         },
-        |address, entries| notices.push((address, entries)),
+        |address, entries, _| notices.push((address, entries)),
     );
     assert_eq!(notices, vec![("t1".into(), vec![])]);
     assert!(reader.cursors.is_empty());
@@ -422,4 +422,70 @@ fn multilingual_codex_utf8() {
             "{lang}"
         );
     }
+}
+
+#[test]
+fn codex_activity_follows_the_agent_across_public_events() {
+    use crate::conversation::AgentState;
+    let mut log = Log::default();
+    for (id, kind, model) in [
+        ("1", "started", Some("model")),
+        ("2", "interacted", None),
+        ("3", "completed", None),
+    ] {
+        assert!(log.codex(
+            &json!({"type":"event_msg","payload":{"type":"item_completed",
+            "item":{"type":"SubAgentActivity","kind":kind,"id":id,"agent_thread_id":"child",
+            "agent_path":"/root/reader","model":model}}})
+        ));
+    }
+    assert!(
+        matches!(log.entries.as_slice(),[Entry::Agent{name,state:AgentState::Complete,details,..}]
+        if name=="/root/reader"&&details=="model")
+    );
+    assert!(log.codex(
+        &json!({"type":"event_msg","payload":{"type":"item_completed",
+        "item":{"type":"ImageView","id":"img","path":"icon.png"}}})
+    ));
+    assert!(matches!(&log.entries[1],Entry::Image(src) if &**src=="icon.png"));
+    assert!(log.codex(&json!({"type":"event_msg","payload":{"type":"item_completed",
+        "item":{"type":"UserMessage","id":"user","content":[{"type":"text","text":"look"},{"type":"local_image","path":"photo.jpg"}]}}})));
+    assert!(matches!(&log.entries[3],Entry::Image(src) if &**src=="photo.jpg"));
+}
+
+#[test]
+fn claude_task_and_embedded_image_keep_the_result_and_usage() {
+    use crate::conversation::AgentState;
+    let mut log = Log::default();
+    assert!(log.claude(&json!({"uuid":"1","type":"assistant","message":{"role":"assistant",
+        "usage":{"input_tokens":120,"cache_read_input_tokens":50,"output_tokens":5},
+        "content":[{"type":"tool_use","id":"a","name":"Agent","input":{"description":"Read docs","subagent_type":"Explore"}}]}})));
+    assert!(
+        log.claude(&json!({"uuid":"2","type":"user","message":{"role":"user",
+        "content":[{"type":"tool_result","tool_use_id":"a","content":"done"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AQID"}}]}}))
+    );
+    assert_eq!(log.usage.unwrap().used, 175);
+    assert!(
+        matches!(&log.entries[0], Entry::Agent{state:AgentState::Complete,details,..} if details=="Explore\ndone")
+    );
+    assert!(matches!(&log.entries[1], Entry::Image(src) if &**src=="data:image/png;base64,AQID"));
+}
+
+#[test]
+fn asynchronous_claude_launch_has_no_internal_output_and_completes_once() {
+    use crate::conversation::AgentState;
+    let mut log = Log::default();
+    assert!(log.claude(&json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"call","name":"Agent","input":{"description":"Check"}}]}})));
+    assert!(log.claude(&json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call","content":"private launcher metadata"}]},"toolUseResult":{"isAsync":true,"agentId":"task","status":"async_launched"}})));
+    assert!(
+        matches!(log.entries.as_slice(),[Entry::Agent{state:AgentState::Active,details,..}] if !details.contains("private"))
+    );
+    assert!(log.claude(&json!({"type":"user","origin":{"kind":"task-notification"},"message":{"role":"user","content":"<task-notification><tool-use-id>call</tool-use-id><task-id>task</task-id><status>completed</status><result>17</result></task-notification>"}})));
+    assert!(
+        matches!(log.entries.as_slice(),[Entry::Agent{state:AgentState::Complete,details,..}] if details=="17")
+    );
+    let mut child = Log::default();
+    assert!(child.claude(&json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"SubagentHandback","id":"result","input":{"message":"17"}}]}})));
+    assert_eq!(child.entries, [Entry::Reply("17".into())]);
 }

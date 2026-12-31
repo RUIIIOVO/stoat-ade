@@ -8,6 +8,7 @@ use std::io;
 pub struct Window {
     editor: io::Result<App>,
     exit: Exit,
+    closing_after_switch: bool,
     #[cfg(target_os = "macos")]
     window_drag_suspended: bool,
 }
@@ -25,6 +26,7 @@ impl Window {
         Self {
             editor: App::from_context(&cc.egui_ctx),
             exit: Exit::Open,
+            closing_after_switch: false,
             #[cfg(target_os = "macos")]
             window_drag_suspended: false,
         }
@@ -92,7 +94,19 @@ impl eframe::App for Window {
                     &mut self.window_drag_suspended,
                     app.workspace_ui.pane_drag_hovered || app.workspace_ui.session_pointer,
                 );
-                if closing && app.settings_ui.writing_account() {
+                // Do not interrupt a terminal replacement between stopping
+                // the old process and publishing its successor.
+                if closing && !app.configuring.is_empty() {
+                    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                    self.closing_after_switch = true;
+                    app.notice(app.state.settings.t(
+                        "会话切换完成后将退出。",
+                        "Quitting when the session switch finishes.",
+                    ));
+                } else if self.closing_after_switch && app.configuring.is_empty() && !closing {
+                    self.closing_after_switch = false;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                } else if closing && app.settings_ui.writing_account() {
                     ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                     app.notice(app.state.settings.t(
                         "正在更新登录信息，完成后请再关闭窗口。",

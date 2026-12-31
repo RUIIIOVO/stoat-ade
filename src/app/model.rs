@@ -143,6 +143,8 @@ pub struct State {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     docked: Vec<Layout>,
     pub panes: BTreeMap<u64, Pane>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub children: BTreeMap<u64, super::subagent::Subagent>,
     // A selection page occupies a real layout slot, but has no Herdr terminal.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub selectors: BTreeMap<u64, Kind>,
@@ -207,6 +209,17 @@ impl State {
     // Do not replay an uncertain submission. The process may have stopped
     // between Core accepting the message and the UI receiving its reply.
     pub fn recover_messages(&mut self) {
+        let stale_children: Vec<_> = self
+            .children
+            .iter()
+            .filter_map(|(&id, c)| {
+                (!self.panes.contains_key(&c.parent) || self.locate(id).is_none()).then_some(id)
+            })
+            .collect();
+        for id in stale_children {
+            self.forget(id);
+        }
+
         // Older versions kept closed pickers as tabs without a terminal.
         let stale: Vec<_> = self
             .selectors
@@ -338,6 +351,9 @@ impl State {
     // Reorder sidebar leaves independently from the split tree. Only unstarted
     // sessions can change project, since a running shell owns its directory.
     pub fn move_entry(&mut self, id: u64, project: u64, anchor: Option<(u64, bool)>) -> bool {
+        if self.children.contains_key(&id) {
+            return false;
+        }
         let Some(source) = self.project_of(id) else {
             return false;
         };
@@ -392,6 +408,9 @@ impl State {
             .chain(self.spaces.iter_mut().flat_map(|s| &mut s.tabs))
     }
     pub(super) fn move_conversation(&mut self, old: u64, new: u64) {
+        for child in self.children.values_mut().filter(|c| c.parent == old) {
+            child.parent = new;
+        }
         if self.conversations.remove(&old) {
             self.conversations.insert(new);
         }
@@ -482,6 +501,9 @@ impl State {
             || !(self.panes.contains_key(&source) || self.selectors.contains_key(&source))
             || !(self.panes.contains_key(&target) || self.selectors.contains_key(&target))
         {
+            return None;
+        }
+        if self.children.contains_key(&source) || self.children.contains_key(&target) {
             return None;
         }
         self.locate(source)?;
@@ -631,6 +653,10 @@ impl State {
         true
     }
     pub fn forget(&mut self, id: u64) {
+        if self.panes.contains_key(&id) {
+            self.clear_children(id);
+        }
+        self.children.remove(&id);
         for message in self
             .unsent
             .iter_mut()
@@ -683,6 +709,46 @@ mod tests {
         state.place(pane, None, split);
         id
     }
+    #[test]
+    fn child_tabs_follow_the_parent_without_inheriting_a_terminal() {
+        use crate::conversation::{AgentState, Entry};
+        let mut state = State::default();
+        let parent = terminal(&mut state, 0, None);
+        state.active = Some(parent);
+        let p = state.panes.get_mut(&parent).unwrap();
+        p.shell = false;
+        p.kind = Kind::Codex;
+        p.launch_id = Some("managed".into());
+        let activity = |status| Entry::Agent {
+            id: "native-child".into(),
+            name: "/root/reader".into(),
+            state: status,
+            details: "secret-output".into(),
+        };
+        state.sync_children(parent, &[activity(AgentState::Active)]);
+        let child = state.child_id(parent, "native-child").unwrap();
+        assert_ne!(child, parent);
+        assert_eq!(state.active, Some(parent));
+        state.sync_children(parent, &[activity(AgentState::Complete)]);
+        assert_eq!(state.children.len(), 1);
+        assert_eq!(state.children[&child].name, "reader");
+        assert_eq!(state.children[&child].state, AgentState::Complete);
+        assert!(!state.panes.contains_key(&child));
+        state.active = Some(child);
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(!json.contains("secret-output"));
+        let mut state: State = serde_json::from_str(&json).unwrap();
+        state.recover_messages();
+        assert_eq!(state.active, Some(child));
+        assert_eq!(state.child_id(parent, "native-child"), Some(child));
+        state.close_view(child);
+        assert!(state.in_sidebar(child));
+        assert_eq!(state.active, Some(parent));
+        state.forget(parent);
+        assert!(state.children.is_empty());
+        assert!(state.locate(child).is_none());
+    }
+
     #[test]
     fn hosts_are_isolated_and_layout_survives_restart() {
         let mut state = State::default();

@@ -41,6 +41,16 @@ impl App {
         if self.close_pending.is_some() || self.state.closing_empty.contains(&id) {
             return;
         }
+        if let Some(child) = self.state.children.get(&id) {
+            let parent = child.parent;
+            let active = self.state.active == Some(id);
+            self.state.close_view(id);
+            if active {
+                self.activate(parent);
+            }
+            self.save_workspace();
+            return;
+        }
         let Some(pane) = self.state.panes.get(&id) else {
             if self.state.selectors.contains_key(&id) {
                 self.finish_close(id);

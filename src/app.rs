@@ -4,6 +4,7 @@ mod close;
 mod model;
 mod notice;
 mod storage;
+mod subagent;
 mod sync;
 mod window;
 pub use window::Window;
@@ -114,6 +115,7 @@ impl App {
     }
     pub fn blocked(&self) -> bool {
         self.workspace_ui.blocked()
+            || self.conversation_ui.preview.is_some()
             || conversation::paste_pending(&self.conversation_ui)
             || self.settings_open
             || self.close_pending.is_some()
@@ -471,12 +473,19 @@ impl App {
         }
     }
     pub fn split(&mut self, id: u64, axis: Axis) {
+        if self.state.children.contains_key(&id) {
+            return;
+        }
         if let Some(project) = self.state.project_of(id) {
             self.activate(id);
             self.new_chat(Some(project), None, Some((id, axis, false)));
         }
     }
     pub fn start_session(&mut self, id: u64, kind: Kind, shell: Option<String>) {
+        self.launch_session(id, kind, shell, false);
+    }
+
+    fn launch_session(&mut self, id: u64, kind: Kind, shell: Option<String>, history: bool) {
         let Some((index, _)) = self.state.locate(id) else {
             return;
         };
@@ -505,7 +514,8 @@ impl App {
             kind,
             selector: id,
             shell,
-            cli: self.state.settings.start_terminal,
+            cli: history || self.state.settings.start_terminal,
+            history,
         }));
     }
     #[cfg(all(test, unix))]
@@ -553,6 +563,19 @@ impl App {
         }
         p.mirror.pending = false;
         let expected_editor = p.mirror.original.clone();
+        if p.kind == Kind::Codex
+            && p.host == 0
+            && p.references.is_empty()
+            && text.trim() == "/resume"
+            && p.mirror.original.is_none()
+            && let Some(project) = self.state.project_of(id)
+        {
+            let selector = self.state.new_selector(project, Kind::Codex, None);
+            self.activate(selector);
+            self.launch_session(selector, Kind::Codex, None, true);
+            self.save_workspace();
+            return;
+        }
         let mut message = self.state.message(id, None, text);
         self.state.panes.get_mut(&id).unwrap().references.clear();
         let target = id;
@@ -963,6 +986,7 @@ impl App {
         }
         self.phone.sync(&self.state, |id| self.agents(id));
         if !self.workspace_ui.modal_open()
+            && self.conversation_ui.preview.is_none()
             && !conversation::paste_pending(&self.conversation_ui)
             && self.close_pending.is_none()
             && self.permission_pending.is_none()
@@ -991,6 +1015,15 @@ impl App {
                 }
             });
         self.overlays(ctx);
+        if self
+            .conversation_ui
+            .preview
+            .as_ref()
+            .is_some_and(|preview| preview.show(ctx, &self.state.settings))
+        {
+            self.conversation_ui.preview = None;
+            self.focus = self.state.auto_focus_target();
+        }
         let now = Instant::now();
         if now >= self.next_save {
             self.save_workspace();

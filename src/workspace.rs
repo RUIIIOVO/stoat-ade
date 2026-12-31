@@ -521,7 +521,9 @@ pub fn show(ui: &mut Ui, app: &mut App, offset: egui::Vec2) {
     {
         app.workspace_ui.recent.retain(|old| {
             *old != id
-                && (app.state.panes.contains_key(old) || app.state.selectors.contains_key(old))
+                && (app.state.panes.contains_key(old)
+                    || app.state.children.contains_key(old)
+                    || app.state.selectors.contains_key(old))
         });
         app.workspace_ui.recent.push(id);
     }
@@ -838,7 +840,9 @@ fn split(
             let mut child = within(ui, area, ("pane", id));
             child.shrink_clip_rect(visible);
             child.multiply_opacity(opacity);
-            if app.state.selectors.contains_key(id) {
+            if app.state.children.contains_key(id) {
+                child_pane(&mut child, app, *id, area, leading, c);
+            } else if app.state.selectors.contains_key(id) {
                 selector::show(&mut child, app, *id, area, leading, multi, c);
             } else {
                 pane(&mut child, app, *id, area, leading, multi, c);
@@ -1019,6 +1023,70 @@ fn pane_surface(ui: &Ui, area: Rect, c: &Palette, border: Stroke) {
             StrokeKind::Inside,
         );
     }
+}
+
+fn child_pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, leading: f32, c: &Palette) {
+    let child = &app.state.children[&id];
+    let parent = child.parent;
+    let Some(source) = app.state.panes.get(&parent) else {
+        return;
+    };
+    pane_surface(ui, area, c, Stroke::NONE);
+    let row = title_row(ui, area);
+    let left = area.left() + sp::TITLE_INSET + leading;
+    let back = title_action(row, left + sp::TITLE_HIT);
+    let close = title_action(row, area.right() - sp::TITLE_INSET);
+    let hint = format!(
+        "{} · {}",
+        tr(app, "返回父对话", "Back to parent"),
+        app.workspace_ui.title(source)
+    );
+    if tool(ui, back, "arrow-left", &hint, sp::MESSAGE_ICON, c).clicked() {
+        app.activate(parent);
+        ui.ctx().request_discard("return to parent");
+        return;
+    }
+    if tool(
+        ui,
+        close,
+        "x",
+        tr(app, "关闭会话窗口", "Close session window"),
+        sp::MESSAGE_ICON,
+        c,
+    )
+    .clicked()
+    {
+        app.close(id);
+        ui.ctx().request_discard("child closed");
+        return;
+    }
+    let glyph = back.right_center() + vec2(sp::TITLE_ACTION_GAP + sp::TITLE_ICON / 2., 0.);
+    icon(ui.painter(), glyph, "bot", sp::TITLE_ICON, c.muted);
+    let (status, color) = child.state.presentation(&app.state.settings, c);
+    let status = ui.painter().text(
+        close.left_center() - vec2(sp::CONTROL_GAP, 0.),
+        Align2::RIGHT_CENTER,
+        status,
+        FontId::proportional(12.),
+        color,
+    );
+    let label = Rect::from_min_max(
+        pos2(glyph.x + sp::TITLE_ICON / 2. + sp::CONTROL_GAP, row.top()),
+        pos2(status.left() - sp::ITEM_GAP, row.bottom()),
+    );
+    if label.is_positive() {
+        let (_, clipped) = draw_label(ui.painter(), label, &child.name, 14., c.ink);
+        if clipped {
+            ui.interact(label, Id::new(("child-title", id)), Sense::hover())
+                .on_hover_text(&child.name);
+        }
+        drag_title(ui, label);
+    }
+    let mut body = area;
+    body.min.y += BAR;
+    let mut content = within(ui, body, ("subagent-window", id));
+    content.shrink_clip_rect(body);
+    crate::conversation::show_child(&mut content, app, id);
 }
 
 fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, leading: f32, multi: bool, c: &Palette) {

@@ -1,4 +1,6 @@
+mod context;
 mod permission;
+pub(super) mod slash;
 use super::mix;
 use crate::spacing as sp;
 use crate::{
@@ -277,6 +279,13 @@ fn add_menu(ui: &mut Ui, app: &mut App, id: u64, rect: Rect, c: Palette) {
         prefs.t("添加引用", "Add reference"),
         true,
     );
+    button.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            prefs.t("添加引用", "Add reference"),
+        )
+    });
     let pane = &app.state.panes[&id];
     let local = pane.host == 0;
     let mut pick = None;
@@ -552,20 +561,11 @@ fn selectors(
     if bounds.width() < sp::HIT {
         return;
     }
-    if app.configuring.contains(&id) {
-        ui.painter()
-            .with_clip_rect(ui.clip_rect().intersect(bounds))
-            .text(
-                bounds.left_center(),
-                Align2::LEFT_CENTER,
-                prefs.t("正在应用设置…", "Applying settings…"),
-                FontId::proportional(sp::COMPOSER_TOOL_FONT),
-                c.muted,
-            );
-        return;
-    }
     let mut bounds = bounds;
-    let available = !waiting && pane.status != Status::Running && app.online(pane.host);
+    let available = !app.configuring.contains(&id)
+        && !waiting
+        && pane.status != Status::Running
+        && app.online(pane.host);
     let kind = pane.kind;
     let choices = &session.choices;
     let mut reserved = 0.;
@@ -634,34 +634,19 @@ fn fit_label(
 }
 
 fn effort_meter(p: &egui::Painter, center: egui::Pos2, value: &str, color: Color32) {
-    let angle: f32 = match value {
-        "none" | "off" => -105.,
-        "minimal" => -82.,
-        "low" => -52.,
-        "medium" => 25.,
-        "high" => 51.,
-        "xhigh" => 76.,
-        "max" | "ultra" => 100.,
-        _ => 0.,
+    let glyph = match value {
+        "none" | "off" => "effort-off",
+        "minimal" => "effort-minimal",
+        "low" => "effort-low",
+        "medium" => "effort-medium",
+        "high" => "effort-high",
+        "xhigh" => "effort-xhigh",
+        "max" => "effort-max",
+        "ultra" => "effort-ultra",
+        "persistent" => "infinity",
+        _ => "effort-auto",
     };
-    let scale = sp::COMPOSER_ICON / 20.;
-    let origin = center + vec2(0., 2.8 * scale);
-    let ray = |degrees: f32| {
-        let (sin, cos) = degrees.to_radians().sin_cos();
-        vec2(sin, -cos) * scale
-    };
-    let arc = (0..=32)
-        .map(|i| origin + ray(-111. + 222. * i as f32 / 32.) * 8.25)
-        .collect();
-    p.add(egui::Shape::line(arc, (1.55, color)));
-    for tick in [-90., -45., 0., 45., 90.] {
-        p.line_segment(
-            [origin + ray(tick) * 5.6, origin + ray(tick) * 6.7],
-            (1.35, color),
-        );
-    }
-    p.line_segment([origin, origin + ray(angle) * 5.3], (1.6, color));
-    p.circle_filled(origin, 1.6 * scale, color);
+    icon(p, center, glyph, sp::COMPOSER_ICON, color);
 }
 
 // Read the popup state after show(): Escape, outside clicks, selection and
@@ -1037,7 +1022,9 @@ pub(super) fn show(
     let c = palette(ui.ctx());
     let pane = &app.state.panes[&id];
     let has_references = pane.recipient.is_some() || !pane.references.is_empty();
-    let waiting = pane.status == Status::Waiting || session.terminal.interactive_prompt();
+    let sending = app.state.pending_messages.values().any(|m| m.source == id);
+    let waiting =
+        pane.status == Status::Waiting || session.terminal.interactive_prompt() || sending;
     let size = sp::COMPOSER_FONT;
     let gutter = super::gutter(ui.max_rect().width());
     let field_top = sp::COMPOSER_TEXT_INSET
@@ -1089,6 +1076,36 @@ pub(super) fn show(
     let padding = ui
         .interact(writing, Id::new(("draft-padding", id)), Sense::CLICK)
         .on_hover_cursor(egui::CursorIcon::Text);
+    let pane = &app.state.panes[&id];
+    let command = if !waiting
+        && !session.composing
+        && !app.configuring.contains(&id)
+        && pane.status != Status::Running
+        && app.online(pane.host)
+        && app.state.active == Some(id)
+        && !app.blocked()
+        && !egui::Popup::is_any_open(ui.ctx())
+    {
+        session
+            .commands
+            .show(ui, &app.state.settings, id, card, pane.kind, &pane.draft)
+    } else {
+        None
+    };
+    if let Some((ref name, run)) = command {
+        app.state.panes.get_mut(&id).unwrap().draft.clone_from(name);
+        if !run {
+            let key = Id::new(("draft", id));
+            let mut state = TextEdit::load_state(ui.ctx(), key).unwrap_or_default();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(name.chars().count()),
+                )));
+            state.store(ui.ctx(), key);
+            ui.memory_mut(|m| m.request_focus(key));
+        }
+    }
     let (at, submit) = editor(
         ui,
         app,
@@ -1112,34 +1129,69 @@ pub(super) fn show(
     }
     add_menu(ui, app, id, left, c);
     let gap = sp::COMPOSER_TOOL_GAP;
+    let pane = &app.state.panes[&id];
+    let mut end = right.left_bottom() - vec2(gap, 0.);
+    if matches!(pane.kind, Kind::Codex | Kind::Claude | Kind::Pi)
+        && pane.host == 0
+        && (session.usage.is_some()
+            || !session.entries.is_empty()
+            || pane.status == Status::Running)
+        && end.x - left.right() >= 2. * sp::HIT + gap
+    {
+        let area =
+            Rect::from_min_size(end - egui::Vec2::splat(sp::HIT), egui::Vec2::splat(sp::HIT));
+        let mut usage = session.usage;
+        if pane.kind == Kind::Claude
+            && session.choices.model.ends_with("[1m]")
+            && let Some(info) = &mut usage
+            && info.limit.is_none()
+        {
+            info.limit = Some(1_000_000);
+        }
+        context::show(ui, id, area, usage, app.state.settings.zh(), c);
+        end.x = area.left() - gap;
+    }
     selectors(
         ui,
         app,
         id,
-        Rect::from_min_max(
-            left.right_top() + vec2(gap, 0.),
-            right.left_bottom() - vec2(gap, 0.),
-        ),
+        Rect::from_min_max(left.right_top() + vec2(gap, 0.), end),
         c,
         waiting,
         session,
     );
 
     let source = &app.state.panes[&id];
-    let stop = source.status == Status::Running;
-    let send = !app.configuring.contains(&id)
+    let applying = app.configuring.contains(&id);
+    let stop = !applying && source.status == Status::Running;
+    let is_command = slash::is_command(source.kind, &source.draft);
+    let login = source.kind == Kind::Claude && session.terminal.login_required;
+    let send = !applying
+        && (!login || is_command)
         && !waiting
         && !stop
         && source.recipient.is_none()
         && !source.draft.trim().is_empty()
         && source.kind != Kind::Terminal
         && app.online(source.host);
-    let hint = if stop {
+    let hint = if applying {
+        app.state.settings.t(
+            "正在切换设置，可继续输入",
+            "Applying settings. You can keep typing.",
+        )
+    } else if sending && !stop {
+        app.state.settings.t("正在发送…", "Sending…")
+    } else if stop {
         app.state.settings.t("停止", "Stop")
+    } else if is_command {
+        app.state
+            .settings
+            .t("在终端打开命令", "Open command in terminal")
     } else {
         app.state.settings.t("发送", "Send")
     };
     let button = action(ui, right, Id::new(("send", id)), hint, send || stop);
+    button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, send || stop, hint));
     let fg = if stop {
         c.canvas
     } else if send {
@@ -1155,7 +1207,15 @@ pub(super) fn show(
         mix(c.surface, c.muted, 0.14)
     };
     round_button_face(&painter, &button, bg, c);
-    if stop {
+    if applying || (sending && !stop) {
+        egui::Spinner::new()
+            .size(sp::COMPOSER_ICON)
+            .color(c.accent)
+            .paint_at(
+                ui,
+                Rect::from_center_size(right.center(), egui::Vec2::splat(sp::COMPOSER_ICON + 4.)),
+            );
+    } else if stop {
         icon(
             &painter,
             right.center(),
@@ -1167,11 +1227,22 @@ pub(super) fn show(
             app.interrupt(id);
         }
     } else {
-        icon(&painter, right.center(), "arrow-up", sp::COMPOSER_ICON, fg);
-        if send && (submit || button.clicked()) && !app.blocked() {
+        icon(
+            &painter,
+            right.center(),
+            if is_command { "terminal" } else { "arrow-up" },
+            sp::COMPOSER_ICON,
+            fg,
+        );
+        if send
+            && (submit || button.clicked() || command.is_some_and(|(_, run)| run))
+            && !app.blocked()
+        {
             let text = std::mem::take(&mut app.state.panes.get_mut(&id).unwrap().draft);
             app.send(id, text);
-            app.focus = Some(id);
+            if app.state.active == Some(id) {
+                app.focus = Some(id);
+            }
         }
     }
     card.top()

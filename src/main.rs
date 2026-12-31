@@ -24,7 +24,6 @@ fn main() -> eframe::Result {
         .with_fullsize_content_view(true)
         .with_titlebar_shown(false)
         .with_title_shown(false);
-    #[cfg(debug_assertions)]
     let viewport = if let Ok(position) = std::env::var("STOAT_WINDOW_POSITION")
         && let Some((x, y)) = position.split_once(',')
         && let (Ok(x), Ok(y)) = (x.trim().parse::<f32>(), y.trim().parse::<f32>())
@@ -35,7 +34,6 @@ fn main() -> eframe::Result {
     } else {
         viewport
     };
-    #[cfg(debug_assertions)]
     let viewport = if let Ok(size) = std::env::var("STOAT_WINDOW_SIZE")
         && let Some((w, h)) = size.split_once(',')
         && let (Ok(w), Ok(h)) = (w.parse::<u16>(), h.parse::<u16>())

@@ -1,6 +1,7 @@
 //! The UI never waits on a Herdr RPC. Byte streams are serviced separately so
 //! a remote handshake cannot stall typing or repainting other sessions.
 use super::Kind;
+use crate::transcripts::children::{ChildReader, Watch};
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicBool, Ordering},
@@ -55,8 +56,13 @@ impl Target {
         {
             return Err("The agent is no longer running in this terminal".into());
         }
-        if let Some(history) = &t.codex_resume
-            && self.codex_thread.as_ref() != Some(&history.id)
+        if t.codex_resume
+            .as_ref()
+            .is_some_and(|history| self.codex_thread.as_ref() != Some(&history.id))
+            || (self.kind == Kind::Codex
+                && self.codex_thread.is_some()
+                && t.thread.is_some()
+                && self.codex_thread != t.thread)
         {
             return Err("Codex switched conversations. Wait for the history tab to open.".into());
         }
@@ -80,6 +86,7 @@ pub struct Launch {
     pub selector: u64,
     pub shell: Option<String>,
     pub cli: bool,
+    pub history: bool,
 }
 pub enum Request {
     ClaudeFolder {
@@ -99,7 +106,7 @@ pub enum Request {
         cwd: String,
     },
     Refresh,
-    Visible(Vec<(String, u64)>),
+    Visible(Vec<(String, u64)>, Option<Watch>),
     Discover(u64, Option<String>),
     Launch(Launch),
     Send {
@@ -133,13 +140,23 @@ pub enum Input {
     Resize(u64, u16, u16),
     Focus(Option<u64>),
 }
+pub(super) enum Delivered {
+    Chat(Option<u64>),
+    Command(u64),
+}
 pub enum Event {
     Choices(String, u64, stoat_link::Choices, Option<Permission>),
     Configured(u64),
-    Delivery(u64, Result<Option<u64>, String>),
+    ChildHistory(Watch, Vec<crate::conversation::Entry>),
+    Delivery(u64, Result<Delivered, String>),
     Snapshot(Snapshot),
     InterruptedSwitch(Vec<String>),
-    Transcript(String, u64, Vec<crate::conversation::Entry>),
+    Transcript(
+        String,
+        u64,
+        Vec<crate::conversation::Entry>,
+        Option<crate::transcripts::Usage>,
+    ),
     Agents(u64, super::AgentProbe),
     Created(Launch, Box<Terminal>),
     CodexPreserved {
@@ -297,12 +314,35 @@ fn stream_pump(rx: Receiver<Input>, sink: Sink, wake: Wake) {
     }
 }
 
-fn transcripts(rx: Receiver<Snapshot>, sink: Sink) {
+#[derive(Default)]
+struct HistoryBatch {
+    snapshot: Snapshot,
+    child: Option<Watch>,
+    reveal: Vec<(String, u64)>,
+}
+
+fn transcripts(rx: Receiver<HistoryBatch>, sink: Sink) {
+    let mut watch = None;
+    let mut child = ChildReader::default();
     let mut reader = crate::transcripts::Transcripts::default();
     let mut current = Snapshot::default();
     loop {
-        match rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(snapshot) => current = snapshot,
+        // Read large transcripts in bounded batches without waiting half a
+        // second between batches. Never spin on a partial last record.
+        let wait = if reader.catching_up() || child.catching_up() {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(500)
+        };
+        match rx.recv_timeout(wait) {
+            Ok(batch) => {
+                current = batch.snapshot;
+                watch = batch.child;
+                reader.reveal(&batch.reveal);
+                if watch.is_none() {
+                    child.reset();
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {
                 if current.terminals.is_empty() {
                     continue;
@@ -310,11 +350,20 @@ fn transcripts(rx: Receiver<Snapshot>, sink: Sink) {
             }
             Err(RecvTimeoutError::Disconnected) => return,
         }
-        reader.update(&current, |address, entries| {
+        reader.update(&current, |address, entries, usage| {
             if let Some(t) = current.terminals.iter().find(|t| t.address == address) {
-                sink.emit(Event::Transcript(address, t.created_ms, entries));
+                sink.emit(Event::Transcript(address, t.created_ms, entries, usage));
             }
         });
+        if let Some(selected) = &watch
+            && let Some(t) = current
+                .terminals
+                .iter()
+                .find(|t| t.address == selected.address && t.created_ms == selected.created)
+            && let Some(entries) = child.update(selected, t, &reader)
+        {
+            sink.emit(Event::ChildHistory(selected.clone(), entries));
+        }
     }
 }
 
@@ -336,6 +385,19 @@ fn send_queue(rx: Receiver<Message>, sink: Sink) {
         let result = message.target.live(&message.client).and_then(|terminal| {
             message.target.confirm_agent(&terminal)?;
             let mut text = message.text;
+            if crate::conversation::is_command(message.target.kind, &text) {
+                if message.target.shell
+                    || !message.references.is_empty()
+                    || terminal.launch_id().is_none()
+                {
+                    return Err("command: not a managed local command".to_owned());
+                }
+                if message.pending.upgrade().is_none() {
+                    return Err("Message cancelled".into());
+                }
+                message.client.open_command(&terminal, text.trim())?;
+                return Ok(Delivered::Command(terminal.created_ms));
+            }
             let mut quotes = Vec::new();
             for (source, title) in &message.references {
                 let t = source
@@ -363,13 +425,15 @@ fn send_queue(rx: Receiver<Message>, sink: Sink) {
                 &text,
                 message.target.shell,
                 message.expected_editor.as_deref(),
-            )
+            )?;
+            Ok(Delivered::Chat(
+                message
+                    .expected_editor
+                    .is_some()
+                    .then_some(message.target.created_ms),
+            ))
         });
-        let mirror = message
-            .expected_editor
-            .is_some()
-            .then_some(message.target.created_ms);
-        sink.emit(Event::Delivery(message.ticket, result.map(|()| mirror)));
+        sink.emit(Event::Delivery(message.ticket, result));
     }
 }
 
@@ -382,9 +446,13 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
     thread::spawn(move || transcripts(history_rx, history_sink));
     thread::spawn(move || send_queue(message_rx, send_sink));
     let mut visible = Vec::<(String, u64)>::new();
+    let mut newly_visible = Vec::new();
+    let mut background = HashMap::new();
+    let mut watch: Option<Watch> = None;
     let mut client = None;
     let mut subscription = None::<Receiver<()>>;
     let mut interrupted = Vec::new();
+    let mut configured = None;
     let mut refresh = Instant::now();
     let mut last_query = Instant::now();
     let mut next_retry = Duration::from_secs(1);
@@ -412,6 +480,23 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
             last_query = Instant::now();
             match result {
                 Ok(snapshot) => {
+                    // Finish collecting public child activity even if the user
+                    // switches tabs before the parent receives its result.
+                    let now = Instant::now();
+                    background.retain(|_, until| *until > now);
+                    for t in &snapshot.terminals {
+                        if t.launch_id().is_some() && t.has_active_task() {
+                            background.insert(
+                                (t.address.clone(), t.created_ms),
+                                now + Duration::from_secs(8),
+                            );
+                        }
+                    }
+                    let shown = |t: &Terminal| {
+                        visible.iter().any(|(address, created)| {
+                            t.address == *address && t.created_ms == *created
+                        })
+                    };
                     let history = Snapshot {
                         terminals: snapshot
                             .terminals
@@ -420,16 +505,16 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
                                 t.agent.is_some()
                                     && t.labels.contains_key("stoat-log")
                                     && !t.address.contains('/')
-                                    && visible.iter().any(|(address, created)| {
-                                        t.address == *address && t.created_ms == *created
-                                    })
+                                    && (shown(t)
+                                        || background
+                                            .contains_key(&(t.address.clone(), t.created_ms)))
                             })
                             .cloned()
                             .collect(),
                         machines: vec![],
                     };
                     sink.emit(Event::Snapshot(snapshot));
-                    for t in &history.terminals {
+                    for t in history.terminals.iter().filter(|t| shown(t)) {
                         let client = client.as_ref().unwrap();
                         let screen = client.read(&t.address, 0).unwrap_or_default();
                         let (choices, mode) =
@@ -441,7 +526,11 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
                             mode,
                         ));
                     }
-                    let _ = history_tx.send(history);
+                    let _ = history_tx.send(HistoryBatch {
+                        snapshot: history,
+                        child: watch.clone(),
+                        reveal: std::mem::take(&mut newly_visible),
+                    });
                     refresh = last_query
                         + Duration::from_secs(if subscription.is_some() { 5 } else { 2 });
                     next_retry = Duration::from_secs(1);
@@ -450,12 +539,17 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
                     client = None;
                     subscription = None;
                     let _ = input.send(Input::ResetAll);
-                    let _ = history_tx.send(Snapshot::default());
+                    let _ = history_tx.send(HistoryBatch::default());
                     sink.emit(Event::Offline(e));
                     refresh = last_query + next_retry;
                     next_retry = (next_retry * 2).min(Duration::from_secs(30));
                 }
             }
+        }
+        // Release the composer only after the new terminal identity has reached
+        // the UI. A send between kill and reconciliation targets the old PTY.
+        if let Some(id) = configured.take() {
+            sink.emit(Event::Configured(id));
         }
         let timeout = refresh
             .saturating_duration_since(Instant::now())
@@ -465,7 +559,13 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => continue,
         };
-        if let Request::Visible(ids) = request {
+        if let Request::Visible(ids, next) = request {
+            watch = next;
+            newly_visible = ids
+                .iter()
+                .filter(|target| !visible.contains(target))
+                .cloned()
+                .collect();
             visible = ids;
             if client.is_some() {
                 refresh = Instant::now();
@@ -501,7 +601,7 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
         };
         let mut invalidate = true;
         let result = match request {
-            Request::Refresh | Request::Visible(_) => Ok(()),
+            Request::Refresh | Request::Visible(..) => Ok(()),
             Request::PreserveCodex {
                 pane,
                 target,
@@ -555,7 +655,7 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
                         Setting::Permission(mode) => client.set_permission(&t, mode),
                     }
                 });
-                sink.emit(Event::Configured(id));
+                configured = Some(id);
                 result.map_err(|e| format!("configure: {e}"))
             }
             Request::Discover(host, target) => {
@@ -577,6 +677,9 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
                 let agent = (spec.kind != Kind::Terminal).then(|| spec.kind.id());
                 let cwd = (!spec.path.is_empty() && spec.path != "~").then_some(spec.path.as_str());
                 let result = match spec.shell.as_deref() {
+                    None if spec.history && spec.kind == Kind::Codex && spec.host == 0 => {
+                        client.codex_history(&spec.path)
+                    }
                     Some(shell) if spec.host == 0 && agent.is_none() => {
                         client.run_local_shell(&spec.path, shell, (96, 28))
                     }

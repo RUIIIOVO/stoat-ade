@@ -150,6 +150,14 @@
   --dialog-icon: var(--s4);
   --dialog-action-gap: var(--field-gap);
 
+  /* Preview controls share a 24 pt face within 32 pt hit targets. */
+  --preview-header: var(--dialog-header);
+  --preview-title-gap: var(--block-gap);
+  --preview-content-gap: var(--block-gap);
+  --preview-action-gap: var(--control-gap);
+  --preview-thumbnail-width: 420px;
+  --preview-thumbnail-height: 260px;
+
   --caption: 12px; --secondary: 13px; --ui: 14px; --body: 16px; --title: 18px;
   --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   --mono: "JetBrains Mono", "PingFang SC", monospace;
@@ -172,6 +180,8 @@
   --composer-detail-font: var(--caption);
   --composer-icon: var(--s4);
   --composer-small-icon: var(--s3);
+  --composer-command-width: 372px;
+  --composer-command-detail-min: 252px;
   --composer-part-gap: var(--detail-gap);
   --composer-tool-inset: var(--detail-gap);
   --composer-tool-leading: calc(var(--composer-icon) + var(--composer-part-gap));

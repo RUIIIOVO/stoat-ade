@@ -33,15 +33,40 @@ fn main() -> io::Result<()> {
         data = data.replace("currentColor", "white");
         icons.push_str(&format!("{name:?} => {data:?},\n"));
     }
-    // Keep the original Kubai outlines intact in both sidebar states.
     let paint = kubai_icons::line::paint([255; 3]);
     for (name, icon) in [
+        ("eye", kubai_icons::line::eye()),
         ("sidebar-folder", kubai_icons::line::folder()),
         ("sidebar-folder-open", kubai_icons::line::folder_open()),
+        ("infinity", kubai_icons::line::infinity()),
     ] {
         let svg = icon
             .look(kubai_icons::line::Variant::Outline, 2.)
             .svg(&paint);
+        icons.push_str(&format!("{name:?} => {svg:?},\n"));
+    }
+    // Kubai's needle starts 42° left of vertical and pivots around (12, 14).
+    // Rotate only that layer so every level retains the same dial and hub.
+    let gauge = kubai_icons::line::gauge()
+        .look(kubai_icons::line::Variant::Outline, 2.)
+        .svg(&paint);
+    let (dial, needle) = gauge
+        .split_once(r#"<g data-l="needle">"#)
+        .expect("Kubai gauge needle layer");
+    for (name, angle) in [
+        ("effort-off", -112),
+        ("effort-minimal", -80),
+        ("effort-low", -42),
+        ("effort-medium", 0),
+        ("effort-high", 30),
+        ("effort-xhigh", 60),
+        ("effort-max", 90),
+        ("effort-ultra", 116),
+        ("effort-auto", -20),
+    ] {
+        let rotation = angle + 42;
+        let svg =
+            format!(r#"{dial}<g data-l="needle" transform="rotate({rotation} 12 14)">{needle}"#);
         icons.push_str(&format!("{name:?} => {svg:?},\n"));
     }
     icons.push_str("_ => return None,\n}) }\n");

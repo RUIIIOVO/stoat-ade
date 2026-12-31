@@ -54,6 +54,8 @@ impl Block {
 
 #[derive(Default)]
 pub(super) struct Blocks {
+    pub(super) root: Option<std::path::PathBuf>,
+    pub(super) preview: Option<super::preview::Preview>,
     runs: Vec<Block>,
     entry: Option<Id>,
     first: usize,

@@ -65,13 +65,17 @@ fn layout(ui: &mut Ui, size: Size) {
     ui.spacing_mut().item_spacing = vec2(sp::CONTROL_GAP, 0.);
 }
 
-pub(crate) fn title(ui: &mut Ui, text: &str) {
+pub(crate) fn title_font(ui: &Ui) -> FontId {
     let family = FontFamily::Name("Strong".into());
-    let font = if ui.fonts(|f| f.families().contains(&family)) {
+    if ui.fonts(|f| f.families().contains(&family)) {
         FontId::new(16., family)
     } else {
         FontId::proportional(16.)
-    };
+    }
+}
+
+pub(crate) fn title(ui: &mut Ui, text: &str) {
+    let font = title_font(ui);
     ui.add(
         egui::Label::new(
             RichText::new(text)

@@ -1,6 +1,7 @@
 //! A pane has one attached terminal, regardless of the active view.
 //! The transcript comes from the agent. Only the terminal view draws PTY output.
 mod composer;
+pub(crate) use composer::slash::is_command;
 mod terminal;
 mod thread;
 
@@ -11,6 +12,7 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct ConversationUi {
+    pub preview: Option<thread::preview::Preview>,
     sessions: HashMap<u64, Session>,
 }
 
@@ -18,7 +20,9 @@ pub struct ConversationUi {
 struct Session {
     terminal: terminal::Terminal,
     entries: Vec<Entry>,
+    usage: Option<crate::transcripts::Usage>,
     composing: bool,
+    commands: composer::slash::Menu,
     choices: stoat_link::Choices,
     permission: Option<stoat_herdr::Permission>,
     earlier: usize,
@@ -43,13 +47,49 @@ impl From<&str> for Message {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AgentState {
+    Active,
+    Complete,
+    Failed,
+    Closed,
+}
+
+impl AgentState {
+    pub fn presentation(
+        self,
+        prefs: &crate::settings::Settings,
+        c: &crate::visual::Palette,
+    ) -> (&'static str, Color32) {
+        match self {
+            Self::Active => (prefs.t("处理中", "Working"), c.accent),
+            Self::Complete => (prefs.t("已完成", "Completed"), c.positive),
+            Self::Failed => (prefs.t("失败", "Failed"), c.negative),
+            Self::Closed => (prefs.t("已结束", "Closed"), c.muted),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Entry {
+    Agent {
+        id: String,
+        name: String,
+        state: AgentState,
+        details: String,
+    },
+    Image(std::sync::Arc<str>),
     User(Message),
     Reply(Message),
     Thinking(String),
-    Tool { command: String, output: String },
-    File { path: String, diff: String },
+    Tool {
+        command: String,
+        output: String,
+    },
+    File {
+        path: String,
+        diff: String,
+    },
 }
 
 pub use stoat_herdr::interactive_prompt;
@@ -71,8 +111,15 @@ pub fn choices(
     session.permission = permission;
 }
 
-pub fn transcript(state: &mut ConversationUi, id: u64, entries: Vec<Entry>) {
-    state.sessions.entry(id).or_default().entries = entries;
+pub fn transcript(
+    state: &mut ConversationUi,
+    id: u64,
+    entries: Vec<Entry>,
+    usage: Option<crate::transcripts::Usage>,
+) {
+    let session = state.sessions.entry(id).or_default();
+    session.entries = entries;
+    session.usage = usage;
 }
 
 pub fn reset(state: &mut ConversationUi, id: u64, cols: u16, rows: u16) {
@@ -158,11 +205,15 @@ pub fn show(ui: &mut Ui, app: &mut App, id: u64) {
         app.focus = None;
     }
     let mut session = app.conversation_ui.sessions.remove(&id).unwrap_or_default();
-    if terminal {
-        if pane.kind == Kind::Codex && !session.tried_resume && session.terminal.resume_locked() {
+    if pane.kind == Kind::Codex && session.terminal.resume_locked() {
+        if !session.tried_resume && !app.configuring.contains(&id) {
             session.tried_resume = true;
             app.retry_resume(id);
         }
+    } else {
+        session.tried_resume = false;
+    }
+    if terminal {
         session.terminal.show(ui, app, id, request);
     } else {
         // Text selection uses a distinct background, independent of pane focus.
@@ -171,7 +222,6 @@ pub fn show(ui: &mut Ui, app: &mut App, id: u64) {
         let selection = &mut ui.visuals_mut().selection;
         selection.bg_fill = c.canvas.lerp_to_gamma(c.accent, amount);
         selection.stroke.color = c.ink;
-        session.tried_resume = false;
         if let Some(deadline) = session.handoff_until {
             let pane = app.state.panes.get_mut(&id).unwrap();
             if pane.mirror.pending
@@ -188,8 +238,13 @@ pub fn show(ui: &mut Ui, app: &mut App, id: u64) {
                     pane.kind.icon(),
                     edit.footer,
                 );
-                if let Some(text) = edit.draft
-                    && pane.mirror.capture(&mut pane.draft, text)
+                if let Some(text) = edit.draft.map(|text| {
+                    if pane.kind == Kind::Claude && session.terminal.claude_suggestion(&text) {
+                        String::new()
+                    } else {
+                        text
+                    }
+                }) && pane.mirror.capture(&mut pane.draft, text)
                 {
                     let key = egui::Id::new(("draft", id));
                     let mut state = egui::TextEdit::load_state(ui.ctx(), key).unwrap_or_default();
@@ -246,4 +301,25 @@ pub fn show(ui: &mut Ui, app: &mut App, id: u64) {
     if app.state.panes.contains_key(&id) {
         app.conversation_ui.sessions.insert(id, session);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn recorded_turns(
+    ui: &ConversationUi,
+    id: u64,
+) -> Option<(&[Entry], crate::transcripts::Usage)> {
+    let session = ui.sessions.get(&id)?;
+    Some((&session.entries, session.usage?))
+}
+
+pub fn show_child(ui: &mut Ui, app: &mut App, id: u64) {
+    let mut session = app.conversation_ui.sessions.remove(&id).unwrap_or_default();
+    let area = ui.available_rect_before_wrap();
+    let width = (area.width() - 2. * gutter(area.width())).clamp(1., sp::THREAD_WIDTH);
+    let rect = Rect::from_center_size(
+        area.center(),
+        egui::vec2(width, (area.height() - 2. * sp::THREAD_EDGE_GAP).max(1.)),
+    );
+    thread::show(ui, app, id, rect, &mut session);
+    app.conversation_ui.sessions.insert(id, session);
 }

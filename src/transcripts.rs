@@ -1,7 +1,10 @@
 //! Read-only native histories. Never infer a session from a directory's most
 //! recent file. Only explicitly visible messages, summaries and tool results belong here.
+mod activity;
+pub(crate) mod children;
 mod codex;
 mod quotes;
+mod usage;
 use crate::conversation::Entry;
 pub(crate) use quotes::{append_quotes, quote, quoted_message};
 use serde_json::Value;
@@ -14,10 +17,12 @@ use std::{
 use stoat_herdr::Snapshot;
 #[cfg(test)]
 use stoat_herdr::Terminal;
+pub use usage::Usage;
 
 const MAX_LINE: u64 = 2 * 1024 * 1024;
 const MAX_BATCH: u64 = 4 * 1024 * 1024;
 const MAX_HISTORY: usize = 4 * 1024 * 1024;
+const MAX_MEDIA: usize = 16 * 1024 * 1024;
 
 // A hidden pane has no visible transcript cache. Re-read only its own native
 // log before disposing of an unused agent. A partial read is not proof of emptiness.
@@ -66,9 +71,12 @@ struct Cursor {
     launch: String,
     agent: String,
     thread: Option<String>,
+    child: Option<String>,
     path: PathBuf,
     offset: u64,
     oversized: bool,
+    more: bool,
+    reemit: bool,
     log: Log,
     // Recent Pi records in append order, including inactive sibling branches.
     branch: std::collections::VecDeque<(String, Option<String>, Vec<u8>)>,
@@ -77,6 +85,9 @@ struct Cursor {
 
 #[derive(Default)]
 struct Log {
+    agent_ids: HashMap<String, String>,
+    pi_limits: HashMap<(String, String), Option<u64>>,
+    usage: Option<Usage>,
     entries: Vec<Entry>,
     pending: HashMap<String, usize>,
     // Native histories can contain both a structured event and a compatibility
@@ -88,13 +99,29 @@ struct Log {
 }
 
 impl Transcripts {
+    pub(crate) fn reveal(&mut self, targets: &[(String, u64)]) {
+        for (address, created) in targets {
+            if let Some(cursor) = self.cursors.get_mut(address)
+                && cursor.created == *created
+            {
+                cursor.reemit = true;
+            }
+        }
+    }
+    pub(crate) fn catching_up(&self) -> bool {
+        self.cursors.values().any(|cursor| cursor.more)
+    }
     pub(crate) fn entries(&self, address: &str) -> Vec<Entry> {
         self.cursors
             .get(address)
             .map(|c| c.log.entries.clone())
             .unwrap_or_default()
     }
-    pub fn update(&mut self, snapshot: &Snapshot, mut emit: impl FnMut(String, Vec<Entry>)) {
+    pub fn update(
+        &mut self,
+        snapshot: &Snapshot,
+        mut emit: impl FnMut(String, Vec<Entry>, Option<Usage>),
+    ) {
         let mut live = HashSet::new();
         for t in &snapshot.terminals {
             if t.address.contains('/') || t.labels.get("stoat").is_none_or(|s| s != "1") {
@@ -112,7 +139,7 @@ impl Transcripts {
                     || c.thread != t.thread
             }) {
                 self.cursors.remove(&t.address);
-                emit(t.address.clone(), Vec::new());
+                emit(t.address.clone(), Vec::new(), None);
             }
             if !self.cursors.contains_key(&t.address) {
                 let Some(path) = t.transcript_path() else {
@@ -131,11 +158,16 @@ impl Transcripts {
                 );
             }
             let cursor = self.cursors.get_mut(&t.address).unwrap();
+            let reemit = std::mem::take(&mut cursor.reemit);
             match cursor.read_updates() {
-                Ok(true) => emit(t.address.clone(), cursor.log.entries.clone()),
+                Ok(changed) if changed || reemit => emit(
+                    t.address.clone(),
+                    cursor.log.entries.clone(),
+                    cursor.log.usage,
+                ),
                 Err(_) if cursor.offset != 0 => {
                     self.cursors.remove(&t.address);
-                    emit(t.address.clone(), Vec::new());
+                    emit(t.address.clone(), Vec::new(), None);
                 }
                 _ => {}
             }
@@ -143,7 +175,7 @@ impl Transcripts {
         self.cursors.retain(|address, _| {
             let present = live.contains(address);
             if !present {
-                emit(address.clone(), Vec::new());
+                emit(address.clone(), Vec::new(), None);
             }
             present
         });
@@ -152,6 +184,7 @@ impl Transcripts {
 
 impl Cursor {
     fn read_updates(&mut self) -> std::io::Result<bool> {
+        self.more = false;
         let meta = std::fs::symlink_metadata(&self.path)?;
         if !meta.is_file() {
             return Err(std::io::Error::other("Invalid native transcript"));
@@ -173,12 +206,28 @@ impl Cursor {
         let batch_start = self.offset;
         while self.offset - batch_start < MAX_BATCH {
             bytes.clear();
-            let n = (&mut stream).take(MAX_LINE).read_until(b'\n', &mut bytes)? as u64;
+            // Base64 image blocks can exceed the normal record limit.
+            // Keep the usual bound for tool output and other large records.
+            let mut n = (&mut stream).take(MAX_LINE).read_until(b'\n', &mut bytes)? as u64;
+            let mut limit = MAX_LINE;
+            if n == MAX_LINE
+                && bytes.last() != Some(&b'\n')
+                && !self.oversized
+                && matches!(self.agent.as_str(), "claude" | "codex")
+                && bytes[..8192]
+                    .windows(6)
+                    .any(|w| w == b"image/" || w == b"\"image")
+            {
+                limit = MAX_MEDIA as u64 + MAX_LINE;
+                n += (&mut stream)
+                    .take(limit - n)
+                    .read_until(b'\n', &mut bytes)? as u64;
+            }
             if n == 0 {
                 break;
             }
             if bytes.last() != Some(&b'\n') {
-                if n < MAX_LINE || (self.offset == 0 && self.agent == "codex") {
+                if n < limit || (self.offset == 0 && self.agent == "codex") {
                     break;
                 }
                 self.oversized = true;
@@ -206,7 +255,12 @@ impl Cursor {
                 "claude"
                     if record["sessionId"] == self.launch
                         && record["isMeta"] != true
-                        && record["isSidechain"] != true
+                        && match self.child.as_deref() {
+                            Some(child) => {
+                                record["agentId"] == child && record["isSidechain"] == true
+                            }
+                            None => record["isSidechain"] != true,
+                        }
                         && matches!(record["type"].as_str(), Some("user" | "assistant")) =>
                 {
                     self.log.claude(&record)
@@ -214,6 +268,7 @@ impl Cursor {
                 _ => false,
             };
         }
+        self.more = self.offset < meta.len() && self.offset - batch_start >= MAX_BATCH;
         if dirty {
             self.compact();
         }
@@ -222,6 +277,7 @@ impl Cursor {
 
     fn compact(&mut self) {
         let mut size = 0;
+        let mut media = 0;
         let mut keep = 0;
         let mut extra = HashMap::new();
         for (id, index) in &self.log.pending {
@@ -241,10 +297,17 @@ impl Cursor {
             size += match entry {
                 Entry::User(message) | Entry::Reply(message) => message.text.len(),
                 Entry::Thinking(text) => text.len(),
+                Entry::Image(source) => {
+                    media += source.len();
+                    0
+                }
+                Entry::Agent {
+                    id, name, details, ..
+                } => id.len() + name.len() + details.len(),
                 Entry::Tool { command, output } => command.len() + output.len(),
                 Entry::File { path, diff } => path.len() + diff.len(),
             };
-            if size > MAX_HISTORY {
+            if size > MAX_HISTORY || media > MAX_MEDIA {
                 break;
             }
             keep += 1;
@@ -262,6 +325,9 @@ impl Cursor {
                     }
                 });
             }
+            self.log
+                .agent_ids
+                .retain(|id, _| self.log.pending.contains_key(id));
             self.log
                 .patches
                 .retain(|id, _| self.log.pending.contains_key(id));
@@ -367,8 +433,16 @@ impl Log {
     }
 
     fn claude(&mut self, record: &Value) -> bool {
+        if record["origin"]["kind"] == "task-notification" {
+            return self.notification(&record["message"]["content"]);
+        }
         let uuid = record["uuid"].as_str().unwrap_or("");
-        if self.completed.contains_key(uuid) || record["isCompactSummary"] == true {
+        if self.completed.contains_key(uuid)
+            || record["isCompactSummary"] == true
+            || (record["message"]["model"] == "<synthetic>"
+                && record["isApiErrorMessage"] != true
+                && record["message"]["content"][0]["text"] == "No response requested.")
+        {
             return false;
         }
         let before = self.entries.len();
@@ -376,7 +450,36 @@ impl Log {
             record["thinkingDisplay"].as_str(),
             Some("omitted" | "hidden" | "redacted")
         );
-        let dirty = self.message_blocks(&record["message"], visible);
+        if let Some(agent) = record["toolUseResult"]["agentId"].as_str()
+            && let Some(parts) = record["message"]["content"].as_array()
+            && let [part] = parts.as_slice()
+            && part["type"] == "tool_result"
+            && let Some(key) = part["tool_use_id"].as_str()
+            && self
+                .pending
+                .get(key)
+                .is_some_and(|n| matches!(self.entries.get(*n), Some(Entry::Agent { .. })))
+        {
+            self.agent_ids.insert(key.to_string(), agent.to_string());
+            // Claude's asynchronous launch reply is internal control data.
+            // It is neither a completion nor a public tool result.
+            let result = &record["toolUseResult"];
+            if result["isAsync"] == true || result["status"] == "async_launched" {
+                if let Entry::Agent { details, .. } = &mut self.entries[self.pending[key]]
+                    && let Some(model) = result["resolvedModel"].as_str()
+                {
+                    *details = model.to_string();
+                }
+                return true;
+            }
+        }
+        let mut dirty = self.message_blocks(&record["message"], visible);
+        if record["type"] == "assistant"
+            && let Some(usage) = Usage::claude(&record["message"])
+        {
+            dirty |= self.usage != Some(usage);
+            self.usage = Some(usage);
+        }
         self.stamp(before, record);
         if self.entries.len() > before && !uuid.is_empty() {
             self.completed.insert(uuid.into(), before);
@@ -411,10 +514,7 @@ impl Log {
         let Some(index) = self.pending.get(id) else {
             return false;
         };
-        let Entry::Tool { output, .. } = &mut self.entries[*index] else {
-            return false;
-        };
-        *output = match value {
+        let result = match value {
             Value::String(text) => text.clone(),
             Value::Array(items) => items
                 .iter()
@@ -431,6 +531,19 @@ impl Log {
             Value::Object(_) => value["text"].as_str().unwrap_or("").to_string(),
             _ => value.to_string(),
         };
+        match &mut self.entries[*index] {
+            Entry::Tool { output, .. } => *output = result,
+            Entry::Agent { state, details, .. } => {
+                if *state == crate::conversation::AgentState::Active {
+                    *state = crate::conversation::AgentState::Complete;
+                }
+                if !result.is_empty() {
+                    details.push('\n');
+                    details.push_str(&result);
+                }
+            }
+            _ => return false,
+        }
         if let Some((path, diff)) = self.edits.remove(id) {
             self.entries.push(Entry::File { path, diff });
         }
@@ -446,6 +559,29 @@ impl Log {
         let name = part["name"].as_str().unwrap_or("");
         if id.is_empty() || self.pending.contains_key(id) {
             return false;
+        }
+        if name == "SubagentHandback" {
+            return args["message"]
+                .as_str()
+                .is_some_and(|text| self.text("assistant", text));
+        }
+        if matches!(name, "Task" | "Agent" | "spawn_agent" | "subagent") {
+            let name = args["description"]
+                .as_str()
+                .or_else(|| args["task_name"].as_str())
+                .unwrap_or(name);
+            let details = args["subagent_type"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            self.pending.insert(id.into(), self.entries.len());
+            self.entries.push(Entry::Agent {
+                id: id.into(),
+                name: name.into(),
+                state: crate::conversation::AgentState::Active,
+                details,
+            });
+            return true;
         }
         if matches!(name, "Edit" | "MultiEdit" | "Write" | "write" | "edit")
             && let Some(path) = args["file_path"].as_str().or_else(|| args["path"].as_str())
@@ -477,7 +613,37 @@ impl Log {
         self.start(id, command)
     }
     fn message(&mut self, msg: &Value) -> bool {
-        self.message_blocks(msg, true)
+        let changed = self.message_blocks(msg, true);
+        if msg["role"] == "assistant"
+            && let Some(mut usage) = Usage::pi(msg)
+        {
+            if usage.limit.is_none()
+                && let (Some(provider), Some(model)) =
+                    (msg["provider"].as_str(), msg["model"].as_str())
+            {
+                usage.limit = *self
+                    .pi_limits
+                    .entry((provider.into(), model.into()))
+                    .or_insert_with(|| {
+                        let dir = std::env::var_os("PI_CODING_AGENT_DIR")
+                            .map(PathBuf::from)
+                            .or_else(|| std::env::home_dir().map(|h| h.join(".pi/agent")))?;
+                        let data: Value =
+                            serde_json::from_slice(&std::fs::read(dir.join("models.json")).ok()?)
+                                .ok()?;
+                        data["providers"][provider]["models"]
+                            .as_array()?
+                            .iter()
+                            .find(|m| m["id"] == model)?["contextWindow"]
+                            .as_u64()
+                            .filter(|v| *v > 0)
+                    });
+            }
+            let dirty = self.usage != Some(usage);
+            self.usage = Some(usage);
+            return dirty || changed;
+        }
+        changed
     }
     fn message_blocks(&mut self, msg: &Value, visible_thinking: bool) -> bool {
         let Some(role) = msg["role"].as_str() else {
@@ -500,6 +666,7 @@ impl Log {
         for part in msg["content"].as_array().into_iter().flatten() {
             dirty |= match part["type"].as_str() {
                 Some("text") => self.text(role, part["text"].as_str().unwrap_or("")),
+                Some("image") => self.attachment(part),
                 Some("thinking")
                     if role == "assistant" && visible_thinking && part["redacted"] != true =>
                 {
@@ -509,6 +676,11 @@ impl Log {
                 Some("tool_result") if role == "user" => {
                     let id = part["tool_use_id"].as_str().unwrap_or("");
                     if part["is_error"] == true {
+                        if let Some(Entry::Agent { state, .. }) =
+                            self.pending.get(id).and_then(|i| self.entries.get_mut(*i))
+                        {
+                            *state = crate::conversation::AgentState::Failed;
+                        }
                         self.edits.remove(id);
                     }
                     self.finish(id, &part["content"])

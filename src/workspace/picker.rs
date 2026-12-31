@@ -217,6 +217,24 @@ impl Picker {
                         }
                     }
                 }
+                if self.source.is_none() && self.tab.is_none() {
+                    for id in space.tabs.iter().flat_map(Layout::leaves) {
+                        let Some(child) = app.state.children.get(&id) else {
+                            continue;
+                        };
+                        let Some(parent) = app.state.panes.get(&child.parent) else {
+                            continue;
+                        };
+                        let name = format!("{} · {}", tr(app, "子智能体", "Subagent"), child.name);
+                        if matches_all(&terms, format!("{group} {name} {}", parent.title)) {
+                            results.push(Item {
+                                group: group.clone(),
+                                name,
+                                choice: Choice::Selector(id),
+                            });
+                        }
+                    }
+                }
                 let mut panes: Vec<_> = space
                     .tabs
                     .iter()
@@ -396,7 +414,14 @@ impl Picker {
         slot.max.x -= sp::ROW_INSET;
         match item.choice {
             Choice::Project(_) | Choice::Selector(_) => {
-                icon(p, center, "square-pen", 18., c.muted);
+                let child = matches!(item.choice,Choice::Selector(id) if app.state.children.contains_key(&id));
+                icon(
+                    p,
+                    center,
+                    if child { "bot" } else { "square-pen" },
+                    18.,
+                    c.muted,
+                );
                 if draw_label(p, slot, &item.name, 14., c.ink).1 {
                     response.clone().on_hover_text(&item.name);
                 }

@@ -1,5 +1,6 @@
 use crate::spacing as sp;
 mod markdown;
+pub(crate) mod preview;
 mod selection;
 use selection::Blocks;
 pub(super) use selection::Selection;
@@ -16,6 +17,25 @@ use egui::{
 
 const COPY_SIZE: f32 = sp::MESSAGE_ACTION;
 const TIME_SPACE: f32 = sp::MESSAGE_TIME_WIDTH;
+
+/// Keep the control in place while confirming a copy, including in previews.
+fn copy_action(ui: &Ui, rect: Rect, id: Id, hint: &str, enabled: bool) -> bool {
+    let now = ui.input(|i| i.time);
+    let remaining = ui.data(|d| d.get_temp::<f64>(id)).unwrap_or_default() - now;
+    let glyph = if remaining > 0. {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+        "check"
+    } else {
+        "copy"
+    };
+    let pressed = crate::controls::icon_button(ui, rect, id, glyph, hint, enabled).clicked();
+    if pressed {
+        ui.data_mut(|d| d.insert_temp(id, now + 1.2));
+        ui.ctx().request_repaint();
+    }
+    pressed
+}
 
 fn copy_button(
     ui: &Ui,
@@ -183,7 +203,21 @@ fn detail(
     c: Palette,
     blocks: &mut Blocks,
 ) -> bool {
+    let agent_title;
+    let mut agent_status = None;
     let (title, contents, symbol): (&str, &str, _) = match entry {
+        Entry::Agent {
+            name,
+            state,
+            details,
+            ..
+        } => {
+            let (status, color) = state.presentation(prefs, &c);
+            let name = name.strip_prefix("/root/").unwrap_or(name);
+            agent_title = format!("{} · {name}", prefs.t("子智能体", "Subagent"));
+            agent_status = Some((status, color));
+            (agent_title.as_str(), details.as_str(), "bot")
+        }
         Entry::Thinking(summary) => (
             prefs.t("思考摘要", "Reasoning summary"),
             summary,
@@ -195,10 +229,10 @@ fn detail(
     };
     let diff = matches!(entry, Entry::File { .. });
     let thinking = matches!(entry, Entry::Thinking(_));
-    let open = ui.data(|d| d.get_temp::<bool>(key).unwrap_or(false));
+    let open = agent_status.is_none() && ui.data(|d| d.get_temp::<bool>(key).unwrap_or(false));
     let mut job = egui::text::LayoutJob::simple_singleline(
         title.lines().next().unwrap_or_default().to_owned(),
-        if thinking {
+        if thinking || agent_status.is_some() {
             FontId::proportional(14.)
         } else {
             FontId::monospace(13.)
@@ -223,6 +257,12 @@ fn detail(
             egui::TextFormat::simple(FontId::monospace(12.), c.negative),
         );
         ui.painter().layout_job(counts)
+    });
+    let totals = totals.or_else(|| {
+        agent_status.map(|(status, color)| {
+            ui.painter()
+                .layout_no_wrap(status.into(), FontId::proportional(12.), color)
+        })
     });
     let extra = totals.as_ref().map_or(0., |g| g.size().x + sp::ITEM_GAP);
     let side = sp::DETAIL_GAP + sp::MESSAGE_ICON + sp::CONTROL_GAP;
@@ -257,6 +297,28 @@ fn detail(
             c.muted,
         );
     }
+    let accessible = agent_status.map_or_else(
+        || title.to_string(),
+        |(status, _)| format!("{title} · {status}"),
+    );
+    if agent_status.is_some() {
+        icon(
+            ui.painter(),
+            row.right_center() - vec2(sp::DETAIL_GAP + sp::MESSAGE_ICON / 2., 0.),
+            "arrow-right",
+            sp::MESSAGE_ICON,
+            c.muted,
+        );
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &accessible));
+        return response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!(
+                "{} · {accessible}",
+                prefs.t("打开子智能体窗口", "Open subagent window")
+            ))
+            .clicked();
+    }
     crate::visual::chevron(
         ui.painter(),
         response.id,
@@ -266,6 +328,7 @@ fn detail(
         c.muted,
     );
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &accessible));
     let toggled = response.clicked();
     if clipped && !open {
         response.on_hover_text(title);
@@ -466,12 +529,30 @@ pub(super) fn folder_prompt(
 
 pub(super) fn show(ui: &mut Ui, app: &mut App, id: u64, mut rect: Rect, session: &mut Session) {
     let c = palette(ui.ctx());
-    let pane = &app.state.panes[&id];
+    let agent = app.state.children.get(&id);
+    let parent = agent.map_or(id, |a| a.parent);
+    let Some(pane) = app.state.panes.get(&parent) else {
+        return;
+    };
     let prefs = &app.state.settings;
-    let running = pane.status == Status::Running;
+    let running = agent.map_or(pane.status == Status::Running, |a| {
+        a.state == super::AgentState::Active
+    });
+    let pending = app
+        .state
+        .pending_messages
+        .values()
+        .find(|m| m.source == id && !super::is_command(pane.kind, &m.text));
     let waiting = pane.status == Status::Waiting || session.terminal.interactive_prompt();
-    let note = if pane.kind == crate::app::Kind::Codex && session.terminal.resume_locked() {
+    let note = if agent.is_some() {
+        None
+    } else if pane.kind == crate::app::Kind::Codex && session.terminal.resume_locked() {
         Some(prefs.t("这条对话仍被占用。请在另一窗口关闭它，再从标签栏切到终端重试。","This conversation is in use. Close it in the other window, then switch to Terminal to retry."))
+    } else if pane.kind == crate::app::Kind::Claude && session.terminal.login_required {
+        Some(prefs.t(
+            "Claude Code 尚未登录。请切换到终端运行 /login。",
+            "Claude Code is signed out. Run /login in Terminal.",
+        ))
     } else if waiting {
         Some(prefs.t(
             "请从标签栏切换到终端处理待确认项",
@@ -503,15 +584,27 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, id: u64, mut rect: Rect, session:
             rect.width(),
         );
         let pos = rect.center_bottom() - vec2(galley.size().x / 2., galley.size().y);
+        let link = ui
+            .interact(
+                Rect::from_min_size(pos, galley.size()),
+                Id::new(("conversation-terminal", id)),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        link.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, note));
         ui.painter()
             .with_clip_rect(ui.clip_rect().intersect(rect))
-            .galley(pos, galley, c.muted);
+            .galley(pos, galley, if link.hovered() { c.accent } else { c.muted });
+        if link.clicked() {
+            app.toggle_view(id);
+            return;
+        }
         rect.max.y = pos.y - sp::THREAD_EDGE_GAP;
         if !rect.is_positive() {
             return;
         }
     }
-    if session.entries.is_empty() && !running {
+    if agent.is_none() && session.entries.is_empty() && !running && pending.is_none() {
         if note.is_none() {
             welcome(ui, app, id, rect, c);
         }
@@ -527,6 +620,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, id: u64, mut rect: Rect, session:
     if app.state.active != Some(id) {
         session.selection = Selection::default();
     }
+    let mut jump = None;
     let output = ScrollArea::vertical()
         .id_salt(("messages", id))
         .stick_to_bottom(follow)
@@ -536,12 +630,39 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, id: u64, mut rect: Rect, session:
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .show(&mut child, |ui| {
             let mut blocks = Blocks::default();
+            if pane.host == 0
+                && !pane.shell
+                && pane.launch_id.is_some()
+                && pane.kind != crate::app::Kind::Terminal
+            {
+                blocks.root = app
+                    .state
+                    .project_of(id)
+                    .and_then(|project| app.state.projects().find(|s| s.id == project))
+                    .map(|s| s.path.clone().into());
+            }
+            if let Some(agent) = agent {
+                if !agent.details.trim().is_empty()
+                    && (session.entries.is_empty() || pane.kind == crate::app::Kind::Codex)
+                {
+                    blocks.begin_entry(Id::new(("child-details", id)));
+                    markdown::show(ui, &agent.details, prefs.chat_size, prefs, c, &mut blocks);
+                    ui.add_space(sp::BLOCK_GAP);
+                } else if !running && session.entries.is_empty() {
+                    ui.label(
+                        RichText::new(prefs.t("暂无独立记录", "No child transcript available"))
+                            .color(c.muted),
+                    );
+                }
+            }
             let mut start = session.entries.len();
             let mut bytes = 0;
             for entry in session.entries.iter().rev().take(48 + session.earlier) {
                 let size = match entry {
                     Entry::User(message) | Entry::Reply(message) => message.text.len(),
                     Entry::Thinking(text) => text.len(),
+                    Entry::Image(_) => 0,
+                    Entry::Agent { name, .. } => name.len(),
                     Entry::Tool { command, .. } => command.len(),
                     Entry::File { path, .. } => path.len(),
                 };
@@ -576,6 +697,14 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, id: u64, mut rect: Rect, session:
                         );
                     }
                     Entry::Reply(text) => reply(ui, text, prefs, c, &mut blocks),
+                    Entry::Image(source) => {
+                        preview::thumbnail(ui, &mut blocks, source.clone(), true, "", prefs)
+                    }
+                    Entry::Agent { id: agent_id, .. } => {
+                        if detail(ui, key, entry, prefs, c, &mut blocks) {
+                            jump = app.state.child_id(parent, agent_id);
+                        }
+                    }
                     _ => session.hold_scroll |= detail(ui, key, entry, prefs, c, &mut blocks),
                 });
                 if !matches!(entry, Entry::User(_)) {
@@ -592,15 +721,40 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, id: u64, mut rect: Rect, session:
                     ui.add_space(gap);
                 }
             }
-            if running {
+            if let Some(message) = pending.filter(|m| {
+                !running
+                    && !matches!(session.entries.last(),
+                Some(Entry::User(last)) if last.text==m.text)
+            }) {
+                let key = Id::new(("pending-message", id));
+                blocks.begin_entry(key);
+                ui.push_id(key, |ui| {
+                    user(
+                        ui,
+                        &message.text.as_str().into(),
+                        prefs.chat_size,
+                        c,
+                        &mut blocks,
+                        prefs.t("复制消息", "Copy message"),
+                    )
+                });
+            }
+            if running || pending.is_some() {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(16.).color(c.muted));
                     ui.label(
-                        RichText::new(prefs.t("处理中", "Working"))
-                            .size(14.)
-                            .color(c.muted),
+                        RichText::new(if running {
+                            prefs.t("处理中", "Working")
+                        } else {
+                            prefs.t("正在发送…", "Sending…")
+                        })
+                        .size(14.)
+                        .color(c.muted),
                     );
                 });
+            }
+            if let Some(preview) = blocks.preview.take() {
+                app.conversation_ui.preview = Some(preview);
             }
             blocks.finish(
                 ui,
@@ -610,6 +764,11 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, id: u64, mut rect: Rect, session:
                 enabled,
             )
         });
+    if let Some(child) = jump {
+        app.activate(child);
+        ui.ctx().request_discard("open subagent");
+        return;
+    }
     if let Some(text) = output.inner {
         app.workspace_ui.offer_copy(id, text);
     }

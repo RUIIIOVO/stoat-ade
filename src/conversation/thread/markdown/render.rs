@@ -158,6 +158,7 @@ fn diagram(source: &str, dark: bool) -> Option<(tiny_skia::Pixmap, f32)> {
         return None;
     }
     let mut theme = if dark { Theme::dark() } else { Theme::modern() };
+    theme.background = "none".into();
     theme.font_family = "Arial, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif".into();
     let config = LayoutConfig::default();
     let layout = compute_layout(&graph, &theme, &config);
@@ -185,4 +186,17 @@ fn diagram(source: &str, dark: bool) -> Option<(tiny_skia::Pixmap, f32)> {
         &mut pixels.as_mut(),
     );
     Some((pixels, scale))
+}
+
+#[test]
+fn formula_and_flowchart_produce_pixels_in_each_theme() {
+    for dark in [false, true] {
+        let ink = if dark { Color32::WHITE } else { Color32::BLACK };
+        for (source, inline) in [("E=mc^2", true), (r"\frac{1}{2}", false)] {
+            let image = math(source, 16., inline, ink).unwrap();
+            assert!(image.pixels().iter().any(|pixel| pixel.alpha() > 0));
+        }
+        let (image, scale) = diagram("flowchart LR\n A[开始] --> B[结束]", dark).unwrap();
+        assert!(scale > 0. && image.width() > image.height());
+    }
 }

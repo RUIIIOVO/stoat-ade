@@ -92,7 +92,7 @@ pub(crate) fn history() -> History {
             ..Default::default()
         };
         let mut update = None;
-        reader.update(&snapshot, |_, entries| update = Some(entries));
+        reader.update(&snapshot, |_, entries, _| update = Some(entries));
         if update.is_none() && (!incremental || switched) {
             update = Some(reader.entries(&terminal.address));
         }
@@ -100,6 +100,14 @@ pub(crate) fn history() -> History {
             entries
                 .into_iter()
                 .map(|entry| match entry {
+                    conversation::Entry::Image(_) => Entry::Tool {
+                        command: "Image".into(),
+                        output: String::new(),
+                    },
+                    conversation::Entry::Agent { name, details, .. } => Entry::Tool {
+                        command: name,
+                        output: details,
+                    },
                     conversation::Entry::User(s) => Entry::User(s.text),
                     conversation::Entry::Thinking(s) => Entry::Thinking(s),
                     conversation::Entry::Reply(s) => Entry::Reply(s.text),

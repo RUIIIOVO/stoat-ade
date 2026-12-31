@@ -63,13 +63,14 @@ title-icon title-trailing rail rail-compact rail-narrow drawer-width rail-brand-
 rail-shortcut-row rail-shortcut-gap rail-row-gap rail-divider-gap rail-project-gap rail-host-gap rail-footer-row
 radius radius-panel radius-dialog compact-gutter overlay-gap
 dialog-width dialog-compact dialog-wide notice-width dialog-header dialog-field dialog-action dialog-icon dialog-action-gap settings-header
+preview-header preview-title-gap preview-content-gap preview-action-gap preview-thumbnail-width preview-thumbnail-height
 picker-width picker-height picker-filter-width picker-key-height picker-indent picker-section-gap
 choice-width choice-inset choice-row choice-radius project-row project-compact-row project-row-gap
 project-radius choice-key-width choice-key-height choice-status-height session-menu-width
 session-menu-min session-menu-radius session-menu-icon session-menu-divider
 thread-width thread-edge-gap welcome-icon message-icon message-action
 message-time-width message-meta-gap code-inset list-indent bubble-radius reference-height reference-max-width reference-menu-width
-composer-icon composer-small-icon composer-part-gap composer-tool-inset composer-tool-leading
+composer-command-width composer-command-detail-min composer-icon composer-small-icon composer-part-gap composer-tool-inset composer-tool-leading
 composer-tool-padding composer-add-width composer-model-width composer-effort-width
 composer-permission-width composer-menu-pitch composer-menu-row""".split()
 
