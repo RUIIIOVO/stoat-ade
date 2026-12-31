@@ -1,12 +1,18 @@
 //! Desktop preferences. Only `Settings` belongs to the saved workspace.
 //! Dialogs, the search query and partially recorded shortcuts stay local to this view.
 use crate::controls;
+mod about;
+mod agents;
+pub(crate) use agents::Program;
 mod hosts;
 mod keys;
+mod licenses;
 mod mobile;
 pub(crate) use mobile::RelayForm;
 mod pages;
+mod reset;
 mod sync;
+pub(crate) use keys::Chord;
 pub use keys::dispatch;
 
 use crate::spacing as sp;
@@ -20,13 +26,6 @@ use egui::{
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::LazyLock};
-
-pub(crate) const CHAT_CHOICES: [(Kind, Key); 4] = [
-    (Kind::Codex, Key::Num1),
-    (Kind::Claude, Key::Num2),
-    (Kind::Pi, Key::Num3),
-    (Kind::Terminal, Key::Num0),
-];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Host {
@@ -81,6 +80,8 @@ pub struct Settings {
     pub auto_focus_input: bool,
     pub send_with_command: bool,
     pub start_terminal: bool,
+    #[serde(skip_serializing_if = "agents::Launcher::is_default")]
+    launcher: agents::Launcher,
     pub chat_size: f32,
     pub terminal_size: f32,
     pub line_height: f32,
@@ -96,6 +97,8 @@ pub struct Settings {
     )]
     sync_record: Option<stoat_link::sync::Record>,
 }
+
+static DEFAULTS: LazyLock<Settings> = LazyLock::new(Settings::default);
 
 impl Default for Settings {
     fn default() -> Self {
@@ -113,6 +116,7 @@ impl Default for Settings {
             auto_focus_input: true,
             send_with_command: false,
             start_terminal: false,
+            launcher: agents::Launcher::default(),
             chat_size: Self::DEFAULT_CHAT_SIZE,
             terminal_size: Self::DEFAULT_TERMINAL_SIZE,
             line_height: 1.5,
@@ -195,10 +199,11 @@ enum Section {
     Hosts,
     Mobile,
     Account,
+    About,
 }
 
 impl Section {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::General,
         Self::Appearance,
         Self::Agents,
@@ -207,18 +212,20 @@ impl Section {
         Self::Hosts,
         Self::Mobile,
         Self::Account,
+        Self::About,
     ];
 
     fn info(self, s: &Settings) -> (&'static str, &'static str) {
         match self {
             Self::General => ("sliders", s.t("通用", "General")),
             Self::Appearance => ("palette", s.t("外观", "Appearance")),
-            Self::Agents => ("command", s.t("智能体", "Agents")),
+            Self::Agents => ("bot", s.t("智能体", "Agents")),
             Self::Terminal => ("terminal", s.t("终端", "Terminal")),
             Self::Shortcuts => ("keyboard", s.t("快捷键", "Shortcuts")),
             Self::Hosts => ("server", s.t("远程主机", "Remote hosts")),
             Self::Mobile => ("smartphone", s.t("手机连接", "Mobile access")),
             Self::Account => ("shield-check", s.t("账号与同步", "Account & sync")),
+            Self::About => ("info", s.t("关于", "About")),
         }
     }
 }
@@ -228,8 +235,11 @@ pub struct SettingsUi {
     section: Section,
     return_focus: Option<(Section, Id)>,
     query: String,
-    recording: Option<&'static str>,
+    recording: Option<keys::Target>,
+    reveal_launch_keys: bool,
+    key_error: Option<String>,
     shortcut_scroll: f32,
+    agent_drag: Option<agents::Drag>,
     dialog: Option<Dialog>,
     open_when_connected: Option<u64>,
     terminal_key: Option<(u64, f64)>,
@@ -242,7 +252,8 @@ enum Dialog {
     Host(hosts::Form),
     ImportHosts(hosts::ImportHosts),
     Remove(u64),
-    Reset,
+    Reset(Section),
+    Licenses(licenses::Reader),
     Replace(keys::Change),
     Mobile(mobile::Dialog),
 }
@@ -460,10 +471,12 @@ fn sidebar(ui: &mut Ui, app: &mut App, rect: Rect) -> (bool, bool) {
             let highlight = ui.painter().add(egui::Shape::Noop);
             let mut rows = Vec::with_capacity(Section::ALL.len());
             ui.spacing_mut().item_spacing.y = 0.;
-            let groups = Section::ALL.split_at(5);
+            let (preferences, rest) = Section::ALL.split_at(5);
+            let (connections, application) = rest.split_at(2);
             for (title, sections) in [
-                (s.t("偏好设置", "Preferences"), groups.0),
-                (s.t("连接", "Connections"), groups.1),
+                (s.t("偏好设置", "Preferences"), preferences),
+                (s.t("连接", "Connections"), connections),
+                (s.t("应用", "Application"), application),
             ] {
                 let h = row_rect(ui, 20.);
                 text(
@@ -556,7 +569,8 @@ pub fn show(ui: &mut Ui, app: &mut App, offset: egui::Vec2) {
         && !Popup::is_any_open(&ctx)
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
     {
-        if cancel_number_edit(&ctx)
+        if app.settings_ui.agent_drag.take().is_some()
+            || cancel_number_edit(&ctx)
             || (app.settings_ui.section == Section::Account && app.settings_ui.sync.dismiss())
         {
             ctx.request_repaint();
@@ -609,7 +623,10 @@ pub fn show(ui: &mut Ui, app: &mut App, offset: egui::Vec2) {
     let header = row_rect(&mut content, HEADER_HEIGHT);
     let (_, title) = app.settings_ui.section.info(&app.state.settings);
     if width == 0. {
-        let menu = right_box(header, 180.);
+        let mut menu = right_box(header, 180.);
+        if previous.can_reset() {
+            menu = menu.translate(vec2(-sp::HIT - sp::CONTROL_GAP, 0.));
+        }
         let back_width =
             (menu.left() - sp::CONTROL_GAP - header.left()).min(sp::RAIL - 2. * sp::RAIL_INSET);
         let back = Rect::from_min_size(header.min, vec2(back_width, header.height()));
@@ -635,6 +652,9 @@ pub fn show(ui: &mut Ui, app: &mut App, offset: egui::Vec2) {
         return;
     }
     let section = app.settings_ui.section;
+    if section != Section::Agents || app.settings_ui.dialog.is_some() {
+        app.settings_ui.agent_drag = None;
+    }
     if section != Section::Hosts {
         app.settings_ui.open_when_connected = None;
     } else if let Some(id) = app.settings_ui.open_when_connected
@@ -646,6 +666,9 @@ pub fn show(ui: &mut Ui, app: &mut App, offset: egui::Vec2) {
         return;
     }
     let opacity = motion::content_opacity(ui, "settings-section", section);
+    if width > 0. || section == previous {
+        reset::button(&content, header, app, section, width == 0.);
+    }
     if width > 0. {
         content.multiply_opacity(opacity);
         content.painter().text(
@@ -707,15 +730,34 @@ pub fn show(ui: &mut Ui, app: &mut App, offset: egui::Vec2) {
                 Section::General => pages::general(ui, &mut app.state.settings),
                 Section::Account => app.settings_ui.sync.show(ui, &mut app.state.settings),
                 Section::Appearance => pages::appearance(ui, &mut app.state.settings),
-                Section::Agents => pages::agents(ui, app),
+                Section::Agents => agents::show(ui, app),
                 Section::Terminal => pages::terminal(ui, &mut app.state.settings),
-                Section::Shortcuts => keys::show(ui, &mut app.state.settings, &mut app.settings_ui),
+                Section::Shortcuts => {
+                    let project = app.state.current_project();
+                    let host = app
+                        .state
+                        .projects()
+                        .find(|p| Some(p.id) == project)
+                        .map_or(0, |p| p.host);
+                    let choices = app.state.settings.chat_choices(app.agents(host), host == 0);
+                    keys::show(
+                        ui,
+                        &mut app.state.settings,
+                        &mut app.settings_ui,
+                        &choices,
+                        host == 0,
+                    );
+                }
                 Section::Hosts => hosts::show(ui, app),
                 Section::Mobile => mobile::show(ui, app),
+                Section::About => about::show(ui, app),
             }
             ui.add_space(2. * sp::SETTINGS_GAP);
         });
     });
+    if let Some(message) = app.settings_ui.key_error.take() {
+        app.notice(message);
+    }
     if section == Section::Shortcuts && !lock && app.settings_ui.recording.is_none() {
         app.settings_ui.shortcut_scroll = output.state.offset.y;
     }
@@ -724,7 +766,9 @@ pub fn show(ui: &mut Ui, app: &mut App, offset: egui::Vec2) {
             Dialog::Host(form) => hosts::edit(&ctx, app, form),
             Dialog::ImportHosts(selection) => hosts::import_dialog(&ctx, app, selection),
             Dialog::Remove(id) => hosts::remove(&ctx, app, *id),
-            Dialog::Reset | Dialog::Replace(_) => keys::confirm(&ctx, app, &dialog),
+            Dialog::Licenses(reader) => reader.show(&ctx, &app.state.settings),
+            Dialog::Reset(section) => reset::confirm(&ctx, app, *section),
+            Dialog::Replace(change) => keys::confirm(&ctx, app, change),
             Dialog::Mobile(d) => mobile::dialog(&ctx, app, d),
         };
         if !done && app.settings_ui.dialog.is_none() {

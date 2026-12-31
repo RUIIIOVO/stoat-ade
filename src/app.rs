@@ -45,6 +45,7 @@ pub struct App {
     backend: Backend,
     connected: HashSet<u64>,
     available: HashMap<u64, AgentProbe>,
+    refreshing_agents: HashSet<u64>,
     attaching: HashSet<u64>,
     attached: HashSet<u64>,
     retry: HashMap<u64, Instant>,
@@ -85,7 +86,7 @@ impl App {
             configuring: HashSet::new(),
             preserving: HashMap::new(),
             focus,
-            settings_open: false,
+            settings_open: std::env::args_os().skip(1).any(|arg| arg == "--settings"),
             settings_ui,
             phone: crate::phone::Phone::new(ctx.clone()),
             workspace_ui: WorkspaceUi::default(),
@@ -93,6 +94,7 @@ impl App {
             backend: Backend::start(ctx.clone()),
             connected: HashSet::new(),
             available: HashMap::new(),
+            refreshing_agents: HashSet::new(),
             attaching: HashSet::new(),
             attached: HashSet::new(),
             sizes: HashMap::new(),
@@ -398,7 +400,7 @@ impl App {
         let project = self.state.add_project(host, path);
         if let Some(id) = selector.filter(|id| self.state.selectors.contains_key(id)) {
             if self.state.project_of(id) != Some(project) {
-                self.state.move_entry(id, project, None);
+                self.move_entry(id, project, None);
             }
             self.activate(id);
         } else {
@@ -421,10 +423,15 @@ impl App {
             self.workspace_ui.create_for_chat(0, preferred);
             return;
         };
-        if !self.state.projects().any(|s| s.id == project) {
+        let Some(host) = self
+            .state
+            .projects()
+            .find(|s| s.id == project)
+            .map(|s| s.host)
+        else {
             return;
-        }
-        let kind = preferred.unwrap_or(Kind::Codex);
+        };
+        let kind = preferred.unwrap_or_else(|| self.default_kind(host));
         let id = self.state.new_selector(project, kind, split);
         self.activate(id);
     }
@@ -432,8 +439,16 @@ impl App {
         if self.launching.contains(&id) {
             return;
         }
+        let previous_host = self
+            .state
+            .locate(id)
+            .map(|(index, _)| self.state.spaces[index].host);
         if self.state.move_entry(id, project, anchor) {
             if let Some(s) = self.state.spaces.iter().find(|s| s.id == project) {
+                if previous_host != Some(s.host) && self.state.selectors.contains_key(&id) {
+                    let preferred = self.default_kind(s.host);
+                    self.state.selectors.insert(id, preferred);
+                }
                 self.workspace_ui.reveal_project(s.host, project);
             }
             self.workspace_ui.reveal_active();
@@ -445,7 +460,7 @@ impl App {
             self.new_chat(Some(project), None, Some((id, axis, false)));
         }
     }
-    pub fn start_session(&mut self, id: u64, kind: Kind) {
+    pub fn start_session(&mut self, id: u64, kind: Kind, shell: Option<String>) {
         let Some((index, _)) = self.state.locate(id) else {
             return;
         };
@@ -467,18 +482,13 @@ impl App {
             return;
         }
         let path = space.path.clone();
-        if kind != Kind::Terminal
-            && let Some(h) = self.state.settings.hosts.iter_mut().find(|h| h.id == host)
-            && h.agent.is_none()
-        {
-            h.agent = Some(kind);
-        }
         self.backend.request(Request::Launch(Launch {
             host,
             target: machine(host),
             path,
             kind,
             selector: id,
+            shell,
             cli: self.state.settings.start_terminal,
         }));
     }
@@ -486,15 +496,14 @@ impl App {
     fn open(&mut self, host: u64, path: String, kind: Kind) {
         let project = self.state.add_project(host, path);
         self.new_chat(Some(project), Some(kind), None);
-        self.start_session(self.state.active.unwrap(), kind);
+        self.start_session(self.state.active.unwrap(), kind, None);
     }
     pub fn default_kind(&self, host: u64) -> Kind {
-        let agents = self.agents(host);
-        self.host(host)
-            .and_then(|h| h.agent)
-            .filter(|k| agents.contains(k))
-            .or_else(|| agents.first().copied())
-            .unwrap_or(Kind::Terminal)
+        let detected = self
+            .available
+            .get(&host)
+            .and_then(|result| result.as_deref().ok());
+        self.state.settings.preferred_agent(detected)
     }
     pub fn write(&mut self, id: u64, bytes: Vec<u8>) {
         if self.attached.contains(&id) {
@@ -639,7 +648,7 @@ impl App {
             "toggle" => {
                 self.workspace_ui.toggle_rail(&mut self.state.collapsed);
             }
-            "new" | "codex" | "claude" | "pi" | "terminal" => self.new_chat(
+            action if action == "new" || Kind::parse(action).is_some() => self.new_chat(
                 self.workspace_ui.tree_project(&self.state),
                 Kind::parse(name),
                 None,

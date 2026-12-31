@@ -7,7 +7,7 @@ use egui::{
     Align2, Color32, FontId, Frame, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui,
     WidgetInfo, WidgetType, vec2,
 };
-pub(crate) use menu::{ChoiceList, MENU_PADDING_Y, agent_selector, choose, menu_frame, popup};
+pub(crate) use menu::{ChoiceList, MENU_PADDING_Y, choose, menu_frame, popup};
 pub(crate) use number::{cancel_number_edit, integer, integer_field, stepper};
 use std::hash::Hash;
 
@@ -64,6 +64,17 @@ fn clickable(ui: &Ui, rect: Rect, id: impl Hash) -> Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// The visual transition never delays a change to the button's hit target.
+pub(crate) fn icon_opacity(ui: &Ui, id: egui::Id, target: f32) -> f32 {
+    let seconds = if crate::visual::motion::enabled(ui) {
+        0.145
+    } else {
+        0.
+    };
+    ui.ctx()
+        .animate_value_with_time(id.with("icon-opacity"), target, seconds)
+}
+
 pub(crate) fn icon_button(
     ui: &Ui,
     rect: Rect,
@@ -78,11 +89,9 @@ pub(crate) fn icon_button(
     } else {
         ui.interact(rect, ui.make_persistent_id(id), Sense::hover())
     };
-    let hover = if enabled {
-        crate::visual::hover(&resp)
-    } else {
-        0.
-    };
+    let hot = enabled && resp.enabled() && (resp.hovered() || resp.has_focus());
+    let hover = icon_opacity(ui, resp.id.with("hover"), if hot { 1. } else { 0. });
+    let opacity = icon_opacity(ui, resp.id, if enabled { 1. } else { 0.3 });
     if !matches!(glyph, "more-horizontal" | "minus" | "plus") && hover > 0. {
         ui.painter().circle_filled(
             rect.center(),
@@ -90,31 +99,8 @@ pub(crate) fn icon_button(
             p.ink.gamma_multiply(0.09 * hover),
         );
     }
-    crate::visual::row_action(
-        ui.painter(),
-        rect.center(),
-        glyph,
-        hover,
-        if enabled { 1. } else { 0.3 },
-        &p,
-    );
+    crate::visual::row_action(ui.painter(), rect.center(), glyph, hover, opacity, &p);
     resp.on_hover_text(label)
-}
-
-/// Align the field and its trailing reset action across preference pages.
-pub(crate) fn resettable_field(row: Rect, width: f32) -> Rect {
-    right_box(row, width).translate(vec2(-sp::HIT - sp::CONTROL_GAP, 0.))
-}
-
-pub(crate) fn reset_button(ui: &Ui, row: Rect, id: &str, hint: &str, enabled: bool) -> Response {
-    icon_button(
-        ui,
-        right_box(row, sp::HIT),
-        ("reset", id),
-        "rotate-ccw",
-        hint,
-        enabled,
-    )
 }
 
 pub(crate) fn group(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {

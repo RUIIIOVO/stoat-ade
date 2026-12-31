@@ -25,6 +25,9 @@ impl Kind {
         }
     }
     pub fn icon(self) -> &'static str {
+        self.id()
+    }
+    pub fn id(self) -> &'static str {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",

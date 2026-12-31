@@ -73,6 +73,7 @@ pub struct Launch {
     pub path: String,
     pub kind: Kind,
     pub selector: u64,
+    pub shell: Option<String>,
     pub cli: bool,
 }
 pub enum Request {
@@ -538,9 +539,15 @@ fn control(rx: Receiver<Request>, input: Sender<Input>, sink: Sink, wake: Wake) 
                     sink.emit(Event::InvalidPath(spec.selector, spec.path));
                     continue;
                 }
-                let agent = (spec.kind != Kind::Terminal).then(|| spec.kind.icon());
+                let agent = (spec.kind != Kind::Terminal).then(|| spec.kind.id());
                 let cwd = (!spec.path.is_empty() && spec.path != "~").then_some(spec.path.as_str());
-                match client.run(spec.target.as_deref(), cwd, agent, 96, 28) {
+                let result = match spec.shell.as_deref() {
+                    Some(shell) if spec.host == 0 && agent.is_none() => {
+                        client.run_local_shell(&spec.path, shell, (96, 28))
+                    }
+                    _ => client.run(spec.target.as_deref(), cwd, agent, 96, 28),
+                };
+                match result {
                     Ok(t) => sink.emit(Event::Created(spec, Box::new(t))),
                     Err(e) => sink.emit(Event::LaunchFailed(spec.selector, e)),
                 }

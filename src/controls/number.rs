@@ -72,7 +72,7 @@ pub(crate) fn stepper(
     zh: bool,
 ) {
     let (min, max) = (*sizes.start(), *sizes.end());
-    let rect = resettable_field(row, sp::SETTINGS_FIELD);
+    let rect = right_box(row, sp::SETTINGS_FIELD);
     field(ui, rect, 0.);
     let key = ui.make_persistent_id((id, "number"));
     let editing = ui.memory(|m| m.had_focus_last_frame(key));
@@ -127,19 +127,10 @@ pub(crate) fn stepper(
         if focused {
             field_outline(ui, rect, &response, palette(ui.ctx()).line);
         }
-        response.on_hover_text(&hint);
+        response.clone().on_hover_text(&hint);
     }
 
-    let reset = if zh {
-        format!("重置为 {default}")
-    } else {
-        format!("Reset to {default}")
-    };
-    if reset_button(ui, row, id, &reset, *value != default).clicked() {
-        *value = default;
-        ui.data_mut(|d| d.remove::<String>(key));
-        ui.ctx().request_repaint();
-    }
+    let mut control = response;
     for (area, glyph, label, new_value) in [
         (
             left_box(rect, sp::HIT),
@@ -154,10 +145,32 @@ pub(crate) fn stepper(
             (*value + 1.).min(f32::from(max)),
         ),
     ] {
-        if icon_button(ui, area, (id, glyph), glyph, label, new_value != *value).clicked() {
+        let action = icon_button(ui, area, (id, glyph), glyph, label, new_value != *value);
+        let clicked = action.clicked();
+        control |= action;
+        if clicked {
             *value = new_value;
             ui.data_mut(|d| d.remove::<String>(key));
             ui.ctx().request_repaint();
         }
     }
+    let hint = if zh {
+        format!("恢复为 {default}")
+    } else {
+        format!("Restore to {default}")
+    };
+    egui::Popup::context_menu(&control)
+        .frame(menu_frame(ui.style(), palette(ui.ctx()).panel))
+        .show(|ui| {
+            if ui
+                .add_enabled(*value != default || editing, egui::Button::new(hint))
+                .clicked()
+            {
+                *value = default;
+                ui.data_mut(|d| d.remove::<String>(key));
+                ui.memory_mut(|m| m.surrender_focus(key));
+                ui.close();
+                ui.ctx().request_repaint();
+            }
+        });
 }

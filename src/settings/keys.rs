@@ -1,7 +1,10 @@
-use super::{Dialog, Settings, SettingsUi, controls::*};
+use super::{Dialog, Settings, SettingsUi, agents::Launch, controls::*};
 use crate::dialog::{self, Button, Size};
 use crate::spacing as sp;
-use crate::{app::App, visual::palette};
+use crate::{
+    app::App,
+    visual::{self, palette},
+};
 use egui::{Align2, Context, Event, Key, Modifiers, Rect, Ui, vec2};
 use serde::{Deserialize, Serialize};
 
@@ -10,8 +13,8 @@ const ALT: u8 = 2;
 const SHIFT: u8 = 4;
 const CMD: u8 = if cfg!(target_os = "macos") { 8 } else { CTRL };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Chord {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct Chord {
     modifiers: u8,
     #[serde(with = "key_name")]
     key: Key,
@@ -31,7 +34,11 @@ mod key_name {
 }
 
 impl Chord {
-    fn from_event(key: Key, m: Modifiers) -> Self {
+    pub(super) fn plain(key: Key) -> Self {
+        Self { key, modifiers: 0 }
+    }
+
+    pub(crate) fn from_event(key: Key, m: Modifiers) -> Self {
         let mut modifiers = 0;
         if m.ctrl {
             modifiers |= CTRL;
@@ -47,7 +54,7 @@ impl Chord {
         }
         Self { modifiers, key }
     }
-    fn label(self) -> String {
+    pub(crate) fn label(self) -> String {
         let mut label = String::new();
         for (flag, mac, other) in [
             (CTRL, "⌃", "Ctrl+"),
@@ -77,7 +84,8 @@ impl Chord {
     }
 }
 
-struct Action {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Action {
     id: &'static str,
     zh: &'static str,
     en: &'static str,
@@ -397,6 +405,80 @@ pub(super) struct Change {
     key: Chord,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Target {
+    Global(&'static Action),
+    Local(Launch),
+}
+
+fn conflict(s: &Settings, key: Chord, owner: &str) -> String {
+    let key = key.label();
+    if s.zh() {
+        format!("{key} 已用于“{owner}”，请换一个快捷键。")
+    } else {
+        format!("{key} is assigned to “{owner}”. Choose another shortcut.")
+    }
+}
+
+impl Target {
+    fn label(self, s: &Settings) -> &'static str {
+        match self {
+            Self::Global(a) => s.t(a.zh, a.en),
+            Self::Local(t) => t.label(s),
+        }
+    }
+
+    fn assign(self, s: &mut Settings, editor: &mut SettingsUi, value: Option<Chord>) {
+        if let Some(key) = value
+            && let Some(owner) = s.launch_owner(key)
+            && self != Self::Local(owner)
+        {
+            editor.key_error = Some(conflict(s, key, owner.label(s)));
+            return;
+        }
+        match self {
+            Self::Global(action) => change(s, editor, action, value),
+            Self::Local(action) => {
+                if let Some(key) = value {
+                    let single = key.modifiers == 0
+                        && ((Key::A..=Key::Z).contains(&key.key)
+                            || (Key::Num0..=Key::Num9).contains(&key.key));
+                    let reserved = matches!(
+                        key.key,
+                        Key::Escape
+                            | Key::Enter
+                            | Key::Tab
+                            | Key::ArrowUp
+                            | Key::ArrowDown
+                            | Key::Plus
+                            | Key::Equals
+                            | Key::Delete
+                            | Key::Backspace
+                    ) || (cfg!(windows)
+                        && key.modifiers == SHIFT
+                        && matches!(key.key, Key::P | Key::Num0));
+                    if reserved || (!single && !key.valid()) {
+                        editor.key_error = Some(
+                            s.t(
+                                "此按键不可用，请按数字、字母或组合键。",
+                                "Use a different digit, letter or key combination.",
+                            )
+                            .into(),
+                        );
+                        return;
+                    }
+                    if let Some(global) = s.lookup(key) {
+                        editor.key_error = Some(conflict(s, key, s.t(global.zh, global.en)));
+                        return;
+                    }
+                }
+                action.assign(s, value);
+                editor.recording = None;
+            }
+        }
+    }
+}
+
 fn change(s: &mut Settings, editor: &mut SettingsUi, action: &'static Action, key: Option<Chord>) {
     editor.recording = None;
     if let Some(key) = key
@@ -413,13 +495,163 @@ fn change(s: &mut Settings, editor: &mut SettingsUi, action: &'static Action, ke
     s.set_binding(action, key);
 }
 
+#[derive(Clone, Copy, Hash)]
+enum Edit {
+    Restore,
+    Clear,
+    Cancel,
+}
+
+impl Edit {
+    fn options(s: &Settings, target: Target) -> &'static [Self] {
+        let action = match target {
+            Target::Global(action) => action,
+            Target::Local(local) => {
+                return match (local.modified(s), local.fixed(s)) {
+                    (true, Some(_)) => &[Self::Restore, Self::Clear],
+                    (true, None) => &[Self::Restore],
+                    (false, _) => &[Self::Clear],
+                };
+            }
+        };
+        // Clearing a shortcut with no default is already a full reset.
+        match (action.default, s.binding(action)) {
+            (Some(default), Some(current)) if current != default => &[Self::Restore, Self::Clear],
+            (Some(_), None) => &[Self::Restore],
+            (_, Some(_)) => &[Self::Clear],
+            (None, None) => &[Self::Cancel],
+        }
+    }
+
+    fn id(self, action: Target) -> egui::Id {
+        egui::Id::new(("shortcut-edit", action, self))
+    }
+
+    fn apply(self, s: &mut Settings, editor: &mut SettingsUi, target: Target) {
+        match self {
+            Self::Restore => match target {
+                Target::Global(action) => target.assign(s, editor, action.default),
+                Target::Local(Launch::Project) => {
+                    target.assign(s, editor, Some(Chord::plain(Key::F)))
+                }
+                Target::Local(local) => {
+                    local.restore(s);
+                    editor.recording = None;
+                }
+            },
+            Self::Clear => target.assign(s, editor, None),
+            Self::Cancel => editor.recording = None,
+        }
+    }
+}
+
+fn edit_menu(key: &egui::Response, s: &mut Settings, editor: &mut SettingsUi, action: Target) {
+    let p = palette(&key.ctx);
+    let mut open = true;
+    let mut selected = None;
+    let options = Edit::options(s, action);
+    // Non-macOS key names such as Ctrl+Shift+Space need more room.
+    let width = if cfg!(target_os = "macos") {
+        sp::SESSION_MENU_WIDTH
+    } else {
+        sp::SESSION_MENU_WIDTH + 64.
+    };
+    egui::Popup::from_response(key)
+        .open_bool(&mut open)
+        .align(egui::RectAlign::BOTTOM_END)
+        .align_alternatives(&[egui::RectAlign::TOP_END])
+        .gap(sp::MENU_GAP)
+        .width(width)
+        .frame(menu_frame(&key.ctx.style(), p.panel))
+        .show(|ui| {
+            ui.set_width(width - 2. * sp::MENU_INSET);
+            ui.spacing_mut().item_spacing.y = 0.;
+            for &option in options {
+                let (glyph, title, hint) = match option {
+                    Edit::Restore => (
+                        "rotate-ccw",
+                        s.t("恢复默认", "Restore default"),
+                        match action {
+                            Target::Global(a) => a.default.map(Chord::label).unwrap_or_default(),
+                            Target::Local(local) => local.default_label(s).to_owned(),
+                        },
+                    ),
+                    Edit::Clear => (
+                        "x",
+                        s.t("清除快捷键", "Clear shortcut"),
+                        if cfg!(target_os = "macos") {
+                            "⌫"
+                        } else {
+                            "Del"
+                        }
+                        .to_owned(),
+                    ),
+                    Edit::Cancel => ("x", s.t("取消录制", "Cancel recording"), "Esc".to_owned()),
+                };
+                let row = row_rect(ui, sp::MENU_ROW);
+                let response = ui
+                    .interact(row, option.id(action), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title)
+                });
+                let hover = visual::hover(&response);
+                ui.painter().rect_filled(
+                    visual::list_highlight(row),
+                    sp::CHOICE_RADIUS,
+                    p.surface.gamma_multiply(hover),
+                );
+                let content = row.shrink2(vec2(sp::OPTION_INSET, 0.));
+                visual::icon(
+                    ui.painter(),
+                    content.left_center() + vec2(sp::SESSION_MENU_ICON / 2., 0.),
+                    glyph,
+                    sp::SESSION_MENU_ICON,
+                    p.muted,
+                );
+                text(
+                    ui,
+                    content.left_center() + vec2(sp::SESSION_MENU_ICON + sp::ITEM_GAP, 0.),
+                    Align2::LEFT_CENTER,
+                    title,
+                    14.,
+                    p.ink,
+                );
+                text(
+                    ui,
+                    content.right_center(),
+                    Align2::RIGHT_CENTER,
+                    &hint,
+                    13.,
+                    p.muted,
+                );
+                if response.clicked() {
+                    selected = Some(option);
+                }
+            }
+        });
+    if let Some(option) = selected {
+        option.apply(s, editor, action);
+    } else if !open {
+        editor.recording = None;
+    }
+    if editor.recording.is_none() {
+        key.ctx.request_repaint();
+    }
+}
+
 pub(super) fn capture(app: &mut App, ctx: &Context) {
-    let Some(action) = ACTIONS
-        .iter()
-        .find(|a| Some(a.id) == app.settings_ui.recording)
-    else {
+    let Some(action) = app.settings_ui.recording else {
         return;
     };
+    if ctx.input(|i| {
+        i.events
+            .iter()
+            .any(|event| matches!(event, Event::WindowFocused(false)))
+    }) {
+        app.settings_ui.recording = None;
+        return;
+    }
     let mut clipboard = false;
     let input = ctx.input_mut(|i| {
         let mut chord = None;
@@ -448,21 +680,48 @@ pub(super) fn capture(app: &mut App, ctx: &Context) {
             "请避开复制、剪切和粘贴快捷键。",
             "Choose a shortcut other than copy, cut or paste.",
         ));
+        return;
     }
     let Some(chord) = input else {
         return;
     };
+    // Leave modified arrows and Tab combinations available for recording.
+    ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    let options = Edit::options(&app.state.settings, action);
+    let focused = ctx.memory(|m| {
+        options
+            .iter()
+            .position(|option| m.has_focus(option.id(action)))
+    });
+    let backward = chord.key == Key::ArrowUp || chord.modifiers == SHIFT;
+    if (chord.modifiers == 0 && matches!(chord.key, Key::ArrowDown | Key::ArrowUp | Key::Tab))
+        || (chord.modifiers == SHIFT && chord.key == Key::Tab)
+    {
+        let count = options.len();
+        let next = if backward {
+            (focused.unwrap_or(0) + count - 1) % count
+        } else {
+            focused.map_or(0, |i| (i + 1) % count)
+        };
+        ctx.memory_mut(|m| m.request_focus(options[next].id(action)));
+        ctx.request_repaint();
+        return;
+    }
+    if chord.modifiers == 0
+        && matches!(chord.key, Key::Enter | Key::Space)
+        && let Some(i) = focused
+    {
+        options[i].apply(&mut app.state.settings, &mut app.settings_ui, action);
+        return;
+    }
     match chord.key {
         Key::Escape => app.settings_ui.recording = None,
         Key::Delete | Key::Backspace => {
-            change(&mut app.state.settings, &mut app.settings_ui, action, None)
+            action.assign(&mut app.state.settings, &mut app.settings_ui, None)
         }
-        _ if chord.valid() => change(
-            &mut app.state.settings,
-            &mut app.settings_ui,
-            action,
-            Some(chord),
-        ),
+        _ if chord.valid() || matches!(action, Target::Local(_)) => {
+            action.assign(&mut app.state.settings, &mut app.settings_ui, Some(chord))
+        }
         _ => app.notice(
             app.state
                 .settings
@@ -491,6 +750,7 @@ fn normalise(value: &str) -> String {
 #[derive(Clone, Copy, PartialEq)]
 enum Group {
     Create,
+    Launcher,
     Navigation,
     Panes,
     View,
@@ -512,34 +772,23 @@ impl Action {
     }
 }
 
-pub(super) fn show(ui: &mut Ui, s: &mut Settings, editor: &mut SettingsUi) {
+pub(super) fn show(
+    ui: &mut Ui,
+    s: &mut Settings,
+    editor: &mut SettingsUi,
+    choices: &[(super::Program, Option<Chord>)],
+    local: bool,
+) {
     let p = palette(ui.ctx());
 
     let toolbar = row_rect(ui, sp::FORM_HEIGHT);
-    let clear = Rect::from_min_size(
-        toolbar.right_top() - vec2(108., 0.),
-        vec2(108., sp::FORM_HEIGHT),
-    );
-    let bar = Rect::from_min_max(
-        toolbar.min,
-        egui::pos2(clear.left() - sp::ITEM_GAP, toolbar.bottom()),
-    );
     let query = search_field(
         ui,
-        bar,
+        toolbar,
         &mut editor.query,
         s.t("搜索操作或按键", "Find action or key"),
     );
     if query.has_focus() {
-        editor.recording = None;
-    }
-    let reset = s.t("全部重置", "Reset all");
-    let enabled = s.bindings.keys().any(|id| !retired(id));
-    let response = ui
-        .add_enabled_ui(enabled, |ui| button(ui, clear, "reset-all", reset, false))
-        .inner;
-    if response.clicked() {
-        editor.dialog = Some(Dialog::Reset);
         editor.recording = None;
     }
     let filter = normalise(editor.query.trim());
@@ -548,19 +797,10 @@ pub(super) fn show(ui: &mut Ui, s: &mut Settings, editor: &mut SettingsUi) {
     } else {
         sp::ITEM_GAP
     });
-    let launch_hint = super::CHAT_CHOICES
-        .map(|(kind, key)| {
-            let name = if kind == crate::app::Kind::Terminal {
-                s.t("终端", "Terminal")
-            } else {
-                kind.name()
-            };
-            format!("{} {name}", key.name())
-        })
-        .join(" · ");
     let mut found = false;
     for (category, title) in [
         (Group::Create, s.t("新建与打开", "Create and open")),
+        (Group::Launcher, s.t("新对话选择页", "New chat picker")),
         (
             Group::Navigation,
             s.t("搜索与导航", "Search and navigation"),
@@ -568,45 +808,104 @@ pub(super) fn show(ui: &mut Ui, s: &mut Settings, editor: &mut SettingsUi) {
         (Group::Panes, s.t("窗格与分屏", "Panes and splits")),
         (Group::View, s.t("视图与设置", "View and settings")),
     ] {
-        let matches: Vec<_> = ACTIONS
-            .iter()
-            .filter(|action| action.group() == category)
-            // Keep old custom bindings editable. Optional unbound actions
-            // remain discoverable by search without crowding the default list.
-            .filter(|a| {
-                a.default.is_some()
-                    || s.binding(a).is_some()
-                    || (!filter.is_empty() && crate::app::Kind::parse(a.id).is_none())
-            })
-            .filter_map(|action| {
+        let mut matches = Vec::new();
+        if category == Group::Launcher {
+            for local_action in s.launcher.targets() {
+                let action = Target::Local(local_action);
+                let mut hint = "";
+                let current = match local_action {
+                    Launch::Project => s.project_key(),
+                    Launch::Program(program) => {
+                        let choice = choices.iter().find(|(p, _)| *p == program);
+                        if choice.is_none() {
+                            hint = s.t("当前项目未显示", "Hidden for this project");
+                        } else if cfg!(windows)
+                            && local
+                            && let Some(admin) = program.admin_key()
+                        {
+                            hint = if admin == Key::P {
+                                s.t("管理员 · Shift+P", "Admin · Shift+P")
+                            } else {
+                                s.t("管理员 · Shift+0", "Admin · Shift+0")
+                            };
+                        }
+                        choice
+                            .and_then(|(_, key)| *key)
+                            .or_else(|| local_action.fixed(s))
+                    }
+                };
+                let binding = current.map(Chord::label).unwrap_or_else(|| {
+                    if local_action.modified(s) {
+                        String::new()
+                    } else {
+                        s.t("自动分配", "Automatic").to_owned()
+                    }
+                });
+                if filter.is_empty()
+                    || normalise(&format!(
+                        "{} {} {} {}",
+                        title,
+                        action.label(s),
+                        hint,
+                        binding
+                    ))
+                    .contains(&filter)
+                {
+                    matches.push((action, binding, hint));
+                }
+            }
+        } else {
+            for action in ACTIONS.iter().filter(|a| a.group() == category) {
+                if action.default.is_none()
+                    && s.binding(action).is_none()
+                    && (filter.is_empty() || crate::app::Kind::parse(action.id).is_some())
+                {
+                    continue;
+                }
                 let binding = s.key(action.id);
-                (filter.is_empty()
-                    || (action.id == "new" && normalise(&launch_hint).contains(&filter))
+                if filter.is_empty()
                     || normalise(&format!(
                         "{} {} {} {}",
                         title, action.zh, action.en, binding
                     ))
-                    .contains(&filter))
-                .then_some((action, binding))
-            })
-            .collect();
+                    .contains(&filter)
+                {
+                    matches.push((Target::Global(action), binding, ""));
+                }
+            }
+        }
         if matches.is_empty() {
             continue;
         }
         found = true;
-        if filter.is_empty() {
+        if filter.is_empty() || category == Group::Launcher {
             let header = row_rect(ui, 20.);
             heading(ui, header, title, 13.);
+            if category == Group::Launcher {
+                if std::mem::take(&mut editor.reveal_launch_keys) {
+                    ui.scroll_to_rect_animation(
+                        header.expand2(vec2(0., sp::ITEM_GAP)),
+                        Some(egui::Align::Min),
+                        egui::style::ScrollAnimation::none(),
+                    );
+                }
+                ui.add_space(sp::DETAIL_GAP);
+                let hint = s.t(
+                    "仅在选择页生效。数字按显示顺序分配，手动设置的快捷键保持不变。",
+                    "Only active in the picker. Numbers follow the display order. Custom shortcuts stay fixed.",
+                );
+                dialog::detail(ui, hint);
+            }
             ui.add_space(sp::CONTROL_GAP);
         }
         card(ui, |ui| {
-            for (index, (action, binding)) in matches.into_iter().enumerate() {
-                let label = s.t(action.zh, action.en);
+            for (index, (action, binding, hint)) in matches.into_iter().enumerate() {
+                let label = action.label(s);
                 let rect = row_rect(ui, sp::SETTINGS_ROW);
                 if index != 0 {
                     rule(ui, rect, 0.);
                 }
-                let recording = editor.recording == Some(action.id);
+                let recording = editor.recording == Some(action);
                 let display = if recording {
                     s.t("请按快捷键", "Press keys")
                 } else if binding.is_empty() {
@@ -620,19 +919,32 @@ pub(super) fn show(ui: &mut Ui, s: &mut Settings, editor: &mut SettingsUi) {
                     .size()
                     .x
                     + 24.;
-                let key_box = resettable_field(rect, sp::ceil_to_grid(w).max(48.));
+                let key_box = right_box(rect, sp::ceil_to_grid(w).max(48.));
                 title_detail(
                     ui,
-                    Rect::from_min_max(rect.min, egui::pos2(key_box.left() - 12., rect.bottom())),
+                    Rect::from_min_max(
+                        rect.min,
+                        egui::pos2(key_box.left() - sp::ITEM_GAP, rect.bottom()),
+                    ),
                     label,
-                    if action.id == "new" { &launch_hint } else { "" },
+                    hint,
                 );
-                let key = hit(ui, key_box, ("key", action.id), label);
-                if key.clicked() {
+                let key = hit(ui, key_box, ("key", action), label);
+                if key.clicked() || key.secondary_clicked() {
                     query.surrender_focus();
-                    editor.recording = if recording { None } else { Some(action.id) };
+                    editor.recording = if recording { None } else { Some(action) };
+                    ui.ctx().request_repaint();
                 }
-                field(ui, key_box, crate::visual::hover(&key));
+                let active = editor.recording == Some(action);
+                field(ui, key_box, visual::hover(&key));
+                if active {
+                    ui.painter().rect_stroke(
+                        key_box,
+                        sp::RADIUS,
+                        (1., p.focus),
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 text(
                     ui,
                     key_box.center(),
@@ -641,17 +953,8 @@ pub(super) fn show(ui: &mut Ui, s: &mut Settings, editor: &mut SettingsUi) {
                     14.,
                     if recording { p.accent } else { p.ink },
                 );
-                let reset = s.t("重置", "Reset");
-                if reset_button(
-                    ui,
-                    rect,
-                    action.id,
-                    reset,
-                    s.binding(action) != action.default,
-                )
-                .clicked()
-                {
-                    change(s, editor, action, action.default);
+                if active {
+                    edit_menu(&key, s, editor, action);
                 }
             }
         });
@@ -669,92 +972,73 @@ pub(super) fn show(ui: &mut Ui, s: &mut Settings, editor: &mut SettingsUi) {
     }
 }
 
-pub(super) fn confirm(ctx: &Context, app: &mut App, dialog: &Dialog) -> bool {
+pub(super) fn modified(s: &Settings) -> impl Iterator<Item = &'static str> + '_ {
+    ACTIONS
+        .iter()
+        .filter(|a| s.binding(a) != a.default)
+        .map(|a| a.id)
+}
+
+pub(super) fn reset(s: &mut Settings) {
+    s.bindings.retain(|id, _| retired(id));
+    s.launcher.pinned.clear();
+}
+
+pub(super) fn confirm(ctx: &Context, app: &mut App, change: &Change) -> bool {
     let s = &mut app.state.settings;
-    let (title, ok) = if matches!(dialog, Dialog::Reset) {
-        (
-            s.t("重置全部快捷键？", "Reset all shortcuts?"),
-            Button::danger(s.t("全部重置", "Reset all")).icon("rotate-ccw"),
-        )
-    } else {
-        (
-            s.t("替换快捷键？", "Replace shortcut?"),
-            Button::primary(s.t("替换", "Replace")),
-        )
-    };
+    let Change {
+        previous,
+        action,
+        key,
+    } = change;
     let choice = dialog::confirm(
         ctx,
         "confirm-binding",
         Size::Compact,
-        title,
+        s.t("替换快捷键？", "Replace shortcut?"),
         s.t("取消", "Cancel"),
-        ok,
+        Button::primary(s.t("替换", "Replace")),
         |ui| {
             let p = palette(ctx);
-            if let Dialog::Replace(Change {
-                previous,
-                action,
-                key,
-            }) = dialog
-            {
-                let label = key.label();
-                let key_row = row_rect(ui, sp::DIALOG_ACTION);
-                let w = sp::ceil_to_grid(
-                    ui.painter()
-                        .layout_no_wrap(label.clone(), egui::FontId::proportional(14.), p.ink)
-                        .size()
-                        .x,
-                ) + sp::BLOCK_GAP;
-                let keycap = Rect::from_min_size(key_row.min, vec2(w, key_row.height()));
-                ui.painter().rect(
-                    keycap,
-                    sp::RADIUS,
-                    p.soft,
-                    (1., p.outline),
-                    egui::StrokeKind::Inside,
-                );
-                text(
-                    ui,
-                    keycap.center(),
-                    Align2::CENTER_CENTER,
-                    &label,
-                    14.,
-                    p.ink,
-                );
-                ui.add_space(sp::CONTROL_GAP);
-                let msg = if s.zh() {
-                    format!("快捷键将从“{}”改为“{}”。", previous.zh, action.zh)
-                } else {
-                    format!(
-                        "Reassign this shortcut from “{}” to “{}”.",
-                        previous.en, action.en
-                    )
-                };
-                dialog::paragraph(ui, &msg, p.ink);
+            let label = key.label();
+            let key_row = row_rect(ui, sp::DIALOG_ACTION);
+            let w = sp::ceil_to_grid(
+                ui.painter()
+                    .layout_no_wrap(label.clone(), egui::FontId::proportional(14.), p.ink)
+                    .size()
+                    .x,
+            ) + sp::BLOCK_GAP;
+            let keycap = Rect::from_min_size(key_row.min, vec2(w, key_row.height()));
+            ui.painter().rect(
+                keycap,
+                sp::RADIUS,
+                p.soft,
+                (1., p.outline),
+                egui::StrokeKind::Inside,
+            );
+            text(
+                ui,
+                keycap.center(),
+                Align2::CENTER_CENTER,
+                &label,
+                14.,
+                p.ink,
+            );
+            ui.add_space(sp::CONTROL_GAP);
+            let msg = if s.zh() {
+                format!("快捷键将从“{}”改为“{}”。", previous.zh, action.zh)
             } else {
-                dialog::paragraph(
-                    ui,
-                    s.t(
-                        "将清除自定义快捷键，恢复默认设置。",
-                        "All custom shortcuts will be replaced with their defaults.",
-                    ),
-                    p.ink,
-                );
-            }
+                format!(
+                    "Reassign this shortcut from “{}” to “{}”.",
+                    previous.en, action.en
+                )
+            };
+            dialog::paragraph(ui, &msg, p.ink);
         },
     );
     if choice == Some(true) {
-        if let Dialog::Replace(Change {
-            action,
-            previous,
-            key,
-        }) = dialog
-        {
-            s.set_binding(previous, None);
-            s.set_binding(action, Some(*key));
-        } else {
-            s.bindings.clear();
-        }
+        s.set_binding(previous, None);
+        s.set_binding(action, Some(*key));
     }
     choice.is_some()
 }
@@ -831,7 +1115,7 @@ impl Settings {
         }
         let mut used = Vec::new();
         for key in ACTIONS.iter().filter_map(|a| next.binding(a)) {
-            if used.contains(&key) {
+            if used.contains(&key) || self.launch_owner(key).is_some() {
                 return Err(());
             }
             used.push(key);
@@ -865,7 +1149,7 @@ mod tests {
                     .frame(egui::Frame::NONE)
                     .show(ctx, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.;
-                        show(ui, &mut s, &mut ui_state);
+                        show(ui, &mut s, &mut ui_state, &[], true);
                         assert!(ui.min_rect().width() <= 488.);
                     });
             });
@@ -886,7 +1170,7 @@ mod tests {
         render(vec![]);
         render(click(405., 80.));
         assert_eq!(ui_state.query, "split down");
-        assert_eq!(ui_state.recording, Some("down"));
+        assert!(matches!(ui_state.recording,Some(Target::Global(a)) if a.id=="down"));
     }
 
     #[test]

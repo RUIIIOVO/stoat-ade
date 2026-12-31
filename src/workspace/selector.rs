@@ -1,12 +1,17 @@
 //! A new chat takes a slot in the layout before it owns a terminal.
 use super::*;
 
-use crate::settings::CHAT_CHOICES as CHOICES;
+#[cfg(windows)]
+mod windows;
+
+use crate::settings::{Chord, Program};
+
+type Choice = (Program, Option<Chord>);
 
 // Hover belongs to this pane, including when a different split has keyboard focus.
 #[derive(Clone, Copy, Default)]
 struct ChoicePointer {
-    preview: Option<Kind>,
+    preview: Option<Choice>,
     keyboard_at: Option<Pos2>,
 }
 
@@ -92,12 +97,19 @@ pub(super) fn empty(ui: &mut Ui, app: &mut App, stage: Rect, c: &Palette) {
 }
 
 // The project and program rows share their leading icon, text and key columns.
-fn columns(row: Rect) -> (Pos2, Rect, Rect) {
+fn columns(row: Rect, painter: &Painter, shortcut: Option<&str>) -> (Pos2, Rect, Rect) {
+    let key_width = shortcut.map_or(sp::CHOICE_KEY_WIDTH, |s| {
+        let text =
+            painter.layout_no_wrap(s.into(), FontId::proportional(12.), egui::Color32::WHITE);
+        (text.size().x + sp::ITEM_GAP)
+            .max(sp::CHOICE_KEY_WIDTH)
+            .min((row.width() * 0.48).max(sp::CHOICE_KEY_WIDTH))
+    });
     let inner = row.shrink2(vec2(sp::CHOICE_INSET, 0.));
     let icon = inner.left_center() + vec2(sp::TREE_ICON / 2., 0.);
     let key = Rect::from_center_size(
-        inner.right_center() - vec2(sp::CHOICE_KEY_WIDTH / 2., 0.),
-        vec2(sp::CHOICE_KEY_WIDTH, sp::CHOICE_KEY_HEIGHT),
+        inner.right_center() - vec2(key_width / 2., 0.),
+        vec2(key_width, sp::CHOICE_KEY_HEIGHT),
     );
     let label = Rect::from_min_max(
         inner.min + vec2(sp::TREE_ICON + sp::ITEM_GAP, 0.),
@@ -106,15 +118,18 @@ fn columns(row: Rect) -> (Pos2, Rect, Rect) {
     (icon, label, key)
 }
 
-fn keycap(p: &Painter, r: Rect, text: &str, c: &Palette) {
+fn keycap(ui: &Ui, r: Rect, text: &str, c: &Palette) {
+    let p = ui.painter();
     p.rect(r, sp::DETAIL_GAP, c.soft, (1., c.line), StrokeKind::Inside);
-    p.text(
-        r.center(),
-        Align2::CENTER_CENTER,
-        text,
-        FontId::proportional(12.),
-        c.muted,
-    );
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(text.into(), FontId::proportional(12.), c.muted);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(r.width() - 2. * sp::DETAIL_GAP);
+    let label = p.layout_job(job);
+    if label.elided {
+        ui.interact(r, ui.auto_id_with(("keycap", text)), Sense::hover())
+            .on_hover_text(text);
+    }
+    p.galley(r.center() - label.size() / 2., label, c.muted);
 }
 
 fn header(
@@ -227,6 +242,7 @@ fn folder_row(
     path: &str,
     folder_h: f32,
     browse: Option<(bool, bool)>,
+    project_key: Option<&str>,
     c: &Palette,
 ) -> Response {
     let w = ui.available_width();
@@ -234,22 +250,31 @@ fn folder_row(
     let row = ui.allocate_space(vec2(w, folder_h)).1;
     let response = hit(ui, row, ("folder", pid));
     describe(ui, &response, &format!("{name} · {path}"));
+    let hover = if crate::visual::motion::enabled(ui) {
+        crate::visual::hover(&response)
+    } else {
+        f32::from(response.hovered() || response.has_focus())
+    };
     let p = ui.painter();
     p.rect(
         row,
         sp::PROJECT_RADIUS,
         if selected {
             c.selected
-        } else if response.hovered() {
-            c.hover
         } else {
-            c.canvas
+            c.canvas.lerp_to_gamma(c.hover, hover)
         },
         (1., if selected { c.accent } else { c.line }),
         StrokeKind::Inside,
     );
-    let (lead, text, key) = columns(row);
-    icon(p, lead, "folder-open", sp::TREE_ICON, c.muted);
+    let (lead, text, key) = columns(row, p, project_key);
+    icon(
+        p,
+        lead,
+        "folder-open",
+        sp::TREE_ICON,
+        c.muted.lerp_to_gamma(c.accent, hover),
+    );
     let y = text.center().y;
     let x = text.left();
     let h = sp::TREE_ICON;
@@ -262,7 +287,9 @@ fn folder_row(
         c.muted,
     );
     if browse.is_none() {
-        keycap(p, key, "F", c);
+        if let Some(shortcut) = project_key {
+            keycap(ui, key, shortcut, c);
+        }
     } else if current {
         icon(p, key.center(), "check", 16., c.accent);
     }
@@ -294,18 +321,37 @@ pub(super) fn show(
     let Some(index) = projects.iter().position(|s| s.id == project) else {
         return;
     };
-    let pointer_id = ui.make_persistent_id(("choice-pointer", id));
+    let pointer_id = ui.make_persistent_id(("choice-pointer", id, host));
     let mut pointer = ui
         .data(|d| d.get_temp::<ChoicePointer>(pointer_id))
         .unwrap_or_default();
-    let mut kind = pointer.preview.unwrap_or(app.state.selectors[&id]);
-    let mut keyboard_choice = None;
-    let unavailable = |app: &App, k| {
-        k != Kind::Terminal
-            && app.online(host)
-            && !app.discovering(host)
-            && !app.agents(host).contains(&k)
+    let local_windows = cfg!(windows) && host == 0;
+    // The terminal is always present, even on an empty host or during discovery.
+    let detected = if app.online(host) {
+        app.agents(host)
+    } else {
+        &[]
     };
+    let choices = app.state.settings.chat_choices(detected, host == 0);
+    let hidden = !detected.is_empty()
+        && choices
+            .iter()
+            .all(|(program, _)| program.kind() == Kind::Terminal);
+    pointer.preview = pointer.preview.filter(|v| choices.contains(v));
+    let find = |kind| {
+        choices
+            .iter()
+            .copied()
+            .find(|v| v.0 == Program::Standard(kind))
+    };
+    let mut choice = pointer
+        .preview
+        .or_else(|| find(app.state.selectors[&id]))
+        .or_else(|| find(app.default_kind(host)))
+        .unwrap_or(choices[0]);
+    let project_key = app.state.settings.project_key();
+    let mut admin = false;
+    let mut keyboard_choice = None;
     let mut cursor = app.workspace_ui.folder_cursors.get(&id).map(|project| {
         projects
             .iter()
@@ -319,9 +365,21 @@ pub(super) fn show(
     let mut reveal_row = false;
     let keys = active && !app.blocked() && !busy && !egui::Popup::is_any_open(ui.ctx());
     if keys {
+        let toggle_projects = project_key.is_some_and(|shortcut| {
+            ui.input_mut(|i| {
+                let Some(index) = i.events.iter().position(|e| {
+                    matches!(e, egui::Event::Key {
+                        key, modifiers, pressed: true, repeat: false, ..
+                    } if Chord::from_event(*key, *modifiers) == shortcut)
+                }) else {
+                    return false;
+                };
+                i.events.remove(index);
+                true
+            })
+        });
         let key = ui.input_mut(|i| {
             [
-                Key::F,
                 Key::Equals,
                 Key::Plus,
                 Key::Escape,
@@ -334,7 +392,7 @@ pub(super) fn show(
         });
         match key {
             Some(Key::Equals | Key::Plus) if cursor.is_some() => add = true,
-            Some(Key::F) => {
+            _ if toggle_projects => {
                 cursor = if cursor.is_some() { None } else { Some(index) };
                 reveal_row = true;
             }
@@ -356,10 +414,10 @@ pub(super) fn show(
                 if let Some(i) = cursor {
                     cursor = Some(step(i, projects.len()));
                 } else {
-                    let i = CHOICES.iter().position(|&(k, _)| k == kind).unwrap();
-                    kind = CHOICES[step(i, CHOICES.len())].0;
-                    keyboard_choice = Some(kind);
-                    pointer.preview = None;
+                    let i = choices.iter().position(|v| *v == choice).unwrap();
+                    choice = choices[step(i, choices.len())];
+                    keyboard_choice = Some(choice);
+                    pointer.preview = Some(choice);
                 }
                 reveal_row = true;
             }
@@ -367,14 +425,39 @@ pub(super) fn show(
                 if let Some(i) = cursor {
                     pick = Some(projects[i].id);
                 } else {
-                    start = Some(kind);
+                    start = Some(choice);
                 }
             }
             _ if cursor.is_none() => {
                 start = ui.input_mut(|i| {
-                    CHOICES.into_iter().find_map(|(kind, key)| {
-                        i.consume_key(egui::Modifiers::NONE, key).then_some(kind)
-                    })
+                    let (index, choice, elevated) =
+                        i.events.iter().enumerate().find_map(|(index, ev)| {
+                            let egui::Event::Key {
+                                key,
+                                pressed: true,
+                                repeat: false,
+                                modifiers,
+                                ..
+                            } = ev
+                            else {
+                                return None;
+                            };
+                            let elevated = local_windows && *modifiers == egui::Modifiers::SHIFT;
+                            choices
+                                .iter()
+                                .copied()
+                                .find(|(program, shortcut)| {
+                                    if elevated {
+                                        program.admin_key() == Some(*key)
+                                    } else {
+                                        *shortcut == Some(Chord::from_event(*key, *modifiers))
+                                    }
+                                })
+                                .map(|choice| (index, choice, elevated))
+                        })?;
+                    i.events.remove(index);
+                    admin = elevated;
+                    Some(choice)
                 });
             }
             _ => {}
@@ -385,9 +468,15 @@ pub(super) fn show(
     }
     let width = (area.width() - 2. * sp::CHOICE_INSET).min(sp::CHOICE_WIDTH);
     let height = area.height() - BAR;
-    let choice_height = |folder, gap, row| {
-        folder + gap + row * CHOICES.len() as f32 + 2. * sp::DETAIL_GAP + sp::ITEM_GAP
+    let row_gap = |(program, _): Choice| {
+        if program == Program::Standard(Kind::Terminal) {
+            sp::ITEM_GAP
+        } else {
+            sp::DETAIL_GAP
+        }
     };
+    let gaps: f32 = choices.iter().skip(1).copied().map(row_gap).sum();
+    let choice_height = |folder, gap, row| folder + gap + row * choices.len() as f32 + gaps;
     let compact = height
         < choice_height(sp::PROJECT_ROW, sp::GROUP_GAP, sp::CHOICE_ROW)
             + 2. * sp::CHOICE_STATUS_HEIGHT;
@@ -401,6 +490,12 @@ pub(super) fn show(
     // A local service outage affects all splits and has one window-level notice.
     let hint = if app.service_offline() {
         None
+    } else if hidden {
+        Some(tr(
+            app,
+            "此主机的智能体均已隐藏",
+            "All agents on this host are hidden",
+        ))
     } else {
         app.discovery_hint(host)
     };
@@ -419,7 +514,8 @@ pub(super) fn show(
     let top = content_top + ((height - choices_h) / 2.).max(sp::HIT + sp::DETAIL_GAP);
     if browse {
         let bar_top = (top - sp::HIT - sp::BLOCK_GAP).max(content_top);
-        let (lead, text, trailing) = columns(rect(left, bar_top, width, sp::HIT));
+        let (lead, text, trailing) =
+            columns(rect(left, bar_top, width, sp::HIT), ui.painter(), None);
         let plus = Rect::from_center_size(trailing.center(), egui::Vec2::splat(sp::HIT));
         add |= tool(ui, plus, "plus", tr(app, "添加项目", "Add project"), 18., c).clicked();
 
@@ -445,6 +541,7 @@ pub(super) fn show(
             ui.ctx().request_repaint();
         }
     }
+    let project_label = project_key.map(Chord::label);
     let content_h = if browse {
         let count = projects.len() as f32;
         count * folder_h + (count - 1.) * sp::PROJECT_ROW_GAP
@@ -485,6 +582,11 @@ pub(super) fn show(
                     &path,
                     folder_h,
                     cursor.map(|_| (selected, i == index)),
+                    if browse {
+                        None
+                    } else {
+                        project_label.as_deref()
+                    },
                     c,
                 );
                 let row = response.rect;
@@ -504,18 +606,18 @@ pub(super) fn show(
                 return;
             }
             let highlight = ui.painter().add(egui::Shape::Noop);
-            let options = CHOICES.map(|(k, shortcut)| {
-                ui.add_space(match k {
-                    Kind::Codex => group_gap,
-                    Kind::Terminal => sp::ITEM_GAP,
-                    _ => sp::DETAIL_GAP,
-                });
-                let row = ui.allocate_space(vec2(w, row_h)).1;
-                let name = kind_label(app, k);
-                let response = hit(ui, row, ("agent", k));
-                describe(ui, &response, name);
-                (k, shortcut, row, response)
-            });
+            let options: Vec<_> = choices
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(i, item)| {
+                    ui.add_space(if i == 0 { group_gap } else { row_gap(item) });
+                    let row = ui.allocate_space(vec2(w, row_h)).1;
+                    let response = hit(ui, row, ("agent", item));
+                    describe(ui, &response, item.0.name(&app.state.settings));
+                    (item, row, response)
+                })
+                .collect();
             // Resolve one target from the fixed rows. Neither the moving
             // highlight nor egui's hit slop in the gaps should select a row.
             if !reveal_row
@@ -524,46 +626,94 @@ pub(super) fn show(
                 && !app.workspace_ui.session_pointer
                 && start.is_none()
                 && let Some(pos) = pointer.moved(ui)
-                && let Some((k, _, _, _)) = options
+                && let Some((k, _, _)) = options
                     .iter()
-                    .find(|(_, _, row, response)| response.hovered() && row.contains(pos))
+                    .find(|(_, row, response)| response.hovered() && row.contains(pos))
             {
                 pointer.preview = Some(*k);
-                kind = *k;
+                choice = *k;
             }
-            for (k, shortcut, row, response) in options {
-                let name = kind_label(app, k);
+            for (item @ (program, shortcut), row, response) in options {
+                let k = program.kind();
+                let name = item.0.name(&app.state.settings);
                 let p = ui.painter();
-                let selected = k == kind;
+                let selected = item == choice;
                 if selected {
                     crate::visual::selection_background(
                         ui,
                         highlight,
-                        Id::new((id, k)),
+                        Id::new((id, item)),
                         row,
                         if active { c.selected } else { c.soft },
                         crate::visual::SelectionMotion::Follow,
                     );
                 }
-                let (lead, text, key) = columns(row);
-                let available = !unavailable(app, k);
+                let shortcut_label = shortcut.map(Chord::label);
+                let (lead, mut text, key) = columns(row, p, shortcut_label.as_deref());
+                if local_windows && let Some(shortcut) = program.admin_key() {
+                    let title = tr(app, "管理员", "Admin");
+                    let label = if text.width() > 215. {
+                        format!("{title} ↗  Shift+{}", shortcut.name())
+                    } else {
+                        format!("{title} ↗")
+                    };
+                    let font = FontId::proportional(12.);
+                    let width = p
+                        .layout_no_wrap(label.clone(), font.clone(), c.muted)
+                        .size()
+                        .x
+                        + 12.;
+                    let button = Rect::from_center_size(
+                        text.right_center() - vec2(width / 2., 0.),
+                        vec2(width, row.height().min(28.)),
+                    );
+                    text.max.x = button.left() - sp::DETAIL_GAP;
+                    let hint = format!(
+                        "{} (Shift+{})",
+                        tr(
+                            app,
+                            "以管理员身份在新窗口打开",
+                            "Open as administrator in a new window"
+                        ),
+                        shortcut.name()
+                    );
+                    let action = hit(ui, button, ("admin", shortcut));
+                    describe(ui, &action, &hint);
+                    if action.hovered() {
+                        p.rect_filled(button, sp::RADIUS, c.hover);
+                    }
+                    p.text(
+                        button.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        font,
+                        if action.hovered() { c.accent } else { c.muted },
+                    );
+                    if action.on_hover_text(hint).clicked() {
+                        admin = true;
+                        start = Some(item);
+                    }
+                }
                 crate::visual::agent_option(
                     p,
                     response.id,
                     lead,
                     k.icon(),
                     sp::TREE_ICON,
-                    selected && available,
+                    selected,
                 );
-                if draw_label(p, text, name, 14., if available { c.ink } else { c.muted }).1 {
+                if draw_label(p, text, name, 14., c.ink).1 {
                     response.clone().on_hover_text(name);
                 }
-                keycap(p, key, shortcut.name(), c);
+                if let Some(shortcut) = &shortcut_label {
+                    keycap(ui, key, shortcut, c);
+                }
                 if selected && reveal_row {
                     ui.scroll_to_rect(row, None);
                 }
                 if response.clicked() {
-                    start = Some(k);
+                    admin = false;
+                    start = Some(item);
                 }
             }
             let status = if busy {
@@ -574,14 +724,19 @@ pub(super) fn show(
             if let Some(msg) = status {
                 let mut row = ui.allocate_space(vec2(w, sp::CHOICE_STATUS_HEIGHT)).1;
                 if !busy && !app.discovering(host) {
+                    let action_width = if hidden { 76. } else { sp::CHOICE_ROW };
                     let control = rect(
-                        row.right() - sp::CHOICE_ROW,
+                        row.right() - action_width,
                         row.top(),
-                        sp::CHOICE_ROW,
+                        action_width,
                         row.height(),
                     );
                     let r = hit(ui, control, "retry");
-                    let title = tr(app, "重试", "Retry");
+                    let title = if hidden {
+                        tr(app, "管理", "Manage")
+                    } else {
+                        tr(app, "重试", "Retry")
+                    };
                     describe(ui, &r, title);
                     ui.painter().text(
                         control.center(),
@@ -611,6 +766,13 @@ pub(super) fn show(
         }
     }
     if retry {
+        if hidden {
+            app.workspace_ui.close_tree();
+            app.settings_open = true;
+            app.settings_ui.open_agents();
+            ui.ctx().request_repaint();
+            return;
+        }
         app.reconnect(host);
     }
     if app.state.active == Some(id) {
@@ -621,18 +783,18 @@ pub(super) fn show(
                 app.move_entry(id, next, None);
             }
         } else {
-            if let Some(choice) = start.or(keyboard_choice) {
-                app.state.selectors.insert(id, choice);
+            if let Some((choice, _)) = start.or(keyboard_choice) {
+                app.state.selectors.insert(id, choice.kind());
             }
-            if let Some(k) = start {
-                if unavailable(app, k) {
-                    app.notice(tr(
-                        app,
-                        "未检测到该智能体，请在设置中重新检测。",
-                        "Agent not found. Retry detection in Settings.",
-                    ));
+            if let Some((program, _)) = start {
+                let k = program.kind();
+                if local_windows && let Some(shortcut) = program.admin_key() {
+                    #[cfg(windows)]
+                    windows::launch(app, id, shortcut, admin);
+                    #[cfg(not(windows))]
+                    let _ = (shortcut, admin);
                 } else {
-                    app.start_session(id, k);
+                    app.start_session(id, k, None);
                 }
             }
         }

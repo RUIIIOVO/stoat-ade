@@ -151,6 +151,13 @@ def main():
     parser.add_argument("platform", choices=["macos", "windows"])
     args = parser.parse_args()
     os.chdir(ROOT)
+    os.environ["STOAT_BUNDLED_CORE"] = CORE
+    if (ROOT / ".git").exists() and shutil.which("git"):
+        revision = subprocess.run(
+            ["git", "describe", "--always", "--dirty", "--exclude", "*"],
+            capture_output=True, text=True)
+        if revision.returncode == 0:
+            os.environ["STOAT_BUILD_REVISION"] = revision.stdout.strip()
     dist = Path(os.environ.get("CARGO_TARGET_DIR", "target")).resolve() / "dist"
     dist.mkdir(parents=True, exist_ok=True)
     if args.platform == "macos":

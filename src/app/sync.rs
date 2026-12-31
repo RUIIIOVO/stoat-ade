@@ -150,8 +150,12 @@ impl App {
     pub fn online(&self, host: u64) -> bool {
         self.connected.contains(&host)
     }
+    pub fn refreshing_agents(&self) -> bool {
+        !self.refreshing_agents.is_empty()
+    }
     pub fn discovering(&self, host: u64) -> bool {
-        self.online(host) && !self.available.contains_key(&host)
+        self.online(host)
+            && (!self.available.contains_key(&host) || self.refreshing_agents.contains(&host))
     }
     pub fn agents(&self, host: u64) -> &[Kind] {
         self.available
@@ -189,8 +193,10 @@ impl App {
             return;
         }
         if self.online(id) {
-            self.available.remove(&id);
-            self.backend.request(Request::Discover(id, machine(id)));
+            // Keep the last successful list while the refresh is in flight.
+            if !self.discovering(id) && self.refreshing_agents.insert(id) {
+                self.backend.request(Request::Discover(id, machine(id)));
+            }
             return;
         }
         if id == 0 {
@@ -211,6 +217,7 @@ impl App {
         self.detach_host(id);
     }
     fn detach_host(&mut self, id: u64) {
+        self.refreshing_agents.remove(&id);
         self.available.remove(&id);
         for p in self.state.panes.values().filter(|p| p.host == id) {
             self.backend.input(Input::Detach(p.id));
@@ -769,10 +776,30 @@ impl App {
                 }
                 Event::WindowClose(id, target, result) => self.close_result(id, target, result),
                 Event::Agents(host, result) => {
+                    let refresh = self.refreshing_agents.remove(&host);
                     if self.online(host)
                         && let Some(h) = self.state.settings.hosts.iter_mut().find(|h| h.id == host)
                     {
-                        record_probe(&mut self.available, h, result);
+                        let one_host = self.connected.len() == 1;
+                        if refresh
+                            && result.is_err()
+                            && matches!(self.available.get(&host), Some(Ok(_)))
+                        {
+                            self.notice(self.state.settings.t(
+                                "重新检测失败，已保留上次结果。",
+                                "Detection failed. Keeping the previous results.",
+                            ));
+                        } else {
+                            let success = result.is_ok();
+                            record_probe(&mut self.available, h, result);
+                            if refresh && one_host && success {
+                                self.success(
+                                    self.state
+                                        .settings
+                                        .t("智能体检测完成", "Agent detection complete"),
+                                );
+                            }
+                        }
                     }
                 }
                 Event::Offline(e) => {
@@ -783,6 +810,7 @@ impl App {
                     }
                     self.connected.clear();
                     self.available.clear();
+                    self.refreshing_agents.clear();
                     for id in self.attached.drain() {
                         conversation::detach(&mut self.conversation_ui, id);
                     }

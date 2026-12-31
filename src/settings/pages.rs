@@ -1,9 +1,6 @@
 use super::{Appearance, Cursor, Language, Settings, controls::*, ligature};
 use crate::spacing as sp;
-use crate::{
-    app::{App, Kind},
-    visual::{icon, palette},
-};
+use crate::visual::{icon, palette};
 use egui::{Align2, CornerRadius, FontId, Rect, Shape, StrokeKind, Ui, pos2, vec2};
 use stoat_link::preferences::Preferences;
 
@@ -186,103 +183,6 @@ pub(super) fn appearance(ui: &mut Ui, s: &mut Settings) {
     });
 }
 
-pub(super) fn agents(ui: &mut Ui, app: &mut App) {
-    let s = &mut app.state.settings;
-    group(ui, s.t("新对话", "New conversations"), |ui| {
-        let rect = row(ui, s.t("默认视图", "Default view"), true);
-        let options = [
-            (false, s.t("图形对话", "Chat")),
-            (true, s.t("终端", "Terminal")),
-        ];
-        choose(
-            ui,
-            right_box(rect, sp::AGENT_FIELD),
-            "view",
-            &mut s.start_terminal,
-            &options,
-        );
-    });
-    ui.add_space(sp::SECTION_GAP - sp::SETTINGS_GAP);
-    let title = s.t("各主机的默认智能体", "Default agent by host");
-    group(ui, title, |ui| {
-        for index in 0..app.state.settings.hosts.len() {
-            let s = &app.state.settings;
-            let host = &s.hosts[index];
-            let id = host.id;
-            let online = app.online(id);
-            let kinds = app.agents(id);
-            let rect = row_rect(ui, if id == 0 { 56. } else { 64. });
-            if index != 0 {
-                rule(ui, rect, 0.);
-            }
-            let label = Rect::from_min_max(
-                rect.min,
-                rect.max - vec2(sp::AGENT_FIELD + sp::ITEM_GAP, 0.),
-            );
-            let detail = if online {
-                app.discovery_hint(id).unwrap_or(&host.address)
-            } else {
-                &host.address
-            };
-            title_detail(ui, label, host.label(s), detail);
-            if let Some(error) = app.discovery_error(id) {
-                ui.interact(
-                    label,
-                    ui.id().with(("probe-error", id)),
-                    egui::Sense::hover(),
-                )
-                .on_hover_text(error);
-            }
-            if !online || kinds.is_empty() {
-                let retry = s.t("重新检测", "Retry");
-                let term = s.t("终端", "Terminal");
-                if !online && id != 0 {
-                    if button(
-                        ui,
-                        right_box(rect, sp::SETTINGS_FIELD),
-                        ("reconnect", id),
-                        s.t("重新连接", "Reconnect"),
-                        false,
-                    )
-                    .clicked()
-                    {
-                        app.reconnect(id);
-                    }
-                } else if button(ui, right_box(rect, 68.), ("terminal", id), term, false).clicked()
-                {
-                    app.close_settings();
-                    let project = app.state.projects().find(|s| s.host == id).map(|s| s.id);
-                    if let Some(project) = project {
-                        app.new_chat(Some(project), Some(Kind::Terminal), None);
-                    } else {
-                        app.workspace_ui.create_for_chat(id, Some(Kind::Terminal));
-                    }
-                } else if !app.discovering(id)
-                    && button(
-                        ui,
-                        right_box(rect, 76.).translate(vec2(-76., 0.)),
-                        ("retry", id),
-                        retry,
-                        false,
-                    )
-                    .clicked()
-                {
-                    app.reconnect(id);
-                }
-            } else if let Some(choice) = agent_selector(
-                ui,
-                right_box(rect, sp::AGENT_FIELD),
-                ("default-agent", id),
-                app.default_kind(id),
-                kinds,
-                None,
-            ) {
-                app.state.settings.hosts[index].agent = Some(choice);
-            }
-        }
-    });
-}
-
 pub(super) fn terminal(ui: &mut Ui, s: &mut Settings) {
     let p = palette(ui.ctx());
     group(ui, s.t("字体", "Font"), |ui| {
@@ -429,7 +329,7 @@ mod tests {
             (terminal, 496., 112.),
         ] {
             let ctx = egui::Context::default();
-            let pos = pos2(x - sp::HIT - sp::CONTROL_GAP, y);
+            let pos = pos2(x, y);
             let button = |pressed| egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,

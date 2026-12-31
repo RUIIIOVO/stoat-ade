@@ -1,5 +1,4 @@
 use super::*;
-use crate::{app::Kind, visual::agent};
 use egui::{Key, Modifiers, Popup};
 
 // list_highlight leaves half the row gap above and below the painted row.
@@ -146,7 +145,6 @@ pub(crate) fn popup(ui: &Ui, resp: &Response, width: f32, body: impl FnOnce(&mut
 fn selector_content(
     ui: &Ui,
     area: Rect,
-    kind: Option<Kind>,
     title: &str,
     enabled: bool,
     option: bool,
@@ -158,17 +156,7 @@ fn selector_content(
     } else {
         sp::SELECTOR_INSET
     };
-    let mut x = area.left() + inset;
-    if let Some(kind) = kind {
-        agent(
-            ui.painter(),
-            egui::pos2(x + sp::TREE_ICON / 2., area.center().y),
-            kind.icon(),
-            sp::TREE_ICON,
-            enabled,
-        );
-        x += sp::TREE_ICON + sp::OPTION_GAP;
-    }
+    let x = area.left() + inset;
     let end = area.right() - inset - sp::MENU_TRAILING;
     let color = if enabled { p.ink } else { p.subtle };
     let mut job = egui::text::LayoutJob::simple_singleline(
@@ -204,7 +192,6 @@ fn selector_content(
 
 struct OptionRow<'a> {
     title: &'a str,
-    kind: Option<Kind>,
     selected: bool,
     enabled: bool,
 }
@@ -216,7 +203,7 @@ fn selector<'a>(
     area: Rect,
     id: impl Hash,
     title: &str,
-    kind: Option<Kind>,
+    width: f32,
     options: impl Iterator<Item = OptionRow<'a>>,
 ) -> Option<usize> {
     let p = palette(ui.ctx());
@@ -231,7 +218,7 @@ fn selector<'a>(
             crate::visual::hover(&resp)
         },
     );
-    selector_content(ui, area, kind, title, true, false, None);
+    selector_content(ui, area, title, true, false, None);
     crate::visual::chevron(
         ui.painter(),
         resp.id,
@@ -248,7 +235,7 @@ fn selector<'a>(
     let row_height = sp::MENU_ROW;
     let max_height = row_height * (room / row_height).floor().clamp(1., 8.);
     let mut chosen = None;
-    popup(ui, &resp, area.width(), |ui| {
+    popup(ui, &resp, width, |ui| {
         egui::ScrollArea::vertical()
             .id_salt(resp.id.with("choices"))
             .max_height(max_height)
@@ -267,7 +254,6 @@ fn selector<'a>(
                     selector_content(
                         ui,
                         row,
-                        option.kind,
                         option.title,
                         option.enabled,
                         true,
@@ -286,37 +272,6 @@ fn selector<'a>(
     chosen
 }
 
-/// The same selector is used in the workspace form and host preferences.
-pub(crate) fn agent_selector(
-    ui: &mut Ui,
-    area: Rect,
-    id: impl Hash,
-    selected: Kind,
-    agents: &[Kind],
-    terminal: Option<&str>,
-) -> Option<Kind> {
-    let title = |kind: Kind| {
-        if kind == Kind::Terminal {
-            terminal.unwrap_or("Terminal")
-        } else {
-            kind.name()
-        }
-    };
-    let kinds = [Kind::Codex, Kind::Claude, Kind::Pi, Kind::Terminal];
-    let kinds = if terminal.is_some() {
-        &kinds[..]
-    } else {
-        &kinds[..3]
-    };
-    let choices = kinds.iter().copied().map(|kind| OptionRow {
-        title: title(kind),
-        kind: Some(kind),
-        selected: kind == selected,
-        enabled: kind == Kind::Terminal || agents.contains(&kind),
-    });
-    selector(ui, area, id, title(selected), Some(selected), choices).map(|i| kinds[i])
-}
-
 pub(crate) fn choose<T: Copy + PartialEq>(
     ui: &mut Ui,
     rect: Rect,
@@ -330,11 +285,10 @@ pub(crate) fn choose<T: Copy + PartialEq>(
         .map_or("—", |(_, label)| *label);
     let rows = choices.iter().map(|&(key, title)| OptionRow {
         title,
-        kind: None,
         selected: key == *selected,
         enabled: true,
     });
-    if let Some(i) = selector(ui, rect, id, title, None, rows) {
+    if let Some(i) = selector(ui, rect, id, title, rect.width(), rows) {
         *selected = choices[i].0;
     }
 }
@@ -345,7 +299,7 @@ mod tests {
     use egui::{CentralPanel, Context, Event, PointerButton, RawInput, pos2};
 
     #[test]
-    fn agent_popup_selects_by_pointer() {
+    fn popup_selects_by_pointer() {
         for (width, height, terminal) in [
             (168., 32., None),
             (sp::AGENT_FIELD, sp::HIT, None),
@@ -357,7 +311,11 @@ mod tests {
                 s.animation_time = 0.;
                 s.visuals.popup_shadow = Default::default();
             });
-            let mut selected = Kind::Codex;
+            let mut selected = "Codex";
+            let mut choices = vec![("Codex", "Codex"), ("Claude", "Claude"), ("Pi", "Pi")];
+            if let Some(label) = terminal {
+                choices.push((label, label));
+            }
             let area = Rect::from_min_size(pos2(40., 40.), vec2(width, height));
             let mut frame = |events| {
                 let input = RawInput {
@@ -367,16 +325,7 @@ mod tests {
                 };
                 ctx.run(input, |ctx| {
                     CentralPanel::default().show(ctx, |ui| {
-                        if let Some(choice) = agent_selector(
-                            ui,
-                            area,
-                            "agent",
-                            selected,
-                            &[Kind::Codex, Kind::Claude, Kind::Pi],
-                            terminal,
-                        ) {
-                            selected = choice;
-                        }
+                        choose(ui, area, "agent", &mut selected, &choices);
                     });
                 })
             };
@@ -424,9 +373,9 @@ mod tests {
                 assert_eq!(menu.top() - area.bottom(), sp::MENU_GAP);
                 assert_eq!(columns.len(), 2);
                 assert_eq!(columns[0], columns[1]);
-                assert_eq!(icons[..2], icons[2..4]);
+                assert_eq!(icons[0], icons[1]);
             }
-            assert_eq!(selected, Kind::Claude);
+            assert_eq!(selected, "Claude");
             assert!(!Popup::is_any_open(&ctx));
         }
     }
