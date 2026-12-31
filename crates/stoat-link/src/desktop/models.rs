@@ -90,25 +90,68 @@ fn codex() -> Choices {
 }
 fn claude() -> Choices {
     let settings = json(&root("CLAUDE_CONFIG_DIR", ".claude").join("settings.json"));
-    let model = settings["model"].as_str().unwrap_or("sonnet");
+    let setting = |name: &str| {
+        env::var(name)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| settings["env"][name].as_str().map(String::from))
+    };
+    let model = setting("ANTHROPIC_MODEL")
+        .unwrap_or_else(|| settings["model"].as_str().unwrap_or("sonnet").into());
+    let third_party = ["BEDROCK", "VERTEX", "FOUNDRY"].iter().any(|provider| {
+        setting(&format!("CLAUDE_CODE_USE_{provider}"))
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true"))
+    });
     let mut models = vec![];
-    for id in ["sonnet", "opus", "haiku", model] {
+    for id in ["sonnet", "opus", "haiku", &model] {
         if !valid(id) || models.iter().any(|m: &Model| m.id == id) {
             continue;
         }
-        let levels: &[&str] = if id.contains("haiku") {
+        // Aliases can point to an older model on a different provider.
+        let alias = id.trim_end_matches("[1m]");
+        let resolved = match alias {
+            "sonnet" | "opus" | "haiku" => setting(&format!(
+                "ANTHROPIC_DEFAULT_{}_MODEL",
+                alias.to_ascii_uppercase()
+            ))
+            .unwrap_or_else(|| {
+                if third_party && alias == "haiku" {
+                    "haiku-4-5".into()
+                } else {
+                    alias.into()
+                }
+            }),
+            _ => alias.into(),
+        }
+        .to_ascii_lowercase()
+        .replace('.', "-");
+        let levels: &[&str] = if resolved.contains("haiku-4")
+            || resolved.contains("haiku-3")
+            || ["opus", "sonnet"].iter().any(|family| {
+                ["3", "4-0", "4-1", "4-5"]
+                    .iter()
+                    .any(|v| resolved.contains(&format!("{family}-{v}")))
+            }) {
             &[]
-        } else if id.contains("opus") {
+        } else if resolved.contains("opus-4-6") || resolved.contains("sonnet-4-6") {
             &["low", "medium", "high", "max"]
         } else {
-            &["low", "medium", "high"]
+            &["low", "medium", "high", "xhigh", "max"]
         };
-        models.push(item(id, id, levels, "high"));
+        let default = if resolved.contains("opus-4-7") {
+            "xhigh"
+        } else if resolved.contains("-4-") || resolved.contains("-5-0") {
+            "high"
+        } else {
+            "medium"
+        };
+        models.push(item(id, id, levels, default));
     }
     Choices {
         models,
-        model: model.into(),
-        effort: settings["effortLevel"].as_str().unwrap_or("").into(),
+        model,
+        effort: setting("CLAUDE_CODE_EFFORT_LEVEL")
+            .unwrap_or_else(|| settings["effortLevel"].as_str().unwrap_or("").into()),
     }
 }
 fn pi(client: &Client) -> Choices {
