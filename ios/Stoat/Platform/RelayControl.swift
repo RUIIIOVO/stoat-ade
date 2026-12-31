@@ -29,6 +29,12 @@ enum RelayFile {
         return text
     }
 
+    // A nonisolated async call keeps provider I/O off the main actor in the caller's task.
+    static func load(_ url: URL) async throws -> String {
+        try Task.checkCancellation()
+        return try read(url)
+    }
+
     static func displayAddress(_ url: String) -> String? {
         guard let parts = URLComponents(string: url),
               parts.scheme == "https", let host = parts.percentEncodedHost, !host.isEmpty,
@@ -40,77 +46,103 @@ enum RelayFile {
 
 struct RelayControl: View {
     @EnvironmentObject private var store: MobileStore
-    @State private var editing = false
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var editor: Mode?
     @State private var importing = false
-    @State private var updating = false
-    @State private var loading = false
-    private var state: MobileState {
-        store.state
+    @State private var file: URL?
+
+    private enum Mode: String, Identifiable {
+        case setup, renew
+        var id: String { rawValue }
     }
 
-    private var canChange: Bool {
-        ["unpaired", "revoked", "relay_confirmation"].contains(state.connection)
-    }
-
-    @ViewBuilder private var relayActions: some View {
-        Button(state.canRenewRelay ? state.t("更新令牌", "Update token") : state.t("填写中继设置", "Set up relay")) {
-            updating = state.canRenewRelay
-            editing = true
-        }.frame(minHeight: Spacing.hit).accessibilityIdentifier("relay.edit")
-        Button(state.t("导入 JSON", "Import JSON")) {
-            updating = state.canRenewRelay
-            importing = true
-        }.frame(minHeight: Spacing.hit).foregroundStyle(Ink.muted).accessibilityIdentifier("relay.import")
-        if loading { ProgressView() }
+    private var state: MobileState { store.state }
+    private var mode: Mode? {
+        if state.canRenewRelay { return .renew }
+        return state.canSetRelay ? .setup : nil
     }
 
     var body: some View {
+        let matched = !state.relayTarget.isEmpty && state.relayTarget == state.relayUrl
         VStack(spacing: Spacing.detailGap) {
             if let address = RelayFile.displayAddress(state.relayUrl) {
-                HStack(spacing: Spacing.controlGap) {
-                    StoatIcon("server", size: 18)
-                    Text(verbatim: address).stoatFont(13).lineLimit(2)
+                let layout = typeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(spacing: Spacing.detailGap))
+                    : AnyLayout(HStackLayout(spacing: Spacing.controlGap))
+                layout {
+                    StoatIcon(matched ? "circle-check" : "server", size: 18)
+                        .foregroundStyle(matched ? Ink.positive : Ink.muted)
+                    Text(verbatim: address)
+                        .font(StoatType.detail)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .accessibilityIdentifier("relay.url")
-                    if canChange {
-                        Button(state.t("清除", "Clear")) { store.call("clear_relay") }
-                            .frame(minWidth: 44, minHeight: Spacing.hit)
-                            .accessibilityIdentifier("relay.clear")
+                    if state.canSetRelay {
+                        Button { store.call("clear_relay") } label: {
+                            Text(state.t("清除", "Clear")).frame(minWidth: Spacing.hit, minHeight: Spacing.hit)
+                        }
+                        .accessibilityIdentifier("relay.clear")
                     }
                 }
-                .padding(.horizontal, Spacing.itemGap).frame(minHeight: Spacing.hit)
+                .padding(.horizontal, Spacing.itemGap)
+                .padding(.vertical, Spacing.detailGap)
+                .frame(minHeight: Spacing.hit)
                 .background(Ink.panel, in: .rect(cornerRadius: 12))
             }
-            if canChange || state.canRenewRelay {
+            if let mode {
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: Spacing.blockGap) { relayActions }.fixedSize()
-                    VStack(spacing: Spacing.detailGap) { relayActions }
+                    HStack(spacing: Spacing.blockGap) { relayActions(mode) }.fixedSize()
+                    VStack(spacing: Spacing.detailGap) { relayActions(mode) }
                 }
-                .buttonStyle(.plain).foregroundStyle(Ink.accent).stoatFont(14, .medium)
-                .disabled(loading || state.busy)
+                .buttonStyle(.plain).foregroundStyle(Ink.accent).font(StoatType.detail.weight(.medium))
             }
         }
-        .sheet(isPresented: $editing) {
-            RelayEditor(address: state.relayTarget.isEmpty ? state.relayUrl : state.relayTarget, updating: updating)
+        .disabled(state.busy || store.connectionPending || file != nil)
+        .sheet(item: $editor) { mode in
+            RelayEditor(address: state.relayTarget.isEmpty ? state.relayUrl : state.relayTarget,
+                        updating: mode == .renew)
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
-            Task { @MainActor in
-                loading = true
-                defer { loading = false }
-                do {
-                    let url = try result.get()
-                    let content = try await Task.detached(priority: .userInitiated) {
-                        try RelayFile.read(url)
-                    }.value
-                    guard updating ? state.canRenewRelay : canChange else { return }
-                    store.call(updating ? "renew_relay" : "import_relay", ["config": content])
-                } catch {
-                    guard (error as NSError).code != NSUserCancelledError else { return }
-                    store.failure = state.t("无法读取中继配置。请选择不超过 8 KB 的 JSON 文件。",
-                                            "Choose a readable relay configuration in JSON format, up to 8 KB.")
-                }
+            do { file = try result.get() }
+            catch {
+                if (error as NSError).code != NSUserCancelledError { store.failure = state.relayFileError }
             }
         }
+        .task(id: file) {
+            guard let url = file else { return }
+            await store.importRelay(from: url)
+            if !Task.isCancelled { file = nil }
+        }
+        .onChange(of: mode) { _, _ in
+            editor = nil
+            importing = false
+            file = nil
+        }
+    }
+
+    @ViewBuilder private func relayActions(_ mode: Mode) -> some View {
+        Button { editor = mode } label: {
+            Text(mode == .renew ? state.t("更新令牌", "Update token") : state.t("手动填写", "Enter manually"))
+                .frame(minHeight: Spacing.hit)
+        }.accessibilityIdentifier("relay.edit")
+        Button { importing = true } label: {
+            HStack(spacing: Spacing.controlGap) {
+                if file != nil { ProgressView().controlSize(.small) }
+                Text(state.t("导入 JSON", "Import JSON"))
+            }
+            .frame(minHeight: Spacing.hit)
+        }.foregroundStyle(Ink.muted).accessibilityIdentifier("relay.import")
+    }
+}
+
+extension MobileState {
+    var canSetRelay: Bool {
+        connection == "unpaired" || connection == "revoked" || connection == "relay_confirmation"
+    }
+
+    var relayFileError: String {
+        t("请选择可读取的中继 JSON 文件，最大 8 KB。", "Choose a readable relay JSON file up to 8 KB.")
     }
 }
 
@@ -123,13 +155,17 @@ struct RelayConfirmation: View {
     var body: some View {
         VStack(spacing: Spacing.itemGap) {
             if !state.relayTarget.isEmpty {
-                Text(state.t("电脑指定的中继", "Relay requested by the computer"))
-                    .stoatFont(13).foregroundStyle(Ink.muted)
-                Text(verbatim: RelayFile.displayAddress(state.relayTarget) ?? "—")
-                    .stoatFont(16, .semibold)
+                let matched = state.relayTarget == state.relayUrl
+                Text(matched ? state.t("中继地址一致", "Relay addresses match") : state.t("电脑指定的中继", "Requested relay"))
+                    .font(StoatType.caption).foregroundStyle(Ink.muted)
                     .accessibilityIdentifier("relay.target")
+                if !matched {
+                    Text(verbatim: RelayFile.displayAddress(state.relayTarget) ?? state.t("地址无效", "Invalid address"))
+                        .font(StoatType.action)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 RelayControl()
-                if !state.relayUrl.isEmpty, state.relayTarget != state.relayUrl {
+                if !state.relayUrl.isEmpty, !matched {
                     Text(state.t("地址不一致。请核对中继配置。", "The relay addresses do not match."))
                         .stoatFont(13).foregroundStyle(Ink.error)
                 }
@@ -139,9 +175,10 @@ struct RelayConfirmation: View {
                 .accessibilityIdentifier("relay.confirm")
                 .disabled(state.busy || (!state.relayTarget.isEmpty &&
                         (RelayFile.displayAddress(state.relayTarget) == nil || state.relayTarget != state.relayUrl)))
-            Button(state.t("取消", "Cancel")) { store.call("forget") }
-                .frame(minHeight: Spacing.hit)
-                .accessibilityIdentifier("relay.cancel")
+            Button { store.call("disconnect") } label: {
+                Text(state.t("取消", "Cancel")).frame(minWidth: Spacing.hit, minHeight: Spacing.hit)
+            }
+            .accessibilityIdentifier("relay.cancel")
         }
     }
 }

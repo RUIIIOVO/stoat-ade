@@ -130,6 +130,30 @@ private struct ScaledText: ViewModifier {
     }
 }
 
+/// System text styles follow Dynamic Type, including the different scaling curves for headings and captions.
+enum StoatType {
+    static let title = Font.title.weight(.semibold)
+    static let action = Font.callout.weight(.medium)
+    static let body = Font.callout
+    static let detail = Font.subheadline
+    static let caption = Font.footnote
+    static let code = Font.custom("JetBrainsMono-Regular", size: 28, relativeTo: .title)
+}
+
+enum StoatMotion {
+    // Match the desktop's short feedback and 8 pt page entrance. No spring on automatic changes.
+    static let icon = Animation.easeOut(duration: 0.12)
+    static let reveal = Animation.easeOut(duration: 0.165)
+    static let page = Animation.easeOut(duration: 0.2)
+
+    static func entrance(reduced: Bool, removal: AnyTransition = .opacity) -> AnyTransition {
+        reduced ? .identity : .asymmetric(
+            insertion: .offset(y: Spacing.controlGap).combined(with: .opacity),
+            removal: removal
+        )
+    }
+}
+
 struct ActionIcon: View {
     let glyph: String
     let title: String
@@ -209,7 +233,7 @@ struct DisclosureArrow: View {
     var body: some View {
         StoatIcon("chevron-down", size: size)
             .rotationEffect(.degrees(sideways ? (expanded ? 0 : -90) : (expanded ? 180 : 0)))
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: expanded)
+            .animation(reduceMotion ? nil : StoatMotion.icon, value: expanded)
     }
 }
 

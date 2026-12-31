@@ -1,7 +1,6 @@
 import SwiftUI
 
 enum WorkspaceSheet: Identifiable {
-    case pasteCode
     case open(host: String, cwd: String)
     case search, recipient(String), switcher
     case pane(MobileSession), rename(MobileSession)
@@ -17,7 +16,6 @@ enum WorkspaceSheet: Identifiable {
 
     var id: String {
         switch self {
-        case .pasteCode: "paste-code"
         case .open: "open"
         case .search: "search"
         case .recipient: "recipient"
@@ -62,7 +60,6 @@ struct WorkspaceView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var page: WorkspacePage = .content
     @State private var sheet: WorkspaceSheet?
-    @State private var scanning = false
     @State private var closeRequest: CloseRequest?
     @State private var closeAfterDismiss: String?
     @State private var previousPage: WorkspacePage = .content
@@ -71,9 +68,12 @@ struct WorkspaceView: View {
     }
 
     var body: some View {
-        Group {
-            if page == .settings {
+        ZStack {
+            if state.connection == "loading" {
+                StoatIcon("stoat", size: Spacing.bar)
+            } else if page == .settings {
                 PreferencesView { page = previousPage }
+                    .transition(StoatMotion.entrance(reduced: reduceMotion))
             } else if state.connected {
                 ZStack {
                     if page == .drawer {
@@ -85,10 +85,14 @@ struct WorkspaceView: View {
                     }
                 }
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: page == .drawer)
+                .transition(.asymmetric(insertion: .opacity, removal: .identity))
             } else {
-                ConnectComputer(sheet: $sheet, scanning: $scanning, settings: settings)
+                ConnectComputer(settings: settings)
+                    .transition(StoatMotion.entrance(reduced: reduceMotion))
             }
         }
+        .animation(reduceMotion || state.connected ? nil : StoatMotion.page, value: page == .settings)
+        .animation(reduceMotion || !state.connected ? nil : StoatMotion.page, value: state.connected)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .foregroundStyle(Ink.text)
         .tint(Ink.accent)
@@ -106,9 +110,6 @@ struct WorkspaceView: View {
                 .presentationBackground(route.compactMenu ? Color.clear : Ink.surface)
                 .presentationDragIndicator(route.compactMenu ? .hidden : .automatic)
                 .presentationCornerRadius(20)
-        }
-        .fullScreenCover(isPresented: $scanning) {
-            ScannerView { store.pair($0) }
         }
         .onChange(of: state.connection) { _, connection in
             if connection != "connected" {
@@ -252,8 +253,6 @@ struct WorkspaceView: View {
     @ViewBuilder
     private func sheetBody(_ route: WorkspaceSheet) -> some View {
         switch route {
-        case .pasteCode:
-            ManualPair().presentationDetents([.medium, .large])
         case let .open(host, cwd):
             OpenWorkspace(host: host, cwd: cwd) { page = .content }
                 .presentationDetents([.height(438), .large])

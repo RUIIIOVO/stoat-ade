@@ -185,13 +185,12 @@ private struct Response: Decodable {
 }
 
 enum MobileFailure: Error {
-    case initialization, invalidReply, invalidCode, keychain
+    case initialization, invalidReply, keychain
 
     var localized: String {
         switch self {
         case .initialization: String(localized: "Unable to start the session service.")
         case .invalidReply: String(localized: "Could not read the computer’s response.")
-        case .invalidCode: String(localized: "Use the pairing code shown by Stoat on your computer.")
         case .keychain: String(localized: "Unlock your device to access the pairing key.")
         }
     }
@@ -370,7 +369,8 @@ struct TerminalBurst {
 
 @MainActor
 final class MobileStore: ObservableObject {
-    @Published private(set) var state = MobileState()
+    @Published private(set) var state = MobileState(connection: "loading")
+    @Published private(set) var connectionPending = false
     @Published var failure: String?
     private let engine = Engine(name: UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone")
     private let queue = DispatchQueue(label: "stoat.mobile.bridge", qos: .userInitiated)
@@ -467,10 +467,31 @@ final class MobileStore: ObservableObject {
         call("sync_cloud", ["epoch": cloud.epoch, "request": request])
     }
 
+    func importRelay(from url: URL) async {
+        guard !connectionPending, !state.busy, state.canSetRelay || state.canRenewRelay else { return }
+        let renewal = state.canRenewRelay
+        let connection = state.connection
+        let address = state.relayUrl
+        let target = state.relayTarget
+        connectionPending = true
+        let config = try? await RelayFile.load(url)
+        connectionPending = false
+        guard !Task.isCancelled, !state.busy, state.connection == connection,
+              state.relayUrl == address, state.relayTarget == target,
+              renewal ? state.canRenewRelay : state.canSetRelay else { return }
+        guard let config else {
+            failure = state.relayFileError
+            return
+        }
+        call(renewal ? "renew_relay" : "import_relay", ["config": config])
+    }
+
     func pair(_ code: String) {
+        guard state.connection == "unpaired" || state.connection == "revoked",
+              !state.busy, !connectionPending else { return }
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.validCode(trimmed) else {
-            failure = MobileFailure.invalidCode.localized
+            failure = state.t("请使用电脑上 Stoat 显示的配对码。", "Use the pairing code shown by Stoat on your computer.")
             return
         }
         call("pair", ["code": trimmed])
@@ -478,9 +499,10 @@ final class MobileStore: ObservableObject {
 
     nonisolated static func validCode(_ code: String) -> Bool {
         let prefix = "stoat://pair/v1/"
-        guard code.hasPrefix(prefix), code.utf8.count > prefix.utf8.count,
-              code.utf8.count <= 4096 else { return false }
-        return code.dropFirst(prefix.count).utf8.allSatisfy {
+        let bytes = code.utf8
+        guard bytes.count > prefix.utf8.count, bytes.count <= 4096,
+              bytes.starts(with: prefix.utf8) else { return false }
+        return bytes.dropFirst(prefix.utf8.count).allSatisfy {
             switch $0 {
             case 45, 48 ... 57, 65 ... 90, 95, 97 ... 122: true
             default: false
@@ -561,6 +583,17 @@ final class MobileStore: ObservableObject {
             failure = MobileFailure.invalidReply.localized
             return
         }
+        // The bridge serializes work, but a second tap can arrive before its first snapshot.
+        let changesConnection: Bool
+        switch op {
+        case "pair", "confirm_relay", "disconnect", "forget", "reconnect",
+             "renew_relay", "import_relay", "clear_relay":
+            guard !connectionPending else { return }
+            connectionPending = true
+            changesConnection = true
+        default:
+            changesConnection = false
+        }
         sequence &+= 1
         let token = sequence
         if op == "draft", let text = fields["text"] as? String {
@@ -584,6 +617,7 @@ final class MobileStore: ObservableObject {
             let result = Result { try engine.execute(data, op: op) }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                defer { if changesConnection { self.connectionPending = false } }
                 if op == "poll" {
                     self.pendingPoll = false
                 }
@@ -617,6 +651,7 @@ final class MobileStore: ObservableObject {
                         self.receivedSnapshot = false
                         self.linkWakeMs = nil
                     }
+                    if self.state.connection == "loading" { self.state = MobileState() }
                     self.failure = ((error as? MobileFailure) ?? .initialization).localized
                 }
             }

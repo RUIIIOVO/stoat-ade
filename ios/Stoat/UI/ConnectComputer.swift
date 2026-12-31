@@ -1,7 +1,4 @@
-import CoreImage
-import PhotosUI
 import SwiftUI
-import Vision
 
 extension MobileState {
     var canRenewRelay: Bool {
@@ -67,10 +64,10 @@ struct RetryStatus: View {
                     Text(remaining > 0
                          ? state.t("\(remaining) 秒后重试", "Retrying in \(remaining)s")
                          : state.t("正在重连…", "Reconnecting…"))
-                        .monospacedDigit().stoatFont(15, .medium)
+                        .monospacedDigit().font(StoatType.detail.weight(.medium))
                 }
             } else {
-                Text(state.t("正在重连…", "Reconnecting…")).stoatFont(15, .medium)
+                Text(state.t("正在重连…", "Reconnecting…")).font(StoatType.detail.weight(.medium))
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: Spacing.blockGap) { buttons }.fixedSize()
@@ -84,147 +81,145 @@ struct RetryStatus: View {
     }
 
     @ViewBuilder private var buttons: some View {
-        Button(state.t("立即重连", "Retry now"), action: retry)
-            .disabled(state.busy).frame(minHeight: Spacing.hit)
-            .accessibilityIdentifier("connection.reconnect")
-        Button(state.t("停止重试", "Stop retrying"), action: stop)
-            .frame(minHeight: Spacing.hit).foregroundStyle(Ink.muted)
-            .accessibilityIdentifier("connection.stop")
+        Button(action: retry) {
+            Text(state.t("立即重连", "Retry now")).frame(minHeight: Spacing.hit)
+        }
+        .disabled(state.busy)
+        .accessibilityIdentifier("connection.reconnect")
+        Button(action: stop) {
+            Text(state.t("停止重试", "Stop retrying")).frame(minHeight: Spacing.hit)
+        }
+        .foregroundStyle(Ink.muted)
+        .accessibilityIdentifier("connection.stop")
+    }
+}
+
+/// Only a presentation key. The bridge remains the source of truth for the connection.
+enum PairingStage {
+    case start, revoked, requesting, verify, connecting, confirm, retry, offline, expired, unavailable, wait
+}
+
+private struct PairingStatus {
+    let stage: PairingStage
+    let title: String
+    let detail: String
+}
+
+private extension MobileState {
+    var pairingStatus: PairingStatus {
+        if retrying || connection == "offline" {
+            return .init(stage: retrying ? .retry : .offline,
+                         title: retrying ? t("电脑暂时离线", "Computer offline") : t("连接已断开", "Disconnected"),
+                         detail: t("请保持电脑唤醒，打开「允许手机连接」。",
+                                   "Keep your computer awake and turn on “Allow mobile access.”"))
+        }
+        switch connection {
+        case "unpaired":
+            return .init(stage: .start, title: t("连接电脑", "Pair your computer"), detail: "")
+        case "revoked":
+            return .init(stage: .revoked, title: t("授权已撤销", "Access revoked"),
+                         detail: t("请在电脑上重新生成配对码。", "Get a new pairing code on your computer."))
+        case "pairing":
+            if verification.isEmpty {
+                return .init(stage: .requesting, title: t("正在请求配对", "Requesting access"), detail: "")
+            }
+            return .init(stage: .verify, title: t("核对配对码", "Verify the code"),
+                         detail: t("仅当两端的 8 位字符完全一致时，才在电脑上授权。",
+                                   "Approve on your computer only if all 8 characters match."))
+        case "connecting":
+            return relayUpdating
+                ? .init(stage: .connecting, title: t("正在验证令牌", "Checking token"),
+                        detail: t("验证通过后才会替换原配置。", "Your current setup stays in place until verified."))
+                : .init(stage: .connecting, title: t("正在连接", "Connecting"), detail: computer)
+        case "relay_confirmation":
+            let detail: String
+            if !relayTarget.isEmpty {
+                detail = relayTarget == relayUrl
+                    ? t("请核对地址。不会切换到其他中继。", "Check the address. No other relay will be used.")
+                    : t("请核对地址，填写本机令牌。不会切换到其他中继。",
+                        "Check the address and enter this phone’s token. No other relay will be used.")
+            } else {
+                let route = officialRelay
+                    ? t("直连失败时使用美国中继。", "Direct when possible, otherwise via the US relay. ")
+                    : t("直连失败时使用预设中继。", "Direct when possible, otherwise via the configured relay. ")
+                detail = route + t("数据端到端加密。中继可见设备公开标识、IP 地址和流量大小。",
+                                   "Data is end-to-end encrypted. Relays see public device IDs, IP addresses and traffic volume.")
+            }
+            return .init(stage: .confirm, title: t("确认中继", "Confirm relay"), detail: detail)
+        case "relay_expired":
+            return .init(stage: .expired, title: linkSummary,
+                         detail: t("请向原中继申请本机新令牌。草稿和待核对消息已保留。",
+                                   "Use a new token for this phone from the same relay. Drafts and pending messages are safe on this device."))
+        case "unavailable":
+            return .init(stage: .unavailable, title: linkSummary,
+                         detail: t("请在电脑上核对授权。本机已保留配对和草稿。",
+                                   "Check access on your computer. Your pairing and drafts are still on this device."))
+        default:
+            return .init(stage: .wait, title: t("正在连接", "Connecting"), detail: "")
+        }
     }
 }
 
 struct ConnectComputer: View {
     @EnvironmentObject private var store: MobileStore
-    @Binding var sheet: WorkspaceSheet?
-    @Binding var scanning: Bool
-    let settings: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var confirmForget = false
-    @State private var advanced = false
-    @State private var image: PhotosPickerItem?
-    @State private var readingImage = false
+    let settings: () -> Void
 
-    private var state: MobileState {
-        store.state
-    }
+    private var state: MobileState { store.state }
 
-    private var title: String {
-        if state.retrying { return state.t("电脑暂时离线", "Computer offline") }
-        switch state.connection {
-        case "pairing": return state.t("正在请求配对", "Pairing request")
-        case "connecting": return state.relayUpdating ? state.t("正在验证新令牌", "Checking new token")
-            : state.t("正在连接电脑", "Connecting to your computer")
-        case "relay_confirmation": return state.t("确认连接方式", "Confirm connection")
-        case "offline": return state.t("电脑已断开", "Computer disconnected")
-        case "relay_expired", "unavailable": return state.linkSummary
-        case "revoked": return state.t("设备授权已撤销", "Device access revoked")
-        default: return state.t("连接电脑", "Connect to your computer")
-        }
-    }
+    // Keep the diagram anchored as short phases replace the scan controls.
+    // A minimum, not a fixed height: long translations and larger text can still grow.
+    private static let portraitContentHeight: CGFloat = 488
 
-    private var detail: String {
-        if state.retrying || state.connection == "offline" {
-            return state.t("请确认电脑保持唤醒，Stoat 的「允许手机连接」已开启。", "Keep your computer awake with Allow mobile access on in Stoat.")
-        }
-        switch state.connection {
-        case "pairing":
-            return state.t("电脑出现配对请求后，请核对两端的 8 位字符。仅在完全一致时授权。",
-                    "When the request appears on your computer, approve only if all 8 characters match.")
-        case "connecting":
-            return state.relayUpdating
-                ? state.t("验证成功后才会替换原配置。", "Your existing profile stays in place until verified.")
-                : state.computer
-        case "relay_expired":
-            return state.t("草稿和待核对消息仍在本机。请用同一中继为手机签发的新令牌恢复连接。",
-                           "Drafts and pending messages are still on this device. Use a new token for this phone on the same relay.")
-        case "unavailable":
-            return state.t("请核对电脑上的设备授权。原配对和草稿仍在本机。", "Check device access on your computer. Your pairing and drafts are still on this device.")
-        case "relay_confirmation":
-            if !state.relayTarget.isEmpty {
-                return state.t("请核对电脑指定的中继地址，并填写本机令牌。自定义中继不会回退到其他节点。",
-                               "Check the relay address and enter this phone’s token. Private relays do not fall back to other nodes.")
-            }
-            let route = state.officialRelay
-                ? state.t("优先直连，必要时通过美国节点中转。", "Direct when possible, otherwise via the US relay. ")
-                : state.t("优先直连，必要时通过此版本配置的节点中转。", "Direct when possible, otherwise via the configured relay. ")
-            return route + state.t("数据已端到端加密。中继可见设备公开标识、IP 地址和流量大小。",
-                                  "Traffic is end-to-end encrypted. Relays see public device IDs, IP addresses and traffic volume.")
-        case "revoked":
-            return state.t("要继续访问会话，请在电脑上生成新的配对码。",
-                    "Generate a new pairing code on your computer to access your sessions again.")
-        default:
-            return state.t("无需登录。在电脑打开「设置 → 手机连接」，点击「开启并配对手机」。",
-                    "No sign-in needed. On your computer, go to Settings → Mobile access and choose Enable and pair.")
-        }
-    }
     var body: some View {
+        let status = state.pairingStatus
         VStack(spacing: 0) {
             HStack {
-                HStack(spacing: Spacing.controlGap) {
-                    StoatIcon("stoat", size: 28)
-                    Text("Stoat").stoatFont(18, .semibold)
-                }.padding(.leading, Spacing.controlGap)
                 Spacer()
                 ActionIcon("settings", state.t("设置", "Settings"), "workspace.settings", action: settings)
-            }.padding(.horizontal, Spacing.itemGap).frame(minHeight: Spacing.bar)
+            }
+            .padding(.horizontal, Spacing.controlGap)
+            .frame(minHeight: Spacing.bar)
 
             GeometryReader { viewport in
+                let width = viewport.size.width
+                let height = viewport.size.height
+                let split = width >= 520 && width > height && !typeSize.isAccessibilitySize
+                let compact = height < 560 || typeSize.isAccessibilitySize
+                let layout = split
+                    ? AnyLayout(HStackLayout(spacing: Spacing.turnGap))
+                    : AnyLayout(VStackLayout(spacing: compact ? Spacing.blockGap : Spacing.turnGap))
                 ScrollView {
-                    VStack(spacing: 0) {
-                        Spacer(minLength: Spacing.turnGap)
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 24).fill(Ink.selected).frame(width: 88, height: 88)
-                            if state.connection == "connecting" && !state.retrying {
-                                ProgressView().controlSize(.large).tint(Ink.accent)
-                            } else {
-                                StoatIcon(state.connection == "offline" ? "cloud-off" : "monitor-smartphone", size: 44)
-                                    .foregroundStyle(Ink.accent)
+                    layout {
+                        VStack(spacing: compact ? Spacing.itemGap : Spacing.sectionGap) {
+                            if !typeSize.isAccessibilitySize && height >= (split ? 200 : 400) {
+                                PairingGraphic(stage: status.stage, compact: compact)
                             }
+                            heading(status)
+                                .id(status.stage)
+                                .transition(StoatMotion.entrance(reduced: reduceMotion, removal: .identity))
                         }
-                        Text(title).stoatFont(24, .semibold).padding(.top, Spacing.sectionGap)
-                        Text(detail).stoatFont(16).foregroundStyle(Ink.muted)
-                            .lineSpacing(Spacing.detailGap).fixedSize(horizontal: false, vertical: true).padding(.top, Spacing.itemGap)
-                        if state.connection == "pairing" {
-                            if state.verification.isEmpty {
-                                ProgressView().padding(.top, Spacing.sectionGap)
-                            } else {
-                                Text(state.t("手机配对核对码", "Phone pairing code"))
-                                    .stoatFont(13, .medium).foregroundStyle(Ink.muted)
-                                    .padding(.top, Spacing.blockGap)
-                                Text(state.verification)
-                                    .font(.custom("JetBrainsMono-Regular", size: 28, relativeTo: .title))
-                                    .tracking(2).lineLimit(1).minimumScaleFactor(0.65)
-                                    .padding(.horizontal, Spacing.dialogInset).padding(.vertical, Spacing.itemGap)
-                                    .background(Ink.panel, in: .rect(cornerRadius: 12))
-                                    .padding(.top, Spacing.controlGap)
-                                    .accessibilityIdentifier("pair.verification")
-                                Text(state.t("授权后，手机可操作电脑和已连接 SSH 主机上的所有 Stoat 终端。", "This grants control of every Stoat terminal on this computer and its connected SSH hosts."))
-                                    .stoatFont(13).foregroundStyle(Ink.muted).padding(.top, Spacing.itemGap)
-                            }
+                        .frame(maxWidth: .infinity)
+                        VStack(spacing: Spacing.itemGap) {
+                            actions(status.stage, reserveRelaySpace: !compact && !split)
                         }
-                        Spacer(minLength: 44)
-                        actions
+                        .frame(maxWidth: .infinity)
+                        .id(status.stage)
+                        .disabled(store.connectionPending)
+                        .transition(StoatMotion.entrance(reduced: reduceMotion, removal: .identity))
                     }
                     .multilineTextAlignment(.center)
-                    .padding(.horizontal, Spacing.sectionGap).padding(.bottom, Spacing.dialogInset)
-                    .frame(maxWidth: 440)
-                    .frame(maxWidth: .infinity, minHeight: viewport.size.height)
-                }.scrollBounceBehavior(.basedOnSize)
-            }
-        }
-        .task(id: image) {
-            guard let image else { return }
-            readingImage = true
-            defer { readingImage = false; self.image = nil }
-            let data = try? await image.loadTransferable(type: Data.self)
-            let code = await Task.detached(priority: .userInitiated) { Self.readQR(data) }.value
-            guard !Task.isCancelled else { return }
-            if let code {
-                store.pair(code)
-            } else {
-                store.failure = state.t(
-                    "请选取只包含一个 Stoat 配对码的清晰图片。",
-                    "Choose a clear image containing one Stoat pairing code."
-                )
+                    .frame(maxWidth: split ? 760 : 400,
+                           minHeight: split || compact ? nil : Self.portraitContentHeight,
+                           alignment: .top)
+                    .padding(.horizontal, Spacing.gutter)
+                    .padding(.vertical, compact ? Spacing.controlGap : Spacing.blockGap)
+                    .frame(maxWidth: .infinity, minHeight: height)
+                    .animation(reduceMotion ? nil : StoatMotion.reveal, value: status.stage)
+                }
+                .scrollBounceBehavior(.basedOnSize)
             }
         }
         .alert(state.t("移除这台电脑？", "Forget this computer?"), isPresented: $confirmForget) {
@@ -233,157 +228,104 @@ struct ConnectComputer: View {
         } message: { Text(state.pairingRemovalWarning) }
     }
 
-    @ViewBuilder private var actions: some View {
-        if state.retrying {
-            RetryStatus(state: state, retry: { store.call("reconnect") }, stop: { store.call("disconnect") })
-        } else {
-            connectionActions
+    private func heading(_ status: PairingStatus) -> some View {
+        VStack(spacing: Spacing.controlGap) {
+            Text(status.title).font(StoatType.title)
+                .accessibilityAddTraits(.isHeader)
+            if !status.detail.isEmpty {
+                Text(verbatim: status.detail)
+                    .font(StoatType.body).foregroundStyle(Ink.muted)
+                    .lineSpacing(Spacing.detailGap)
+            }
+            if status.stage == .start { DesktopInstructions() }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var verification: some View {
+        VStack(spacing: Spacing.controlGap) {
+            Text(verbatim: state.verification)
+                .font(StoatType.code)
+                .tracking(2).lineLimit(1).minimumScaleFactor(0.5)
+                .padding(Spacing.itemGap)
+                .background(Ink.panel, in: .rect(cornerRadius: 12))
+                .accessibilityLabel(state.verification.map(String.init).joined(separator: " "))
+                .accessibilityIdentifier("pair.verification")
+            Text(state.t("授权后，手机可控制电脑及其 SSH 主机上的所有 Stoat 终端。",
+                         "This phone will control all Stoat terminals on this computer and its connected SSH hosts."))
+                .font(StoatType.caption).foregroundStyle(Ink.muted)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    @ViewBuilder private var connectionActions: some View {
-        switch state.connection {
-        case "relay_confirmation":
+    @ViewBuilder private func actions(_ stage: PairingStage, reserveRelaySpace: Bool) -> some View {
+        switch stage {
+        case .start, .revoked:
+            PairingInput(reserveRelaySpace: reserveRelaySpace)
+        case .retry:
+            RetryStatus(state: state, retry: { store.call("reconnect") }, stop: { store.call("disconnect") })
+        case .confirm:
             RelayConfirmation()
-        case "connecting", "pairing":
-            Button(state.t("取消", "Cancel")) {
-                store.call(state.connection == "pairing" ? "forget" : "disconnect")
-            }.frame(minHeight: Spacing.hit).accessibilityIdentifier("pair.cancel")
-        case "offline", "relay_expired", "unavailable":
-            if state.connection == "offline" {
+        case .requesting, .verify, .connecting:
+            if stage == .verify { verification }
+            Button { store.call("disconnect") } label: {
+                Text(state.t("取消", "Cancel")).frame(minWidth: Spacing.hit, minHeight: Spacing.hit)
+            }.accessibilityIdentifier("pair.cancel")
+        case .offline, .expired, .unavailable:
+            if stage == .offline {
                 Button(state.t("重新连接", "Reconnect")) { store.call("reconnect") }
                     .buttonStyle(PrimaryButton(large: true))
                     .accessibilityIdentifier("connection.reconnect")
             }
-            if state.canRenewRelay {
-                RelayControl().padding(.top, Spacing.itemGap)
-            }
-            Button(state.t("移除电脑", "Forget computer")) { confirmForget = true }
-                .padding(.top, Spacing.controlGap).frame(minHeight: 52).accessibilityIdentifier("connection.forget")
-        default:
-            Button { scanning = true } label: {
-                HStack(spacing: Spacing.controlGap) {
-                    StoatIcon("scan-qr", size: 20)
-                    Text(state.t("扫描配对码", "Scan pairing code"))
-                }
-            }
-            .buttonStyle(PrimaryButton(large: true))
-            .accessibilityIdentifier("pair.scan")
-            .disabled(readingImage || state.busy)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: Spacing.blockGap) { alternativeActions }.fixedSize()
-                VStack(spacing: Spacing.detailGap) { alternativeActions }
-            }
-            .disabled(readingImage || state.busy)
-            .stoatFont(15, .medium)
-            .padding(.top, Spacing.controlGap)
-            Button {
-                advanced.toggle()
-            } label: {
-                HStack(spacing: Spacing.detailGap) {
-                    Text(state.t("自定义中继", "Private relay")).stoatFont(14)
-                    DisclosureArrow(expanded: advanced, size: 16)
-                }.frame(minHeight: Spacing.hit)
-            }.accessibilityIdentifier("relay.advanced").foregroundStyle(Ink.muted)
-            if advanced {
-                RelayControl().disabled(readingImage)
-            }
+            if state.canRenewRelay { RelayControl() }
+            Button(role: .destructive) { confirmForget = true } label: {
+                Text(state.t("移除电脑", "Forget computer")).frame(minHeight: Spacing.hit)
+            }.foregroundStyle(Ink.error).accessibilityIdentifier("connection.forget")
+        case .wait:
+            EmptyView()
         }
-    }
-
-    @ViewBuilder private var alternativeActions: some View {
-        PhotosPicker(selection: $image, matching: .images) {
-            if readingImage { ProgressView() }
-            else { Text(state.t("从图片识别", "Open QR image")).frame(minHeight: Spacing.hit) }
-        }
-        .accessibilityIdentifier("pair.image")
-        Button { sheet = .pasteCode } label: {
-            Text(state.t("粘贴配对码", "Paste pairing code")).frame(minHeight: Spacing.hit)
-        }.accessibilityIdentifier("pair.manual")
-    }
-
-    nonisolated static func readQR(_ data: Data?) -> String? {
-        guard let data, let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                  kCGImageSourceCreateThumbnailFromImageAlways: true,
-                  kCGImageSourceThumbnailMaxPixelSize: 2048,
-                  kCGImageSourceCreateThumbnailWithTransform: true,
-              ] as CFDictionary) else { return nil }
-        let request = VNDetectBarcodesRequest()
-        request.symbologies = [.qr]
-        try? VNImageRequestHandler(cgImage: image).perform([request])
-        let results: [String]
-        if let observations = request.results, !observations.isEmpty {
-            guard observations.count == 1 else { return nil }
-            results = observations.compactMap(\.payloadStringValue)
-        } else {
-            // Vision's hardware path can be unavailable on the simulator.
-            // A software detector also handles older low-contrast captures.
-            let context = CIContext(options: [.useSoftwareRenderer: true])
-            let scanner = CIDetector(ofType: CIDetectorTypeQRCode, context: context,
-                                     options: [CIDetectorAccuracy: CIDetectorAccuracyHigh])
-            let observations = scanner?.features(in: CIImage(cgImage: image)) ?? []
-            guard observations.count == 1 else { return nil }
-            results = observations.compactMap { ($0 as? CIQRCodeFeature)?.messageString }
-        }
-        guard let value = results.first, MobileStore.validCode(value) else { return nil }
-        return value
     }
 }
 
-struct ManualPair: View {
+private struct DesktopInstructions: View {
     @EnvironmentObject private var store: MobileStore
-    @Environment(\.dismiss) private var dismiss
-    @State private var code = ""
-    @FocusState private var focused: Bool
-    private var state: MobileState {
-        store.state
-    }
-
-    private var clean: String {
-        code.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var showHelp = false
 
     var body: some View {
-        ScrollView {
-            SheetHeading(title: state.t("粘贴配对码", "Paste pairing code"))
-            VStack(alignment: .leading, spacing: Spacing.blockGap) {
-                Text(state.t("从电脑上的 Stoat 复制配对码。请勿将配对码分享给他人。",
-                             "Copy the pairing code from Stoat on your computer. Keep this code private."))
-                    .stoatFont().foregroundStyle(Ink.muted)
-                HStack(spacing: Spacing.controlGap) {
-                    SecureField("stoat://pair/v1/…", text: $code)
-                        .keyboardType(.URL).focused($focused).stoatField()
-                        .privacySensitive().accessibilityIdentifier("pair.code")
-                        .submitLabel(.go).onSubmit(submit)
-                    PasteButton(payloadType: String.self) { values in
-                        if let text = values.first {
-                            code = text; focused = false
-                        }
-                    }
-                    .labelStyle(.titleOnly)
-                    .frame(minHeight: Spacing.hit)
-                    .accessibilityIdentifier("pair.paste")
-                }
-                if !clean.isEmpty, !MobileStore.validCode(clean) {
-                    Text(state.t("请粘贴完整的配对码。", "Paste the entire pairing code."))
-                        .stoatFont(13).foregroundStyle(Ink.error)
-                }
-                Button(state.t("连接", "Connect"), action: submit)
-                    .buttonStyle(PrimaryButton(large: true))
-                    .disabled(!MobileStore.validCode(clean) || state.busy)
-                    .accessibilityIdentifier("pair.submit")
-            }.padding(.horizontal, Spacing.dialogInset).padding(.bottom, Spacing.dialogInset)
+        let state = store.state
+        let path = typeSize.isAccessibilitySize
+            ? state.t("配对步骤", "How to pair")
+            : state.t("桌面端设置 › 手机连接", "Desktop settings › Mobile access")
+        Button { showHelp.toggle() } label: {
+            HStack(spacing: Spacing.controlGap) {
+                Text(path).font(StoatType.detail)
+                StoatIcon("info", size: 16)
+            }
+            .frame(minHeight: Spacing.hit)
+            .contentShape(Rectangle())
         }
-        .scrollBounceBehavior(.basedOnSize)
-        .onAppear { focused = true }
+        .buttonStyle(.plain)
+        .foregroundStyle(Ink.muted)
+        .accessibilityIdentifier("pair.help")
+        .accessibilityHint(state.t("查看配对步骤", "Show pairing instructions"))
+        .popover(isPresented: $showHelp) {
+            ViewThatFits(in: .vertical) {
+                instructions
+                ScrollView { instructions }
+            }
+            .frame(idealWidth: 320, maxWidth: 360)
+            .presentationCompactAdaptation(typeSize.isAccessibilitySize ? .sheet : .popover)
+        }
     }
 
-    private func submit() {
-        guard MobileStore.validCode(clean), !state.busy else { return }
-        let input = clean
-        code = ""
-        dismiss()
-        store.pair(input)
+    private var instructions: some View {
+        Text(store.state.t("在电脑上打开 Stoat，进入「设置 → 手机连接」，点击「开启并配对手机」。已开启时，点击「显示配对码」。无需登录。",
+                         "In Stoat on your computer, open Settings → Mobile access. Choose Enable and pair, or Show code if already enabled. No sign-in needed."))
+            .font(StoatType.detail)
+            .foregroundStyle(Ink.text)
+            .multilineTextAlignment(.leading)
+            .lineSpacing(Spacing.detailGap)
+            .padding(Spacing.blockGap)
     }
 }

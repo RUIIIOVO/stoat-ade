@@ -309,7 +309,7 @@ struct PreferencesView: View {
     }
 
     @ViewBuilder private var connection: some View {
-        if ["unpaired", "revoked", "relay_confirmation"].contains(state.connection) {
+        if state.canSetRelay {
             section(state.t("配对", "Pairing")) {
                 Button { close() } label: {
                     ActionLabel(icon: "scan-qr", title: state.t("连接电脑", "Connect to computer"), color: Ink.accent)
@@ -350,7 +350,7 @@ struct PreferencesView: View {
                 }.buttonStyle(.plain).accessibilityIdentifier("connection.forget")
             }
         }
-        if !state.relayUrl.isEmpty || ["unpaired", "revoked", "relay_confirmation"].contains(state.connection) {
+        if !state.relayUrl.isEmpty || state.canSetRelay {
             section(state.t("自定义中继", "Custom relay")) {
                 if !state.relayUrl.isEmpty && state.connected {
                     Text(state.t("断开连接后可更新中继令牌，原配对会保留。", "Disconnect to update a relay token without removing the pairing."))

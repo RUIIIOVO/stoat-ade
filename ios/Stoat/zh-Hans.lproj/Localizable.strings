@@ -1,12 +1,11 @@
 "Unable to start the session service." = "无法启动会话服务。";
 "Could not read the computer’s response." = "无法读取电脑的响应。";
-"Use the pairing code shown by Stoat on your computer." = "请使用电脑上 Stoat 显示的配对码。";
 "Unlock your device to access the pairing key." = "请解锁设备以访问配对密钥。";
 "Camera unavailable" = "无法使用相机";
-"Close the scanner and paste the pairing code from your computer." = "关闭扫码窗口，粘贴电脑上的配对码。";
-"Point the camera at your computer’s Stoat pairing code." = "将相机对准电脑上 Stoat 显示的配对二维码。";
+"Go back and choose Photos or Paste." = "返回后选择「相册」或「粘贴」。";
+"Scan the code on your computer." = "对准电脑上的配对码。";
 "Camera access is off" = "未开启相机权限";
-"Allow camera access in Settings or paste a pairing code instead." = "在系统设置中允许使用相机，或直接粘贴配对码。";
+"Allow camera access or go back to paste the code." = "允许使用相机，或返回粘贴配对码。";
 "Open Settings" = "打开系统设置";
 "Scan code" = "扫码";
 "Cancel" = "取消";

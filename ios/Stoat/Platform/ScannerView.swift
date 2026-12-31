@@ -5,30 +5,30 @@ struct ScannerView: View {
     let onCode: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
-    @State private var permission = AVCaptureDevice.authorizationStatus(for: .video)
-    @State private var unavailable = false
-    @State private var complete = false
+    private enum Camera { case checking, ready, denied, unavailable, closed }
+    @State private var camera = Camera.checking
 
     var body: some View {
         NavigationStack {
             Group {
-                if unavailable || AVCaptureDevice.default(for: .video) == nil {
+                switch camera {
+                case .unavailable:
                     ContentUnavailableView {
                         Label("Camera unavailable", systemImage: "camera")
                     } description: {
-                        Text("Close the scanner and paste the pairing code from your computer.")
+                        Text("Go back and choose Photos or Paste.")
                     }
-                } else if permission == .authorized {
+                case .ready:
                     ZStack {
                         Color.black.ignoresSafeArea()
-                        if phase == .active, !complete {
+                        if phase == .active {
                             CameraPreview { value in
-                                guard !complete else { return }
-                                complete = true
-                                dismiss()
+                                guard camera == .ready else { return }
+                                camera = .closed
                                 onCode(value)
+                                dismiss()
                             } onUnavailable: {
-                                unavailable = true
+                                if camera == .ready { camera = .unavailable }
                             }
                         }
                         VStack(spacing: Spacing.sectionGap) {
@@ -36,7 +36,7 @@ struct ScannerView: View {
                                 .stroke(.white.opacity(0.9), lineWidth: 2)
                                 .frame(maxWidth: 280, maxHeight: 280)
                                 .aspectRatio(1, contentMode: .fit)
-                            Text("Point the camera at your computer’s Stoat pairing code.")
+                            Text("Scan the code on your computer.")
                                 .font(.subheadline)
                                 .multilineTextAlignment(.center)
                                 .foregroundStyle(.white)
@@ -45,13 +45,15 @@ struct ScannerView: View {
                         }
                         .padding(Spacing.sectionGap)
                     }
-                } else if permission == .notDetermined {
+                case .checking:
                     ProgressView()
-                } else {
+                case .closed:
+                    Color.black.ignoresSafeArea()
+                case .denied:
                     ContentUnavailableView {
                         Label("Camera access is off", systemImage: "camera")
                     } description: {
-                        Text("Allow camera access in Settings or paste a pairing code instead.")
+                        Text("Allow camera access or go back to paste the code.")
                     } actions: {
                         Button("Open Settings") {
                             if let url = URL(string: UIApplication.openSettingsURLString) {
@@ -65,15 +67,23 @@ struct ScannerView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }.accessibilityIdentifier("scanner.cancel")
+                    Button("Cancel") {
+                        camera = .closed
+                        dismiss()
+                    }.accessibilityIdentifier("scanner.cancel")
                 }
             }
             .task(id: phase) {
-                guard phase == .active, AVCaptureDevice.default(for: .video) != nil else { return }
+                guard phase == .active, camera != .closed else { return }
+                guard AVCaptureDevice.default(for: .video) != nil else {
+                    camera = .unavailable
+                    return
+                }
                 if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
                     _ = await AVCaptureDevice.requestAccess(for: .video)
                 }
-                permission = AVCaptureDevice.authorizationStatus(for: .video)
+                guard !Task.isCancelled, camera != .closed else { return }
+                camera = AVCaptureDevice.authorizationStatus(for: .video) == .authorized ? .ready : .denied
             }
         }
     }
@@ -91,12 +101,12 @@ private struct CameraPreview: UIViewRepresentable {
 
     final class Capture: NSObject, AVCaptureMetadataOutputObjectsDelegate {
         let session = AVCaptureSession()
-        private let queue = DispatchQueue(label: "stoat.scanner")
+        private static let queue = DispatchQueue(label: "stoat.scanner", qos: .userInitiated)
         var output: ((String) -> Void)?
         var failed: (() -> Void)?
 
         func start() {
-            queue.async { [self] in
+            Self.queue.async { [self] in
                 let metadata = AVCaptureMetadataOutput()
                 guard let device = AVCaptureDevice.default(for: .video),
                       let input = try? AVCaptureDeviceInput(device: device),
@@ -126,20 +136,18 @@ private struct CameraPreview: UIViewRepresentable {
         func stop() {
             output = nil
             failed = nil
-            queue.async { [self] in session.stopRunning() }
+            Self.queue.async { [self] in session.stopRunning() }
         }
 
         func metadataOutput(_ output: AVCaptureMetadataOutput,
                             didOutput objects: [AVMetadataObject],
                             from connection: AVCaptureConnection)
         {
-            for object in objects {
-                guard let qr = object as? AVMetadataMachineReadableCodeObject,
-                      let value = qr.stringValue else { continue }
-                self.output?(value)
-                self.output = nil
-                break
-            }
+            guard objects.count == 1, let qr = objects.first as? AVMetadataMachineReadableCodeObject,
+                  let value = qr.stringValue, let deliver = self.output else { return }
+            self.output = nil
+            failed = nil
+            deliver(value)
         }
     }
 
