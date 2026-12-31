@@ -198,13 +198,68 @@ impl Terminal {
     }
 }
 
+/// Claude paints suggestions in dim text, with the caret before the first
+/// glyph. A literal "Try …" typed by the user must remain a real draft.
+pub fn claude_suggestion(screen: &vt100::Screen, draft: &str) -> bool {
+    let (row, col) = screen.cursor_position();
+    if draft.is_empty()
+        || draft.contains('\n')
+        || col != 2
+        || !screen
+            .cell(row, 0)
+            .is_some_and(|cell| cell.contents() == "❯")
+    {
+        return false;
+    }
+    let mut suggestion = String::new();
+    for x in col..screen.size().1.get() {
+        let Some(cell) = screen.cell(row, x) else {
+            return false;
+        };
+        if !cell.contents().trim().is_empty() && !cell.dim() {
+            return false;
+        }
+        suggestion.push_str(cell.contents());
+    }
+    suggestion.trim_end() == draft
+}
+
 impl Client {
+    // terminal.read omits attributes. Inspect only a nonempty Claude input
+    // via a short-lived, read-only attachment using the existing dimensions.
+    pub(super) fn suggestion(&self, t: &Terminal, draft: &str) -> bool {
+        use std::{num::NonZeroU16, time::Duration};
+        let (Some(rows), Some(cols)) = (NonZeroU16::new(t.rows), NonZeroU16::new(t.cols)) else {
+            return false;
+        };
+        if t.agent.as_deref() != Some("claude")
+            || draft.is_empty()
+            || draft.contains('\n')
+            || t.rows > 500
+            || t.cols > 1000
+        {
+            return false;
+        }
+        let Ok(stream) = self.attach_with_history(&t.address, t.cols, t.rows, 0) else {
+            return false;
+        };
+        let Ok(first) = stream.output.recv_timeout(Duration::from_millis(250)) else {
+            return false;
+        };
+        let mut parser = vt100::Parser::new(rows, cols, 0);
+        parser.process(&first);
+        for bytes in stream.output.try_iter().take(16) {
+            parser.process(&bytes);
+        }
+        claude_suggestion(parser.screen(), draft)
+    }
+
     // Core's draft protection expires after a quiet period. Its idle flag
     // alone cannot establish that a native editor is empty. Even for agents
     // launched in a shell we must inspect the editor, without mirroring it.
     pub(super) fn submission_input(&self, t: &Terminal) -> Result<Option<String>, String> {
         let mut snapshot = self.rpc("terminal.read", json!({"terminal":t.address,"lines":0}))?;
-        if snapshot["complete"] != true || snapshot["how"] != "screen" {
+        if !t.usable_screen(&snapshot) {
             return Err("editor: incomplete terminal snapshot".into());
         }
         let screen: String = decode(snapshot["text"].take())?;
@@ -216,7 +271,75 @@ impl Client {
         let (edit, _) = parse(agent, &lines)
             .filter(|(edit, _)| agent != "pi" || !rule(edit.footer))
             .ok_or("editor: cannot identify native input")?;
+        if edit
+            .draft
+            .as_deref()
+            .is_some_and(|text| self.suggestion(t, text))
+        {
+            return Ok(Some(String::new()));
+        }
+        if snapshot["complete"] != true && edit.draft.as_deref() != Some("") {
+            return Err("draft: review the recovered terminal edit".into());
+        }
         Ok(edit.draft)
+    }
+
+    /// Type into a verified CLI editor without a paste wrapper. Only known
+    /// informational menus get Return. Extensions and arguments remain drafts.
+    pub fn open_command(&self, t: &Terminal, command: &str) -> Result<(), String> {
+        if !command.starts_with('/')
+            || command.len() > 512
+            || command.chars().any(char::is_control)
+            || !matches!(t.agent.as_deref(), Some("codex" | "claude" | "pi"))
+            || t.launch_id().is_none()
+        {
+            return Err("command: invalid command".into());
+        }
+        let _delivery = self.begin_delivery(t)?;
+        let mut live: Terminal = decode(self.rpc("terminal.get", json!({"terminal":t.address}))?)?;
+        live.normalize();
+        if live.address != t.address
+            || live.created_ms != t.created_ms
+            || live.launch_id() != t.launch_id()
+            || live.state != "live"
+            || live.reason.is_some()
+            || live.agent != t.agent
+            || live.thread != t.thread
+            || live.has_active_task()
+            || live.labels.get("stoat").map(String::as_str) != Some("1")
+        {
+            return Err("blocked: session changed".into());
+        }
+        if self.submission_input(&live)?.as_deref() != Some("") {
+            return Err("draft: terminal input is not empty".into());
+        }
+        let parts = command
+            .chars()
+            .map(|ch| {
+                if ch == ' ' {
+                    "space".into()
+                } else {
+                    ch.to_string()
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut keys = parts.iter().map(String::as_str).collect::<Vec<_>>();
+        if matches!(command, "/model" | "/resume")
+            || (live.agent.as_deref() != Some("pi")
+                && matches!(command, "/status" | "/permissions" | "/mcp"))
+            || matches!(
+                (live.agent.as_deref(), command),
+                (Some("pi"), "/settings" | "/session" | "/tree" | "/fork")
+                    | (Some("codex"), "/diff" | "/agent")
+                    | (
+                        Some("claude"),
+                        "/help" | "/context" | "/agents" | "/config" | "/login"
+                    )
+            )
+        {
+            keys.push("enter");
+        }
+        self.keys(&t.address, &keys)
     }
 
     // Only reconcile an edit at explicit submission. Switching views itself
@@ -368,4 +491,15 @@ mod tests {
             "Would you like to run the following command?\n‣ Yes, proceed\n────────\n\n────────\nEsc to cancel"
         ));
     }
+}
+
+#[test]
+fn ghost_text_is_not_an_edit() {
+    let mut parser = vt100::Parser::default();
+    parser.process("❯ \x1b[2mTry \"refactor <filepath>\"\x1b[0m\x1b[1;3H".as_bytes());
+    let hint = r#"Try "refactor <filepath>""#;
+    assert!(claude_suggestion(parser.screen(), hint));
+    assert!(!claude_suggestion(parser.screen(), "other"));
+    parser.process(b"T\x1b[1;3H");
+    assert!(!claude_suggestion(parser.screen(), hint));
 }

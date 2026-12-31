@@ -92,7 +92,8 @@ impl Client {
         let screen = self.read(&t.address, 0)?;
         if !t
             .editor(&screen)
-            .is_some_and(|editor| editor.draft.as_deref() == Some(""))
+            .and_then(|editor| editor.draft)
+            .is_some_and(|text| text.is_empty() || self.suggestion(t, &text))
         {
             return Ok(false);
         }

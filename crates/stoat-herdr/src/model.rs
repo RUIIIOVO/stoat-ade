@@ -45,6 +45,8 @@ pub struct Terminal {
     pub created_ms: u64,
     pub cols: u16,
     pub rows: u16,
+    #[serde(default)]
+    pub screen: Option<String>,
     pub state: String,
     pub status: Option<Status>,
     pub agent: Option<String>,
@@ -96,6 +98,30 @@ fn identify_args(argv: &[String]) -> Option<&'static str> {
 }
 
 impl Terminal {
+    /// Herdr marks the whole buffer inexact when it reattaches to a surviving
+    /// holder. This describes missing scrollback. Only consider a screen-only
+    /// read on a managed local CLI with a matching live status reporter.
+    /// Callers must still validate the actual editor or the exact live dialog.
+    pub(crate) fn usable_screen(&self, frame: &serde_json::Value) -> bool {
+        if frame["how"] != "screen" {
+            return false;
+        }
+        if frame["complete"] == true {
+            return true;
+        }
+        frame["complete"] == false
+            && self.screen.as_deref() == Some("inexact")
+            && self.state == "live"
+            && self.reason.is_none()
+            && self.labels.get("stoat").is_some_and(|v| v == "1")
+            && self.launch_id().is_some()
+            && matches!(self.agent.as_deref(), Some("codex" | "claude" | "pi"))
+            && self
+                .status
+                .as_ref()
+                .is_some_and(|s| identify(&s.app) == self.agent.as_deref())
+    }
+
     /// An agent process can be idle before it has published its first status.
     /// A foreground command in a regular terminal is still a running task.
     pub fn has_active_task(&self) -> bool {
@@ -233,4 +259,37 @@ mod tests {
         assert_eq!(t.status.unwrap().state, "blocked");
         assert_eq!(t.agent.as_deref(), Some("codex"));
     }
+}
+
+#[test]
+fn recovered_scrollback_needs_a_matching_managed_live_agent() {
+    let mut t = Terminal {
+        state: "live".into(),
+        address: "t1".into(),
+        agent: Some("claude".into()),
+        status: Some(Status {
+            app: "claude-code".into(),
+            state: "blocked".into(),
+            ..Default::default()
+        }),
+        labels: [
+            ("stoat".into(), "1".into()),
+            ("stoat-log".into(), uuid::Uuid::new_v4().to_string()),
+            ("stoat-agent".into(), "claude".into()),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let partial = serde_json::json!({"complete":false,"how":"screen"});
+    assert!(!t.usable_screen(&partial));
+    t.screen = Some("inexact".into());
+    assert!(t.usable_screen(&partial));
+    assert!(!t.usable_screen(&serde_json::json!({"complete":false,"how":"history"})));
+    t.status.as_mut().unwrap().app = "codex".into();
+    assert!(!t.usable_screen(&partial));
+    t.agent = Some("codex".into());
+    t.labels.insert("stoat-agent".into(), "codex".into());
+    assert!(t.usable_screen(&partial));
+    t.address = "remote/t1".into();
+    assert!(!t.usable_screen(&partial));
 }

@@ -5135,6 +5135,7 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
+ "vt100",
 ]
 
 [[package]]

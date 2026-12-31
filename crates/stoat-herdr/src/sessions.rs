@@ -351,8 +351,14 @@ impl Terminal {
                     &p["thread_settings"]["model"],
                     &p["thread_settings"]["reasoning_effort"],
                 ),
-                (Some("claude"), Some("assistant")) if record["isSidechain"] != true => {
-                    (&record["requestedModel"], &record["effort"])
+                (Some("claude"), Some("assistant"))
+                    if record["isSidechain"] != true
+                        && record["sessionId"].as_str() == self.launch_id() =>
+                {
+                    (
+                        &record["requestedModel"],
+                        record.get("perTurnEffort").unwrap_or(&record["effort"]),
+                    )
                 }
                 (Some("pi"), Some("model_change" | "thinking_level_change")) => {
                     if result.0.is_none()
@@ -379,6 +385,54 @@ impl Terminal {
             }
         }
         result
+    }
+}
+
+impl Terminal {
+    /// A child path must be tied to this exact live session. Never infer a
+    /// relationship from the current folder, a nickname or the latest log.
+    pub fn child_log(&self, child: &str) -> Option<PathBuf> {
+        self.launch_id()?;
+        match self.agent.as_deref()? {
+            "codex" => {
+                let parent = self.thread.as_deref()?;
+                thread_millis(parent)?;
+                thread_millis(child)?;
+                let (_, path) = rollout(&sessions_dir()?, child)?;
+                let mut line = Vec::new();
+                BufReader::new(std::fs::File::open(&path).ok()?)
+                    .take(2 * 1024 * 1024)
+                    .read_until(b'\n', &mut line)
+                    .ok()?;
+                let header: Value = serde_json::from_slice(&line).ok()?;
+                let p = &header["payload"];
+                let origin = &p["source"]["subagent"]["thread_spawn"];
+                (header["type"] == "session_meta"
+                    && p["id"] == child
+                    && origin["parent_thread_id"] == parent
+                    && p.get("parent_thread_id").is_none_or(|v| v == parent))
+                .then_some(path)
+            }
+            "claude" => {
+                if child.is_empty()
+                    || child.len() > 100
+                    || !child
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    return None;
+                }
+                let root = self.transcript_path()?.with_extension("");
+                let file = root.join("subagents").join(format!("agent-{child}.jsonl"));
+                if !root.symlink_metadata().ok()?.is_dir()
+                    || !file.parent()?.symlink_metadata().ok()?.is_dir()
+                {
+                    return None;
+                }
+                file.symlink_metadata().ok()?.is_file().then_some(file)
+            }
+            _ => None,
+        }
     }
 }
 

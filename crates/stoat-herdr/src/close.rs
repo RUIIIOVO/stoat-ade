@@ -45,6 +45,9 @@ impl Client {
         intent: CloseIntent,
     ) -> Result<Option<CloseWarning>, String> {
         let _lock = configure::SWITCH.lock().unwrap();
+        if self.delivering(terminal) {
+            return Err("blocked: message delivery in progress".into());
+        }
         let mut live: Terminal =
             decode(self.rpc("terminal.get", json!({"terminal":terminal.address}))?)?;
         live.normalize();

@@ -13,7 +13,7 @@ fn input_clear(agent: &str, screen: &str) -> bool {
         return input.draft.as_deref() == Some("");
     }
     match agent {
-        "claude" => screen.contains('❯') && !claude_draft(screen),
+        "claude" => false,
         "codex" => screen
             .lines()
             .rev()
@@ -129,7 +129,8 @@ impl Client {
         let _lock = SWITCH.lock().unwrap();
         let mut live: Terminal = decode(self.rpc("terminal.get", json!({"terminal":t.address}))?)?;
         live.normalize();
-        if live.created_ms != t.created_ms
+        if self.delivering(t)
+            || live.created_ms != t.created_ms
             || live.state != "live"
             || live.thread != t.thread
             || live.agent != t.agent
@@ -184,10 +185,20 @@ impl Client {
         }
     }
 
-    fn idle_source(&self, t: &Terminal) -> Result<String, String> {
+    fn clear_for_switch(&self, t: &Terminal, screen: &str) -> bool {
+        let agent = t.agent.as_deref().unwrap_or_default();
+        input_clear(agent, screen)
+            || (agent == "claude"
+                && editor(agent, screen)
+                    .and_then(|edit| edit.draft)
+                    .is_some_and(|draft| self.suggestion(t, &draft)))
+    }
+
+    fn idle_source(&self, t: &Terminal) -> Result<(), String> {
         let mut live: Terminal = decode(self.rpc("terminal.get", json!({"terminal":t.address}))?)?;
         self.normalize_and_pin(&mut live);
-        if live.address != t.address
+        if self.delivering(t)
+            || live.address != t.address
             || live.created_ms != t.created_ms
             || live.state != "live"
             || live.reason.is_some()
@@ -207,10 +218,10 @@ impl Client {
             return Err("Session changed or busy".into());
         }
         let screen = self.read(&t.address, 0)?;
-        if !input_clear(t.agent.as_deref().unwrap_or(""), &screen) {
+        if !self.clear_for_switch(&live, &screen) {
             return Err("Finish the current prompt first".into());
         }
-        Ok(screen)
+        Ok(())
     }
     pub fn configure(&self, t: &Terminal, model: &str, effort: &str) -> Result<(), String> {
         if model.is_empty() {
@@ -277,7 +288,7 @@ impl Client {
                 .remove(agent)
                 .ok_or("Agent unavailable")?,
         ];
-        let screen = self.idle_source(t)?;
+        self.idle_source(t)?;
         argv.extend(flags(t, model, effort, permission)?);
         let mut labels = t.labels.clone();
         labels.insert("stoat".into(), "pending".into());
@@ -300,9 +311,9 @@ impl Client {
         // successor while the original process still holds the writer lock.
         let _lock = SWITCH.lock().unwrap();
         let _lease = self.switch_lease()?;
-        if self.idle_source(t)? != screen {
-            return Err("Session changed during model selection".into());
-        }
+        // Animated gutters and warning counters change while the editor is
+        // still empty. Recheck identity, status and draft, not painted pixels.
+        self.idle_source(t)?;
         recovery::CHECK_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
         let closed = self.rpc("terminal.kill", json!({"terminal":t.address}))?;
         if closed["state"] != "finished" {
@@ -419,7 +430,7 @@ impl Client {
                 let trust = agent == "claude"
                     && current.cwd == t.cwd
                     && claude_folder_prompt(current.status.as_ref(), &text, &t.cwd).is_some();
-                if !trust && !input_clear(agent, &text) {
+                if !trust && !self.clear_for_switch(&current, &text) {
                     ready = false;
                     continue;
                 }

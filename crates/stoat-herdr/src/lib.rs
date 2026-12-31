@@ -3,11 +3,12 @@
 //! same relay. On disconnect, discard the client, reconnect and list live terminals.
 mod close;
 mod configure;
+mod delivery;
 mod discovery;
 mod editor;
 pub use close::{CloseIntent, CloseWarning};
 pub use discovery::{AGENT_IDS, CORE_NOT_FOUND, INVALID_CORE_PATH, INVALID_SESSION};
-pub use editor::{Editor, editor};
+pub use editor::{Editor, claude_suggestion, editor};
 mod model;
 mod permission;
 pub use permission::Permission;
@@ -121,6 +122,21 @@ impl Client {
         rows: u16,
     ) -> Result<Terminal, String> {
         self.run_pane(on, cwd, agent, (cols, rows), None, None)
+    }
+
+    /// Start the native picker in its own process. Interactive /resume can
+    /// keep the original writer locked even after switching conversations.
+    pub fn codex_history(&self, cwd: &str) -> Result<Terminal, String> {
+        let bin = self
+            .installed(None)?
+            .remove("codex")
+            .ok_or("Codex not found in Herdr Core PATH")?;
+        let mut argv = vec![bin];
+        let mut meta = labels();
+        meta["stoat-agent"] = json!("codex");
+        sessions::identify_launch("codex", &mut argv, Some(cwd), &mut meta);
+        argv.push("resume".into());
+        self.create_terminal(None, Some(cwd), argv, (96, 28), meta)
     }
 
     /// Keep the relationship in the same terminal.run request as creation.
@@ -331,39 +347,74 @@ impl Client {
         {
             return Err("blocked: agent is busy or waiting for input".into());
         }
-        let _lock = configure::SWITCH.lock().unwrap();
-        // A concurrent model change or recovered shell may have replaced
-        // the original process while this message waited in the queue.
-        let mut live: Terminal =
-            decode(self.rpc("terminal.get", json!({"terminal":terminal.address}))?)?;
-        live.normalize();
-        if live.state != "live"
-            || live.address != terminal.address
-            || live.created_ms != terminal.created_ms
-            || live.agent != terminal.agent
-            || live.labels.get("stoat-agent") != terminal.labels.get("stoat-agent")
-            || live.labels.get("stoat-log") != terminal.labels.get("stoat-log")
-        {
-            return Err("missing: selected agent changed".into());
-        }
-        if live.has_active_task() {
-            return Err("blocked: agent is busy or waiting for input".into());
-        }
-        let require_idle = require_idle || live.agent.as_ref() != live.labels.get("stoat-agent");
-        let native = self.submission_input(&live)?;
-        if let Some(expected) = expected_editor.filter(|text| !text.is_empty()) {
-            if !require_idle && native.as_deref() == Some(expected) {
-                return self.submit_edit(&live, expected, text);
+        let _delivery = self.begin_delivery(terminal)?;
+        let start = std::time::Instant::now();
+        let mut retried = false;
+        loop {
+            // A concurrent model change or recovered shell may have replaced
+            // the original process while this message waited in the queue.
+            let mut live: Terminal =
+                decode(self.rpc("terminal.get", json!({"terminal":terminal.address}))?)?;
+            live.normalize();
+            if live.state != "live"
+                || live.address != terminal.address
+                || live.created_ms != terminal.created_ms
+                || live.agent != terminal.agent
+                || (terminal.thread.is_some() && live.thread != terminal.thread)
+                || live.labels.get("stoat-agent") != terminal.labels.get("stoat-agent")
+                || live.labels.get("stoat-log") != terminal.labels.get("stoat-log")
+            {
+                return Err("missing: selected agent changed".into());
             }
-            return Err("draft: terminal draft has changed".into());
-        }
-        if native.as_deref() != Some("") {
-            return Err("draft: the terminal has unsent text".into());
-        }
-        if require_idle {
-            self.send_idle(&terminal.address, text)
-        } else {
-            self.send(&terminal.address, text)
+            if live.has_active_task() {
+                return Err("blocked: agent is busy or waiting for input".into());
+            }
+            let require_idle =
+                require_idle || live.agent.as_ref() != live.labels.get("stoat-agent");
+            if live.agent.as_deref() == Some("claude")
+                && claude_login_required(&self.read(&live.address, 0)?)
+            {
+                return Err("login: Claude Code is signed out".into());
+            }
+            let native = match self.submission_input(&live) {
+                Err(e)
+                    if live.launch_id().is_some()
+                        && matches!(live.agent.as_deref(), Some("codex" | "claude" | "pi"))
+                        && e == "editor: cannot identify native input"
+                        && start.elapsed() < std::time::Duration::from_secs(3) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    continue;
+                }
+                result => result?,
+            };
+            if let Some(expected) = expected_editor.filter(|text| !text.is_empty()) {
+                if !require_idle && native.as_deref() == Some(expected) {
+                    return self.submit_edit(&live, expected, text);
+                }
+                return Err("draft: terminal draft has changed".into());
+            }
+            if native.as_deref() != Some("") {
+                return Err("draft: the terminal has unsent text".into());
+            }
+            if require_idle {
+                return self.send_idle(&terminal.address, text);
+            }
+            let result = self.send(&terminal.address, text);
+            // Core explicitly guarantees no bytes were typed on this response.
+            // Never retry timeouts, unknown results or an edit already submitted.
+            if !retried
+                && matches!(live.agent.as_deref(), Some("codex" | "claude" | "pi"))
+                && live.launch_id().is_some()
+                && result
+                    .as_ref()
+                    .is_err_and(|e| delivery::startup_refusal(e, &terminal.address))
+            {
+                retried = true;
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                continue;
+            }
+            return result;
         }
     }
 
@@ -564,7 +615,7 @@ impl Client {
                 return Err(changed.into());
             }
             let frame = self.rpc("terminal.read", json!({"terminal":address, "lines":0}))?;
-            if frame["complete"] != true || frame["how"] != "screen" {
+            if !live.usable_screen(&frame) {
                 return Err(changed.into());
             }
             let screen = frame["text"].as_str().ok_or(changed)?;
@@ -599,6 +650,32 @@ impl Client {
     }
 }
 
+/// Check the status line immediately above the live Claude editor. A
+/// previous error in the conversation is not evidence of a signed-out CLI.
+pub fn claude_login_required(screen: &str) -> bool {
+    let mut lines = screen.trim_end().lines().rev();
+    if !lines
+        .by_ref()
+        .take(7)
+        .any(|line| line.trim().starts_with("────────"))
+    {
+        return false;
+    }
+    if !lines
+        .by_ref()
+        .take(12)
+        .any(|line| line.trim_start().starts_with('❯'))
+    {
+        return false;
+    }
+    lines
+        .next()
+        .is_some_and(|line| line.trim().starts_with("────────"))
+        && lines
+            .next()
+            .is_some_and(|line| line.trim().ends_with("Not logged in · run /login"))
+}
+
 /// Some native menus await user input even before OSC status is available.
 /// Never infer a choice or send Enter from the chat composer while one is open.
 pub fn interactive_prompt(content: &str) -> bool {
@@ -621,35 +698,11 @@ fn menu_visible(content: &str) -> bool {
         || content.contains("Trust this folder?")
         || (content.contains("Choose a login method") && content.contains("OAuth"))
         || (content.contains("Select a model") && content.contains("Esc"))
+        || (content.contains("Select model")
+            && content.contains("enter to save")
+            && content.contains("esc to cancel"))
         || (content.contains("No models available") && content.contains("/login"))
         || (content.contains("Do you want to proceed?") && content.contains("Esc"))
-}
-
-/// Claude can restore a submitted prompt as an editable draft after Escape.
-/// Only the final pair of horizontal rules encloses the live input, not history.
-fn claude_draft(screen: &str) -> bool {
-    fn rule(s: &str) -> bool {
-        let s = s.trim();
-        s.starts_with("────────") && s.chars().all(|ch| ch == '─')
-    }
-    let mut lines = screen.lines().rev();
-    if !lines.any(rule) {
-        return false;
-    }
-    let mut draft = false;
-    let mut found = false;
-    for line in lines {
-        if rule(line) {
-            return found && draft;
-        }
-        if let Some(prompt) = line.trim_start().strip_prefix('❯') {
-            found = true;
-            draft |= !prompt.trim().is_empty();
-        } else {
-            draft |= !line.trim().is_empty();
-        }
-    }
-    false
 }
 
 #[cfg(test)]
@@ -658,6 +711,11 @@ mod prompt_tests {
 
     #[test]
     fn claude_restored_text_must_not_be_appended_to() {
+        let claude_draft = |screen: &str| {
+            editor("claude", screen)
+                .and_then(|e| e.draft)
+                .is_some_and(|text| !text.is_empty())
+        };
         let bar = "─".repeat(96);
         let before = format!("❯ prior message\nresponse\n{bar}\n");
         let after = format!("\n{bar}\n  ⏸ manual mode on · ? for shortcuts");
@@ -666,6 +724,19 @@ mod prompt_tests {
         assert!(claude_draft(&format!("{before}❯ qa-hold{after}")));
         assert!(claude_draft(&format!("{before}❯\n  第二行{after}")));
         assert!(!claude_draft("❯ old message\n────────"));
+    }
+    #[test]
+    fn claude_auth_banner_must_be_attached_to_the_live_editor() {
+        let login = "Not logged in · run /login";
+        let input = "────────\n❯ Try a prompt\n────────\n  ? for shortcuts";
+        assert!(claude_login_required(&format!("{login}\n{input}")));
+        assert!(!claude_login_required(&format!(
+            "{login}\nSigned in\n{input}"
+        )));
+        assert!(!claude_login_required(login));
+        assert!(interactive_prompt(
+            "Select model\n❯ 5. Haiku\nenter to save · esc to cancel"
+        ));
     }
     #[test]
     fn native_menus_never_receive_chat_input() {

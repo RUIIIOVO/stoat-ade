@@ -32,7 +32,7 @@ fn submit(
     let weak = Arc::downgrade(&transport);
     let client = Client {
         transport,
-        session: "fixture".into(),
+        session: format!("fixture-{}", uuid::Uuid::new_v4()),
     };
     let mut live = Terminal {
         address: "t1".into(),
@@ -177,4 +177,35 @@ fn full_view_detaches_without_replaying_input_or_closing_the_replacement() {
     drop(first);
     next.write(b"new").unwrap();
     assert_eq!(read_frame(&mut frames).unwrap(), (8, DATA, b"new".to_vec()));
+}
+
+#[test]
+fn delivery_locks_only_one_terminal_across_connections() {
+    let (transport, _rx) = loopback();
+    let (other, _other_rx) = loopback();
+    let session = format!("delivery-{}", uuid::Uuid::new_v4());
+    let client = Client {
+        transport,
+        session: session.clone(),
+    };
+    let second = Client {
+        transport: other,
+        session,
+    };
+    let terminal = Terminal {
+        address: "t1".into(),
+        created_ms: 24,
+        ..Default::default()
+    };
+    let delivery = client.begin_delivery(&terminal).unwrap();
+    assert!(second.begin_delivery(&terminal).is_err());
+    assert!(second.delivering(&terminal));
+    let other = Terminal {
+        address: "t2".into(),
+        ..terminal.clone()
+    };
+    assert!(second.begin_delivery(&other).is_ok());
+    drop(delivery);
+    assert!(!second.delivering(&terminal));
+    assert!(second.begin_delivery(&terminal).is_ok());
 }
