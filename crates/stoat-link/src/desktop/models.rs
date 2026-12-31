@@ -103,14 +103,37 @@ fn claude() -> Choices {
             .is_some_and(|v| matches!(v.as_str(), "1" | "true"))
     });
     let mut models = vec![];
-    for id in ["sonnet", "opus", "haiku", &model] {
+    let picker = settings["modelPicker"]["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(256)
+        .filter_map(|m| {
+            let id = m["model"].as_str().filter(|s| valid(s))?;
+            let label = m["label"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() < 192 && !s.chars().any(char::is_control))
+                .unwrap_or(id);
+            Some((id, label))
+        })
+        .collect::<Vec<_>>();
+    let mut aliases = picker.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+    if aliases.is_empty() {
+        aliases.extend(["sonnet", "opus", "haiku"]);
+        if !third_party {
+            aliases.push("fable");
+        }
+    }
+    let caps = setting("CLAUDE_CODE_MODEL_CAPABILITIES").unwrap_or_default();
+    aliases.push(&model);
+    for id in aliases {
         if !valid(id) || models.iter().any(|m: &Model| m.id == id) {
             continue;
         }
         // Aliases can point to an older model on a different provider.
         let alias = id.trim_end_matches("[1m]");
         let resolved = match alias {
-            "sonnet" | "opus" | "haiku" => setting(&format!(
+            "sonnet" | "opus" | "haiku" | "fable" => setting(&format!(
                 "ANTHROPIC_DEFAULT_{}_MODEL",
                 alias.to_ascii_uppercase()
             ))
@@ -145,7 +168,24 @@ fn claude() -> Choices {
         } else {
             "medium"
         };
-        models.push(item(id, id, levels, default));
+        let label = picker
+            .iter()
+            .find(|(key, _)| *key == id)
+            .map_or(id, |(_, name)| *name);
+        let mut supported = levels.to_vec();
+        if let Some((_, values)) = caps
+            .split(';')
+            .filter_map(|v| v.split_once('='))
+            .find(|(name, _)| *name == alias)
+        {
+            let has = |cap: &str| values.split(',').any(|v| v == cap);
+            supported.retain(|level| match *level {
+                "xhigh" => has("xhigh_effort"),
+                "max" => has("max_effort"),
+                _ => has("effort"),
+            });
+        }
+        models.push(item(id, label, &supported, default));
     }
     Choices {
         models,
@@ -255,6 +295,39 @@ pub fn choices_from(client: &Client, t: &Terminal, screen: &str) -> Choices {
     session_choices(client, t, screen).0
 }
 
+// Only use the CLI's live footer for display. An apparent permission mode
+// in an old message must never become a permission grant at relaunch.
+fn claude_footer(c: &mut Choices, screen: &str, footer: &str) -> Option<stoat_herdr::Permission> {
+    use stoat_herdr::Permission;
+    let mut lines = screen.trim_end().lines().rev();
+    if lines
+        .by_ref()
+        .take(7)
+        .any(|s| s.trim_start().starts_with("────────"))
+        && lines
+            .by_ref()
+            .take(20)
+            .any(|s| s.trim_start().starts_with("────────"))
+        && let Some(status) = lines
+            .next()
+            .and_then(|s| s.trim().strip_suffix(" · /effort"))
+        && let Some(level) = status.split_whitespace().last()
+        && c.current()
+            .is_some_and(|m| m.efforts.iter().any(|e| e == level))
+    {
+        c.effort = level.to_string();
+    }
+    let (mode, _) = footer.split_once(" (shift+tab to cycle)")?;
+    match mode.trim_start_matches(|c: char| !c.is_alphabetic()) {
+        "auto mode on" => Some(Permission::Auto),
+        "plan mode on" => Some(Permission::Plan),
+        "manual mode on" => Some(Permission::Manual),
+        "accept edits on" => Some(Permission::AcceptEdits),
+        "bypass permissions on" => Some(Permission::Bypass),
+        _ => None,
+    }
+}
+
 pub fn session_choices(
     client: &Client,
     t: &Terminal,
@@ -309,10 +382,15 @@ pub fn session_choices(
     } else {
         c.effort.clear()
     }
+    let mut mode = permission.or_else(|| t.permission_override());
     if let Some(edit) = t.editor(screen) {
-        apply_footer(&mut c, agent, edit.footer);
+        if agent == "claude" {
+            mode = claude_footer(&mut c, screen, edit.footer).or(mode);
+        } else {
+            apply_footer(&mut c, agent, edit.footer);
+        }
     }
-    (c, permission.or_else(|| t.permission_override()))
+    (c, mode)
 }
 
 pub fn configure(client: &Client, t: &Terminal, model: &str, effort: &str) -> Result<(), String> {
@@ -344,6 +422,22 @@ mod tests {
         assert_eq!(c.effort, "xhigh");
         apply_footer(&mut c, "pi", "0% (ai) group/wb • high");
         assert_eq!((&*c.model, &*c.effort), ("ai/group/wb", "high"));
+    }
+
+    #[test]
+    fn claude_live_footer_matches_model_menu() {
+        let mut c = Choices {
+            models: vec![item("haiku", "haiku", &["medium", "high"], "high")],
+            model: "haiku".into(),
+            effort: "high".into(),
+        };
+        let footer = "⏵⏵ auto mode on (shift+tab to cycle) · ← for agents";
+        let screen = format!("◐ medium · /effort\n────────\n❯ \n────────\n{footer}");
+        assert_eq!(
+            claude_footer(&mut c, &screen, footer),
+            Some(stoat_herdr::Permission::Auto)
+        );
+        assert_eq!(c.effort, "medium");
     }
 
     #[test]
