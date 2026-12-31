@@ -280,9 +280,9 @@ impl Terminal {
 // A terminal user may also change settings while GUI mode is hidden. Only
 // consider records from this process, not prior turns from a resumed thread.
 impl Terminal {
-    pub fn recent_settings(&self) -> (Option<String>, Option<String>) {
+    pub fn recent_settings(&self) -> (Option<String>, Option<String>, Option<super::Permission>) {
         use std::io::{Read, Seek, SeekFrom};
-        let mut result = (None, None);
+        let mut result = (None, None, None);
         let Some(path) = self.transcript_path() else {
             return result;
         };
@@ -304,10 +304,13 @@ impl Terminal {
             return result;
         }
         for line in bytes.rsplit(|b| *b == b'\n') {
-            if !line
-                .windows(7)
-                .any(|s| s == b"\"model\"" || s == b"modelId" || s == b"thinkin")
-            {
+            if !line.windows(7).any(|s| {
+                s == b"\"model\""
+                    || s == b"modelId"
+                    || s == b"thinkin"
+                    || s == b"permiss"
+                    || s == b"sandbox"
+            }) {
                 continue;
             }
             let Ok(record) = serde_json::from_slice::<Value>(line) else {
@@ -323,6 +326,25 @@ impl Terminal {
                 break;
             }
             let p = &record["payload"];
+            if result.2.is_none() {
+                let agent = self.agent.as_deref().unwrap_or_default();
+                let mode = match (agent, record["type"].as_str()) {
+                    ("codex", Some("turn_context")) => &p["sandbox_policy"]["type"],
+                    ("codex", Some("event_msg")) if p["type"] == "thread_settings_applied" => {
+                        &p["thread_settings"]["sandbox_policy"]["type"]
+                    }
+                    ("claude", Some("user"))
+                        if record["isSidechain"] != true
+                            && record["sessionId"].as_str() == self.launch_id() =>
+                    {
+                        &record["permissionMode"]
+                    }
+                    _ => &Value::Null,
+                };
+                result.2 = mode
+                    .as_str()
+                    .and_then(|value| super::Permission::parse(agent, value));
+            }
             let (model, effort) = match (self.agent.as_deref(), record["type"].as_str()) {
                 (Some("codex"), Some("turn_context")) => (&p["model"], &p["effort"]),
                 (Some("codex"), Some("event_msg")) if p["type"] == "thread_settings_applied" => (
@@ -349,7 +371,10 @@ impl Terminal {
             if result.1.is_none() {
                 result.1 = effort.as_str().map(str::to_owned)
             }
-            if result.0.is_some() && result.1.is_some() {
+            if result.0.is_some()
+                && result.1.is_some()
+                && (result.2.is_some() || self.agent.as_deref() == Some("pi"))
+            {
                 break;
             }
         }

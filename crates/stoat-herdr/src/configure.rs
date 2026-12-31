@@ -40,12 +40,17 @@ fn input_clear(agent: &str, screen: &str) -> bool {
     }
 }
 
-fn flags(t: &Terminal, model: &str, effort: &str) -> Result<Vec<String>, String> {
+fn flags(
+    t: &Terminal,
+    model: &str,
+    effort: &str,
+    permission: Option<Permission>,
+) -> Result<Vec<String>, String> {
     let history = t.transcript_path().filter(|p| {
         p.symlink_metadata()
             .is_ok_and(|m| m.is_file() && m.len() > 0)
     });
-    launch_flags(t, model, effort, history.is_some())
+    launch_flags(t, model, effort, permission, history.is_some())
 }
 
 // Recovery checks the exact same argv contract. A log file can appear after
@@ -54,6 +59,7 @@ pub(super) fn launch_flags(
     t: &Terminal,
     model: &str,
     effort: &str,
+    permission: Option<Permission>,
     recorded: bool,
 ) -> Result<Vec<String>, String> {
     let mut args = Vec::<String>::new();
@@ -89,7 +95,9 @@ pub(super) fn launch_flags(
         }
         _ => return Err("Unmanaged agent".into()),
     }
-    args.extend(["--model".into(), model.into()]);
+    if !model.is_empty() {
+        args.extend(["--model".into(), model.into()]);
+    }
     if !effort.is_empty() {
         match t.agent.as_deref() {
             Some("codex") => {
@@ -98,6 +106,9 @@ pub(super) fn launch_flags(
             Some("pi") => args.extend(["--thinking".into(), effort.into()]),
             _ => args.extend(["--effort".into(), effort.into()]),
         }
+    }
+    if let Some(mode) = permission {
+        mode.append(t.agent.as_deref().unwrap_or_default(), &mut args)?;
     }
     Ok(args)
 }
@@ -202,6 +213,47 @@ impl Client {
         Ok(screen)
     }
     pub fn configure(&self, t: &Terminal, model: &str, effort: &str) -> Result<(), String> {
+        if model.is_empty() {
+            return Err("Invalid model selection".into());
+        }
+        let mut mode = t.permission_override();
+        if let Some(live) = t.recent_settings().2
+            && !live.unrestricted()
+        {
+            // Respect restrictions chosen later in the terminal.
+            mode = Some(live);
+        }
+        self.reconfigure(t, model, effort, mode)
+    }
+
+    pub fn set_permission(&self, t: &Terminal, mode: Permission) -> Result<(), String> {
+        // A catalogue fallback is only a display suggestion. Pass through
+        // CLI defaults unless an existing turn or launch supplied a model.
+        let (actual, effort, _) = t.recent_settings();
+        let model = actual
+            .as_ref()
+            .or_else(|| t.labels.get("stoat-model"))
+            .map(String::as_str)
+            .unwrap_or("");
+        let effort = if model.is_empty() {
+            ""
+        } else {
+            effort
+                .as_ref()
+                .or_else(|| t.labels.get("stoat-effort"))
+                .map(String::as_str)
+                .unwrap_or("")
+        };
+        self.reconfigure(t, model, effort, Some(mode))
+    }
+
+    fn reconfigure(
+        &self,
+        t: &Terminal,
+        model: &str,
+        effort: &str,
+        permission: Option<Permission>,
+    ) -> Result<(), String> {
         let Some(agent) = t
             .agent
             .as_deref()
@@ -210,7 +262,7 @@ impl Client {
             return Err("Unmanaged agent".into());
         };
         if t.launch_id().is_none()
-            || model.is_empty()
+            || (model.is_empty() && !effort.is_empty())
             || [model, effort].iter().any(|s| {
                 s.starts_with('-')
                     || !s
@@ -226,7 +278,7 @@ impl Client {
                 .ok_or("Agent unavailable")?,
         ];
         let screen = self.idle_source(t)?;
-        argv.extend(flags(t, model, effort)?);
+        argv.extend(flags(t, model, effort, permission)?);
         let mut labels = t.labels.clone();
         labels.insert("stoat".into(), "pending".into());
         labels.insert("stoat-model".into(), model.into());
@@ -291,8 +343,13 @@ impl Client {
                     original.remove(key);
                 }
             }
-            let mut fallback = argv[..argv.iter().position(|s| s == "--model").unwrap()].to_vec();
-            if let Some(at) = t.argv.iter().position(|s| s == "--model") {
+            let settings_start = |args: &[String]| {
+                args.iter().position(|s| {
+                    matches!(s.as_str(), "--model" | "--sandbox" | "--permission-mode")
+                })
+            };
+            let mut fallback = argv[..settings_start(&argv).unwrap_or(argv.len())].to_vec();
+            if let Some(at) = settings_start(&t.argv) {
                 fallback.extend_from_slice(&t.argv[at..]);
             }
             launch(&fallback, &original)
@@ -481,17 +538,17 @@ my input
             thread: Some(uuid::Uuid::new_v4().to_string()),
             ..Default::default()
         };
-        assert!(flags(&t, "a", "low").is_err());
+        assert!(flags(&t, "a", "low", None).is_err());
         let log = uuid::Uuid::new_v4().to_string();
         t.labels.insert("stoat-log".into(), log.clone());
-        let args = flags(&t, "a", "low").unwrap();
+        let args = flags(&t, "a", "low", None).unwrap();
         assert_eq!(
             &args[2..],
             ["--model", "a", "-c", "model_reasoning_effort=\"low\""]
         );
         t.agent = Some("claude".into());
         assert_eq!(
-            flags(&t, "opus", "high").unwrap(),
+            flags(&t, "opus", "high", None).unwrap(),
             ["--session-id", &log, "--model", "opus", "--effort", "high"]
         );
         t.agent = Some("pi".into());
@@ -504,7 +561,7 @@ my input
                 .into_owned(),
         ];
         assert_eq!(
-            &flags(&t, "x/y", "medium").unwrap()[2..],
+            &flags(&t, "x/y", "medium", None).unwrap()[2..],
             ["--model", "x/y", "--thinking", "medium"]
         );
     }

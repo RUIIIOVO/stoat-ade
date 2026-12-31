@@ -6,9 +6,11 @@ mod configure;
 mod discovery;
 mod editor;
 pub use close::{CloseIntent, CloseWarning};
-pub use discovery::{CORE_NOT_FOUND, INVALID_CORE_PATH, INVALID_SESSION};
+pub use discovery::{AGENT_IDS, CORE_NOT_FOUND, INVALID_CORE_PATH, INVALID_SESSION};
 pub use editor::{Editor, editor};
 mod model;
+mod permission;
+pub use permission::Permission;
 mod recovery;
 mod sessions;
 mod wire;
@@ -61,8 +63,9 @@ impl Client {
 
     pub fn agents(&self, on: Option<&str>) -> Result<Vec<String>, String> {
         let found = self.installed(on)?;
-        Ok(["codex", "claude", "pi"]
-            .into_iter()
+        Ok(AGENT_IDS
+            .iter()
+            .copied()
             .filter(|a| found.contains_key(*a))
             .map(str::to_owned)
             .collect())
@@ -179,7 +182,7 @@ impl Client {
         let (cols, rows) = size;
         let mut argv = match agent {
             None => Vec::new(),
-            Some(name @ ("codex" | "claude" | "pi")) => vec![
+            Some(name) if AGENT_IDS.contains(&name) => vec![
                 self.installed(on)?
                     .remove(name)
                     .ok_or_else(|| format!("{name} not found in Herdr Core PATH"))?,
@@ -218,6 +221,26 @@ impl Client {
             launch_labels["stoat-split-created"] = json!(source.created_ms.to_string());
             launch_labels["stoat-split-axis"] = json!(axis);
         }
+        self.create_terminal(on, cwd, argv, (cols, rows), launch_labels)
+    }
+
+    pub fn run_local_shell(
+        &self,
+        cwd: &str,
+        shell: &str,
+        size: (u16, u16),
+    ) -> Result<Terminal, String> {
+        self.create_terminal(None, Some(cwd), vec![shell.to_owned()], size, labels())
+    }
+
+    fn create_terminal(
+        &self,
+        on: Option<&str>,
+        cwd: Option<&str>,
+        argv: Vec<String>,
+        (cols, rows): (u16, u16),
+        launch_labels: Value,
+    ) -> Result<Terminal, String> {
         let mut t: Terminal = decode(self.rpc(
             "terminal.run",
             json!({

@@ -252,15 +252,23 @@ pub fn choices(client: &Client, t: &Terminal) -> Choices {
 }
 
 pub fn choices_from(client: &Client, t: &Terminal, screen: &str) -> Choices {
+    session_choices(client, t, screen).0
+}
+
+pub fn session_choices(
+    client: &Client,
+    t: &Terminal,
+    screen: &str,
+) -> (Choices, Option<stoat_herdr::Permission>) {
     if t.address.contains('/')
         || !t.labels.contains_key("stoat-log")
         || t.agent.as_ref() != t.labels.get("stoat-agent")
     {
-        return Choices::default();
+        return Default::default();
     }
     static CACHE: Mutex<Vec<(String, Instant, Choices)>> = Mutex::new(Vec::new());
     let Some(agent) = t.agent.as_deref() else {
-        return Choices::default();
+        return Default::default();
     };
     let cached = CACHE
         .lock()
@@ -280,11 +288,11 @@ pub fn choices_from(client: &Client, t: &Terminal, screen: &str) -> Choices {
         cache.push((agent.into(), Instant::now(), c.clone()));
         c
     });
-    if let Some(id) = t.labels.get("stoat-model") {
+    if let Some(id) = t.labels.get("stoat-model").filter(|id| !id.is_empty()) {
         c.model.clone_from(id);
         c.effort = t.labels.get("stoat-effort").cloned().unwrap_or_default();
     }
-    let (actual, effort) = t.recent_settings();
+    let (actual, effort, permission) = t.recent_settings();
     if let Some(id) = actual.filter(|id| c.models.iter().any(|m| &m.id == id)) {
         c.model = id
     }
@@ -304,7 +312,7 @@ pub fn choices_from(client: &Client, t: &Terminal, screen: &str) -> Choices {
     if let Some(edit) = t.editor(screen) {
         apply_footer(&mut c, agent, edit.footer);
     }
-    c
+    (c, permission.or_else(|| t.permission_override()))
 }
 
 pub fn configure(client: &Client, t: &Terminal, model: &str, effort: &str) -> Result<(), String> {

@@ -139,7 +139,11 @@ fn successor(old: &Terminal, current: &Terminal) -> bool {
     {
         return false;
     }
-    let Some(model) = current.labels.get("stoat-model").filter(|s| !s.is_empty()) else {
+    let Some(model) = current
+        .labels
+        .get("stoat-model")
+        .filter(|s| !s.is_empty() || current.permission_override().is_some())
+    else {
         return false;
     };
     let effort = current
@@ -171,8 +175,14 @@ fn successor(old: &Terminal, current: &Terminal) -> bool {
         }
         _ => return false,
     };
-    configure::launch_flags(current, model, effort, recorded)
-        .is_ok_and(|expected| current.argv[1..] == expected)
+    configure::launch_flags(
+        current,
+        model,
+        effort,
+        current.permission_override(),
+        recorded,
+    )
+    .is_ok_and(|expected| current.argv[1..] == expected)
 }
 
 #[cfg(test)]

@@ -73,31 +73,36 @@ pub(crate) fn bridge(session: &str) -> Result<Command, String> {
     Ok(command)
 }
 
-const UNIX_PROBE: &[&str] = &[
-    "sh",
-    "-c",
-    r#"for a in codex claude pi; do
+// Only built-in commands enter the probe or launch allowlist. Workspace
+// preferences can reorder these IDs, but can never supply an executable.
+pub const AGENT_IDS: &[&str] = &["codex", "claude", "pi"];
+
+const UNIX_PROBE: &str = r#"for a in "$@"; do
     p=$(command -v "$a") || continue
     case "$p" in /*) printf '%s\t%s\n' "$a" "$p";; esac
 done
-exit 0"#,
-];
-const WINDOWS_PROBE: &[&str] = &[
-    "powershell.exe",
-    "-NoProfile",
-    "-NonInteractive",
-    "-Command",
-    r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; foreach ($a in 'codex','claude','pi') { $p = Get-Command -CommandType Application -Name $a -ErrorAction SilentlyContinue | Select-Object -First 1; if ($p) { Write-Output ($a + [char]9 + $p.Source) } }; exit 0"#,
-];
+exit 0"#;
+
+const WINDOWS_PROBE: &str = r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; foreach ($a in '@agents@') { $p = Get-Command -CommandType Application -Name $a -ErrorAction SilentlyContinue | Select-Object -First 1; if ($p) { Write-Output ($a + [char]9 + $p.Source) } }; exit 0"#;
 
 impl Client {
     // Resolve on the destination machine. Only constant argv is probed, never user input.
     // Absolute executable names also bypass Herdr's same-name prompt templates.
     pub(crate) fn installed(&self, on: Option<&str>) -> Result<BTreeMap<String, String>, String> {
+        let mut unix = vec!["sh", "-c", UNIX_PROBE, "stoat-discovery"];
+        unix.extend_from_slice(AGENT_IDS);
+        let script = WINDOWS_PROBE.replace("@agents@", &AGENT_IDS.join("','"));
+        let windows = vec![
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &script,
+        ];
         let probes = if cfg!(windows) && on.is_none() {
-            [WINDOWS_PROBE, UNIX_PROBE]
+            [windows, unix]
         } else {
-            [UNIX_PROBE, WINDOWS_PROBE]
+            [unix, windows]
         };
         let mut last_error = "Unable to inspect executable search path".to_owned();
         for argv in probes {
@@ -117,7 +122,7 @@ impl Client {
                 .lines()
                 .filter_map(|line| {
                     let (name, path) = line.split_once('\t')?;
-                    if !matches!(name, "codex" | "claude" | "pi")
+                    if !AGENT_IDS.contains(&name)
                         || !(path.starts_with('/') || path.as_bytes().get(1) == Some(&b':'))
                     {
                         return None;
