@@ -86,7 +86,7 @@ internal fun Settings(
                             controller.prefs(prefs.copy(language = it))
                         }
                         Rule()
-                        Toggle(t("恢复上次工作区", "Restore last workspace"), prefs.restore) {
+                        Toggle(t("启动时恢复上次打开的会话", "Reopen the last session on launch"), prefs.restore) {
                             controller.prefs(prefs.copy(restore = it))
                         }
                     }

@@ -22,7 +22,10 @@ pub(super) fn general(ui: &mut Ui, s: &mut Settings) {
             &mut s.language,
             &options,
         );
-        let label = s.t("恢复上次工作区", "Restore workspace on launch");
+        let label = s.t(
+            "启动时恢复上次打开的会话",
+            "Reopen the last session on launch",
+        );
         let rect = row(ui, label, false);
         toggle(ui, rect, "restore", label, &mut s.restore);
     });

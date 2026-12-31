@@ -135,7 +135,7 @@ struct PreferencesView: View {
             }.frame(minHeight: Spacing.settingsRow)
         }
         section(state.t("工作空间", "Workspace")) {
-            Toggle(state.t("恢复上次工作区", "Restore workspace"), isOn: binding(\.restore))
+            Toggle(state.t("启动时恢复上次打开的会话", "Reopen the last session on launch"), isOn: binding(\.restore))
                 .stoatFont().frame(minHeight: Spacing.settingsRow).accessibilityIdentifier("settings.restore")
             Divider()
             Toggle(state.t("关闭运行中任务前确认", "Confirm before closing a running task"), isOn: binding(\.confirm))
