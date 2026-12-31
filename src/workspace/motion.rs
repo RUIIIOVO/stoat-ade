@@ -1,6 +1,6 @@
 use super::{Axis, GAP, Layout};
 use crate::{spacing as sp, visual::motion};
-use egui::{Rect, Ui, Vec2, emath::GuiRounding, vec2};
+use egui::{Rect, Ui, emath::GuiRounding, vec2};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Hash)]
@@ -12,14 +12,10 @@ pub(super) enum View {
 }
 
 impl View {
-    pub fn enter(self, ui: &mut Ui) -> Vec2 {
-        let dx = match self {
-            Self::Selector => -16.,
-            Self::Projects => 16.,
-            Self::Chat => -12.,
-            Self::Terminal => 12.,
-        };
-        motion::page(ui, "pane-view", self, vec2(dx, 0.))
+    pub fn enter(self, ui: &mut Ui, tab_opacity: f32) {
+        // A new tab can also change its view. Apply just one fade to the body.
+        let view_opacity = motion::content_opacity(ui, "pane-view", self);
+        ui.multiply_opacity(tab_opacity.min(view_opacity));
     }
 }
 

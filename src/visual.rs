@@ -128,7 +128,7 @@ impl SelectionSlide {
         let offset = self.from - self.to;
         match motion {
             SelectionMotion::Slide => {
-                let t = (dt / 0.19).min(1.);
+                let t = (dt / motion::SIDEBAR_SLIDE_SECONDS).min(1.);
                 (self.to + offset * (1. - t).powi(3), 0.)
             }
             SelectionMotion::Follow => {
@@ -165,7 +165,7 @@ pub fn selection_background(
             started: now,
             frame,
         });
-    if slide.frame + 1 < frame || ui.style().animation_time == 0. {
+    if slide.frame + 1 < frame || !motion::enabled(ui) {
         slide.from = top;
         slide.velocity = 0.;
         slide.selected = selected;

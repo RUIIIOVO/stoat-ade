@@ -12,7 +12,7 @@ pub use keys::dispatch;
 use crate::spacing as sp;
 use crate::{
     app::{App, Kind},
-    visual::{icon, palette},
+    visual::{icon, motion, palette},
 };
 use controls::*;
 use egui::{
@@ -446,16 +446,19 @@ fn sidebar(ui: &mut Ui, app: &mut App, rect: Rect) -> (bool, bool) {
     let rect = columns.rows;
     let back_row = columns.row(rect.top() + top, HEADER_HEIGHT);
     let back = back_button(ui, s, back_row);
-    let mut nav = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(
-        rect.min + vec2(0., top + HEADER_HEIGHT + sp::SETTINGS_GAP),
-        rect.max,
-    )));
+    let mut nav = ui.new_child(UiBuilder::new().id_salt("settings-sidebar").max_rect(
+        Rect::from_min_max(
+            rect.min + vec2(0., top + HEADER_HEIGHT + sp::SETTINGS_GAP),
+            rect.max,
+        ),
+    ));
     let focus_body = ScrollArea::vertical()
         .id_salt("settings-rail")
+        .auto_shrink([false, false])
         .show(&mut nav, |ui| {
             let focus_body = app.settings_ui.navigate(ui, s, false);
             let highlight = ui.painter().add(egui::Shape::Noop);
-            let selected = app.settings_ui.section;
+            let mut rows = Vec::with_capacity(Section::ALL.len());
             ui.spacing_mut().item_spacing.y = 0.;
             let groups = Section::ALL.split_at(5);
             for (title, sections) in [
@@ -482,49 +485,61 @@ fn sidebar(ui: &mut Ui, app: &mut App, rect: Rect) -> (bool, bool) {
                         app.settings_ui.recording = None;
                         ui.ctx().request_repaint();
                     }
-                    let active = selected == section;
-                    let amount = crate::visual::hover(&resp);
-                    let weight = crate::visual::fade(ui.ctx(), resp.id.with("selected"), active);
-                    if active {
-                        crate::visual::selection_background(
-                            ui,
-                            highlight,
-                            resp.id,
-                            row,
-                            p.surface,
-                            crate::visual::SelectionMotion::Slide,
-                        );
-                    } else {
-                        ui.painter()
-                            .rect_filled(row, 8, p.hover.gamma_multiply(amount));
-                    }
-                    icon(
-                        ui.painter(),
-                        pos2(columns.icon, row.center().y),
-                        glyph,
-                        sp::TREE_ICON,
-                        p.muted.lerp_to_gamma(p.ink, weight),
-                    );
-                    text(
-                        ui,
-                        pos2(columns.text(), row.center().y),
-                        Align2::LEFT_CENTER,
-                        title,
-                        14.,
-                        p.muted.lerp_to_gamma(p.ink, amount.max(weight)),
-                    );
-                    if section == Section::Account && !active && app.settings_ui.sync.needs_review()
-                    {
-                        ui.painter().circle_filled(
-                            row.right_center() - vec2(sp::ROW_INSET, 0.),
-                            3.5,
-                            p.accent,
-                        );
-                        resp.on_hover_text(s.t("有同步变更待确认", "Review your sync changes"));
-                    }
+                    rows.push((section, glyph, title, resp));
                     ui.add_space(sp::LIST_ROW_GAP);
                 }
                 ui.add_space(sp::SETTINGS_GAP - sp::LIST_ROW_GAP);
+            }
+            // Resolve the click before painting either row, in either direction.
+            for (section, glyph, title, resp) in rows {
+                let row = resp.rect;
+                let active = app.settings_ui.section == section;
+                let amount = crate::visual::fade(ui.ctx(), resp.id, ui.rect_contains_pointer(row));
+                let weight = crate::visual::fade(ui.ctx(), resp.id.with("selected"), active);
+                if active {
+                    crate::visual::selection_background(
+                        ui,
+                        highlight,
+                        resp.id,
+                        row,
+                        p.surface,
+                        crate::visual::SelectionMotion::Slide,
+                    );
+                } else {
+                    ui.painter()
+                        .rect_filled(row, sp::RADIUS, p.hover.gamma_multiply(amount));
+                    if resp.has_focus() {
+                        ui.painter().rect_stroke(
+                            row,
+                            sp::RADIUS,
+                            (1., p.focus),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+                icon(
+                    ui.painter(),
+                    pos2(columns.icon, row.center().y),
+                    glyph,
+                    sp::TREE_ICON,
+                    p.muted.lerp_to_gamma(p.ink, weight),
+                );
+                text(
+                    ui,
+                    pos2(columns.text(), row.center().y),
+                    Align2::LEFT_CENTER,
+                    title,
+                    14.,
+                    p.muted.lerp_to_gamma(p.ink, weight),
+                );
+                if section == Section::Account && !active && app.settings_ui.sync.needs_review() {
+                    ui.painter().circle_filled(
+                        row.right_center() - vec2(sp::ROW_INSET, 0.),
+                        3.5,
+                        p.accent,
+                    );
+                    resp.on_hover_text(s.t("有同步变更待确认", "Review your sync changes"));
+                }
             }
             focus_body
         })
@@ -567,6 +582,7 @@ pub fn show(ui: &mut Ui, app: &mut App, offset: egui::Vec2) {
     );
     let mut close = false;
     let mut focus_body = false;
+    let previous = app.settings_ui.section;
     if width > 0. {
         let nav = Rect::from_min_max(
             rect.min,
@@ -602,7 +618,6 @@ pub fn show(ui: &mut Ui, app: &mut App, offset: egui::Vec2) {
             .settings_ui
             .navigate(&content, &app.state.settings, true);
         let options = Section::ALL.map(|k| (k, k.info(&app.state.settings).1));
-        let previous = app.settings_ui.section;
         choose(
             &mut content,
             menu,
@@ -630,11 +645,11 @@ pub fn show(ui: &mut Ui, app: &mut App, offset: egui::Vec2) {
         app.open_space(id);
         return;
     }
-    let shift = crate::visual::motion::page(ui, "settings-section", section, vec2(0., 10.));
+    let opacity = motion::content_opacity(ui, "settings-section", section);
     if width > 0. {
-        content.set_opacity(ui.opacity());
+        content.multiply_opacity(opacity);
         content.painter().text(
-            header.left_center() + shift,
+            header.left_center(),
             Align2::LEFT_CENTER,
             title,
             egui::FontId::new(22., egui::FontFamily::Name("Strong".into())),
@@ -660,7 +675,7 @@ pub fn show(ui: &mut Ui, app: &mut App, offset: egui::Vec2) {
     // Keep the reading column centered, but let the entire pane own the wheel
     // and the scrollbar. The sidebar takes priority only when it can scroll.
     let viewport = Rect::from_min_max(pos2(body.left(), header.bottom()), body.max);
-    let mut pane = ui.new_child(UiBuilder::new().max_rect(viewport.translate(shift)));
+    let mut pane = ui.new_child(UiBuilder::new().max_rect(viewport));
     pane.set_clip_rect(ui.clip_rect().intersect(viewport));
     let forward = !lock
         && app.settings_ui.dialog.is_none()
@@ -681,6 +696,7 @@ pub fn show(ui: &mut Ui, app: &mut App, offset: egui::Vec2) {
         let edge = inner.left() - viewport.left();
         let area = Rect::from_min_size(outer.cursor().min + vec2(edge, 0.), vec2(inner_width, 0.));
         outer.scope_builder(UiBuilder::new().max_rect(area), |ui| {
+            ui.multiply_opacity(opacity);
             ui.set_width(inner_width);
             ui.spacing_mut().item_spacing.y = 0.;
             ui.add_space(sp::SETTINGS_GAP);

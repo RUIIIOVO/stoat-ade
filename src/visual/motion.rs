@@ -2,6 +2,8 @@
 use egui::{Id, Ui, Vec2, emath::GuiRounding};
 use std::hash::Hash;
 
+pub(crate) const SIDEBAR_SLIDE_SECONDS: f32 = 0.19;
+
 pub(crate) fn enabled(ui: &Ui) -> bool {
     #[cfg(target_os = "macos")]
     if objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() {
@@ -26,33 +28,49 @@ struct Page {
     start: Option<f64>,
 }
 
-// Move the incoming content and its hit targets together. Never replay an
-// entrance on first paint or after an ancestor hid this view.
-pub(crate) fn page(ui: &mut Ui, key: impl Hash, value: impl Hash, offset: Vec2) -> Vec2 {
+// A hidden page should not replay its entrance when its parent returns.
+fn page_time(ui: &Ui, key: impl Hash, value: impl Hash, seconds: f32) -> f32 {
     let key = ui.make_persistent_id(key);
     let value = Id::new(value);
     let frame = ui.ctx().cumulative_frame_nr();
+    let now = ui.input(|i| i.time);
     let previous = ui.data(|d| d.get_temp::<Page>(key));
     let mut start = previous.filter(|p| p.frame + 1 >= frame).and_then(|p| {
-        if p.value == value {
-            p.start
-        } else {
-            enabled(ui).then(|| ui.input(|i| i.time))
-        }
+        // Finish the current transition rather than flashing on rapid switches.
+        p.start.or_else(|| (p.value != value).then_some(now))
     });
-    let t = start.map_or(1., |time| progress(ui, time, 0.165));
-    if t >= 1. {
+    let t = match start {
+        Some(time) if enabled(ui) => ((now - time) as f32 / seconds).clamp(0., 1.),
+        _ => 1.,
+    };
+    if t < 1. {
+        ui.ctx().request_repaint();
+    } else {
         start = None;
     }
-    let page = Page {
-        value,
-        frame,
-        start,
-    };
-    ui.data_mut(|d| d.insert_temp(key, page));
-    if start.is_none() {
-        return Vec2::ZERO;
-    }
-    ui.multiply_opacity(0.32 + 0.68 * t);
-    (offset * (1. - t)).round_to_pixels(ui.ctx().pixels_per_point())
+    ui.data_mut(|d| {
+        d.insert_temp(
+            key,
+            Page {
+                value,
+                frame,
+                start,
+            },
+        )
+    });
+    t
+}
+
+/// Workspace and settings content fade at their final coordinates.
+pub(crate) fn content_opacity(ui: &Ui, key: impl Hash, value: impl Hash) -> f32 {
+    let t = page_time(ui, key, value, SIDEBAR_SLIDE_SECONDS);
+    0.35 + 0.65 * egui::emath::easing::quadratic_in_out(t)
+}
+
+// The top-level transition between settings and workspace moves the whole page.
+pub(crate) fn page(ui: &mut Ui, key: impl Hash, value: impl Hash, offset: Vec2) -> Vec2 {
+    let t = page_time(ui, key, value, 0.165);
+    let remaining = (1. - t).powi(3);
+    ui.multiply_opacity(1. - 0.68 * remaining);
+    (offset * remaining).round_to_pixels(ui.ctx().pixels_per_point())
 }

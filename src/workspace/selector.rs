@@ -413,7 +413,8 @@ pub(super) fn show(
     } else {
         motion::View::Selector
     };
-    let left = area.center().x - width / 2. + view.enter(ui).x;
+    view.enter(ui, app.workspace_ui.tab_opacity);
+    let left = area.center().x - width / 2.;
     let content_top = area.top() + BAR;
     let top = content_top + ((height - choices_h) / 2.).max(sp::HIT + sp::DETAIL_GAP);
     if browse {

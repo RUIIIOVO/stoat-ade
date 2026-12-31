@@ -90,6 +90,7 @@ pub struct WorkspaceUi {
     #[cfg(target_os = "macos")]
     pub(crate) pane_drag_hovered: bool,
     grid: motion::Grid,
+    tab_opacity: f32,
     pane_rects: Vec<(u64, Rect)>,
     pane_viewport: Option<Rect>,
     last_view: Option<(u64, egui::Vec2, egui::Vec2)>,
@@ -614,8 +615,8 @@ pub fn show(ui: &mut Ui, app: &mut App, offset: egui::Vec2) {
         clip.min.x = clip.left().max(drawer_area.right());
         panel.set_clip_rect(clip);
     }
-    let shift = crate::visual::motion::page(&mut panel, "tab", (page, empty), vec2(0., 10.));
-    let stage = stage.translate(shift);
+    app.workspace_ui.tab_opacity =
+        crate::visual::motion::content_opacity(&panel, "tab", (page, empty));
     if let Some(layout) = layout {
         app.workspace_ui.welcome = None;
         let multi = matches!(layout, Layout::Split { .. });
@@ -656,6 +657,7 @@ pub fn show(ui: &mut Ui, app: &mut App, offset: egui::Vec2) {
             ui,
             rect(drag_left, stage.top(), stage.right() - drag_left, BAR),
         );
+        panel.multiply_opacity(app.workspace_ui.tab_opacity);
         selector::empty(&mut panel, app, stage, &c);
     }
     if reveal > 0. {
@@ -1173,9 +1175,8 @@ fn pane(ui: &mut Ui, app: &mut App, id: u64, area: Rect, leading: f32, multi: bo
     } else {
         motion::View::Chat
     };
-    let offset = view.enter(ui);
-    let mut content = within(ui, body.translate(offset), "body");
-    content.shrink_clip_rect(body);
+    view.enter(ui, app.workspace_ui.tab_opacity);
+    let mut content = within(ui, body, "body");
     if online {
         crate::conversation::show(&mut content, app, id, multi);
     } else {
