@@ -7,10 +7,10 @@ use crate::{
     spacing as sp,
     visual::{self, icon, palette},
 };
-use egui::{Align2, Color32, Context, FontId, Id, Rect, Sense, Ui, vec2};
+use egui::{Align2, Color32, Context, FontId, Id, Rect, Sense, vec2};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Kind {
     Info,
     Success,
@@ -66,19 +66,37 @@ impl Notice {
 #[derive(Debug)]
 pub(super) struct Temporary {
     notice: Notice,
+    started: Instant,
     remaining: Duration,
     last: Option<Instant>,
     expanded: bool,
 }
 
 impl Temporary {
+    const ENTER: Duration = Duration::from_millis(160);
+    const EXIT: Duration = Duration::from_millis(140);
+
     pub(super) fn new(notice: Notice) -> Self {
         Self {
+            started: Instant::now(),
             remaining: notice.kind.duration(),
             notice,
             last: None,
             expanded: false,
         }
+    }
+
+    fn visibility(&self, ctx: &Context, now: Instant) -> f32 {
+        if visual::motion::reduce_motion() || ctx.style().animation_time == 0. {
+            return 1.;
+        }
+        let enter = now.duration_since(self.started).as_secs_f32() / Self::ENTER.as_secs_f32();
+        let exit = self.remaining.as_secs_f32() / Self::EXIT.as_secs_f32();
+        let t = enter.min(exit).min(1.);
+        if t < 1. {
+            ctx.request_repaint();
+        }
+        egui::emath::easing::quadratic_out(t)
     }
 }
 
@@ -132,9 +150,9 @@ impl Offline {
     }
 }
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Mode {
-    Temporary,
+    Temporary(f32),
     Persistent,
     Reconnect,
     SaveError,
@@ -142,7 +160,7 @@ enum Mode {
 
 #[derive(Default)]
 struct Interaction {
-    hovered: bool,
+    paused: bool,
     dismiss: bool,
     retry: bool,
 }
@@ -165,6 +183,10 @@ impl App {
 
     pub fn info(&mut self, message: impl Into<String>) {
         self.notify(Notice::new(Kind::Info, message));
+    }
+
+    pub fn success(&mut self, message: impl Into<String>) {
+        self.notify(Notice::new(Kind::Success, message));
     }
 
     pub(super) fn failure(&mut self, message: &str, detail: impl Into<String>) {
@@ -209,17 +231,25 @@ impl App {
                 current.remaining = current.remaining.saturating_sub(now.duration_since(last));
             }
             if !current.remaining.is_zero() {
+                let visibility = current.visibility(ctx, now);
                 let result = show(
                     ctx,
                     s,
                     &current.notice,
                     &mut current.expanded,
-                    Mode::Temporary,
+                    Mode::Temporary(visibility),
                 );
                 if !result.dismiss {
-                    if !result.hovered && !current.expanded {
+                    if !result.paused && !current.expanded && ctx.input(|i| i.focused) {
                         current.last = Some(now);
-                        ctx.request_repaint_after(current.remaining);
+                        if current.remaining > Temporary::EXIT {
+                            ctx.request_repaint_after(current.remaining - Temporary::EXIT);
+                        } else {
+                            ctx.request_repaint_after(current.remaining);
+                        }
+                    } else {
+                        // A hover during fade-out should leave a readable notice.
+                        current.remaining = current.remaining.max(Temporary::EXIT);
                     }
                     return;
                 }
@@ -249,31 +279,54 @@ fn show(
     expanded: &mut bool,
     mode: Mode,
 ) -> Interaction {
-    let temporary = mode == Mode::Temporary;
-    let retry = mode == Mode::Reconnect;
+    let temporary = matches!(mode, Mode::Temporary(_));
+    let compact =
+        temporary && notice.detail.is_none() && matches!(notice.kind, Kind::Success | Kind::Info);
+    let retry = matches!(mode, Mode::Reconnect);
     let mut result = Interaction::default();
-    let key = Id::new(("window-notice", mode, &notice.text));
-    let (anchor, y) = if mode == Mode::SaveError {
+    let key = Id::new((
+        "window-notice",
+        std::mem::discriminant(&mode),
+        notice.kind,
+        &notice.text,
+    ));
+    let visibility = if let Mode::Temporary(t) = mode { t } else { 1. };
+    let (anchor, y) = if matches!(mode, Mode::SaveError) {
         (Align2::CENTER_BOTTOM, -sp::BLOCK_GAP)
     } else {
-        (Align2::CENTER_TOP, sp::BAR + sp::BLOCK_GAP)
+        (
+            Align2::CENTER_TOP,
+            sp::BAR + sp::BLOCK_GAP - sp::CONTROL_GAP * (1. - visibility),
+        )
     };
     let area = egui::Area::new(key)
         .order(egui::Order::Foreground)
         .movable(false)
+        .fade_in(!temporary && !visual::motion::reduce_motion())
         .sense(Sense::hover())
         .anchor(anchor, vec2(0., y))
         .show(ctx, |ui| {
             let p = palette(ctx);
-            let frame = visual::popup_frame(ui.style(), sp::ITEM_GAP)
-                .inner_margin(egui::Margin::symmetric(
-                    (sp::ITEM_GAP - 1.) as i8,
-                    (sp::CONTROL_GAP - 1.) as i8,
-                ))
+            ui.multiply_opacity(visibility);
+            let closeable = temporary && !compact;
+            // Button hit areas already include 8 pt of horizontal padding.
+            let left = 14.;
+            let right = if closeable || retry || notice.detail.is_some() {
+                left - sp::CONTROL_GAP
+            } else {
+                left
+            };
+            let frame = visual::popup_frame(ui.style(), 0.)
+                .inner_margin(egui::Margin {
+                    left: (left - 1.) as i8,
+                    right: (right - 1.) as i8,
+                    top: (sp::DETAIL_GAP - 1.) as i8,
+                    bottom: (sp::DETAIL_GAP - 1.) as i8,
+                })
                 .corner_radius(sp::RADIUS_PANEL)
                 .fill(p.surface)
-                .stroke((1., p.outline));
-            frame.show(ui, |ui| {
+                .stroke((1., p.line));
+            let surface = frame.show(ui, |ui| {
                 // Keep both the anchor and the action hitbox fixed on disclosure.
                 let action = if retry {
                     let button = Button::link(s.t("重连", "Reconnect")).icon("rotate-ccw");
@@ -289,14 +342,16 @@ fn show(
                     None
                 };
                 let action_width = action.map_or(0., |(_, w)| w + sp::CONTROL_GAP);
-                let close_width = if temporary {
+                let close_width = if closeable {
                     sp::HIT + sp::DETAIL_GAP
                 } else {
                     0.
                 };
-                let leading = sp::TREE_ICON + sp::CONTROL_GAP;
+                let icon_size = 18.;
+                let leading = icon_size + sp::CONTROL_GAP;
                 let max = (ctx.content_rect().width() - 2. * sp::BLOCK_GAP).min(sp::NOTICE_WIDTH)
-                    - 2. * sp::ITEM_GAP;
+                    - left
+                    - right;
                 let available = (max - leading - action_width - close_width).max(sp::HIT);
                 let mut job = egui::text::LayoutJob::simple(
                     notice.text.clone(),
@@ -309,27 +364,34 @@ fn show(
                     section.format.line_height = Some(20.);
                 }
                 let text = ui.painter().layout_job(job);
-                let natural = leading + text.size().x + action_width + close_width;
+                // A line box includes font ascent, descent and leading. Center
+                // the visible glyphs on the icon, including fallback CJK fonts.
+                let ink = if text.mesh_bounds.is_finite() {
+                    text.mesh_bounds
+                } else {
+                    text.rect
+                };
+                let natural = leading + ink.width() + action_width + close_width;
                 let width = if notice.detail.is_some() {
-                    natural.max(sp::DIALOG_COMPACT - 2. * sp::ITEM_GAP)
+                    natural.max(sp::DIALOG_COMPACT - left - right)
                 } else {
                     natural
                 }
                 .min(max);
                 ui.set_width(width);
                 ui.spacing_mut().item_spacing.y = 0.;
-                let row = ui.allocate_space(vec2(width, text.size().y.max(sp::HIT))).1;
+                let height = sp::HIT + (text.size().y - 20.).max(0.);
+                let row = ui.allocate_space(vec2(width, height)).1;
                 let (glyph, color) = notice.kind.symbol(&p);
-                let center = row.left_center() + vec2(sp::TREE_ICON / 2., 0.);
+                let center = row.left_center() + vec2(icon_size / 2., 0.);
                 icon(
                     ui.painter(),
                     center,
                     if retry { "cloud-off" } else { glyph },
-                    sp::TREE_ICON,
+                    icon_size,
                     color,
                 );
-                let start =
-                    row.left_center() + vec2(leading, visual::OPTICAL_Y - text.size().y / 2.);
+                let start = row.left_center() + vec2(leading - ink.left(), -ink.center().y);
                 if text.elided {
                     ui.interact(
                         Rect::from_min_size(start, text.size()),
@@ -340,12 +402,21 @@ fn show(
                 }
                 ui.painter().galley(start, text, p.ink);
                 let mut right = row.right_center();
-                if temporary {
+                if closeable {
                     let close = Rect::from_center_size(
                         right - vec2(sp::HIT / 2., 0.),
                         vec2(sp::HIT, sp::HIT),
                     );
-                    result.dismiss = dismiss(ui, close, s.t("关闭提示", "Dismiss"));
+                    let dismiss = crate::controls::icon_button(
+                        ui,
+                        close,
+                        "dismiss",
+                        "x",
+                        s.t("关闭提示", "Dismiss"),
+                        true,
+                    );
+                    result.dismiss = dismiss.clicked();
+                    result.paused |= dismiss.has_focus();
                     right.x -= close_width;
                 }
                 if let Some((button, button_width)) = action {
@@ -353,7 +424,9 @@ fn show(
                         right - vec2(button_width / 2., 0.),
                         vec2(button_width, sp::HIT),
                     );
-                    if button.at(ui, area, "notice-action").clicked() {
+                    let response = button.at(ui, area, "notice-action");
+                    result.paused |= response.has_focus();
+                    if response.clicked() {
                         if retry {
                             result.retry = true;
                         } else {
@@ -378,24 +451,21 @@ fn show(
                     ui.add_space(sp::CONTROL_GAP);
                 }
             });
+            if compact {
+                let response =
+                    crate::controls::hit(ui, surface.response.rect, "dismiss", &notice.text);
+                result.dismiss = response.clicked();
+                result.paused |= response.has_focus();
+                if response.has_focus() {
+                    ui.painter().rect_stroke(
+                        response.rect,
+                        sp::RADIUS_PANEL,
+                        (1., p.focus),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
         });
-    result.hovered = area.response.contains_pointer();
+    result.paused |= area.response.contains_pointer();
     result
-}
-
-fn dismiss(ui: &Ui, area: Rect, label: &str) -> bool {
-    let p = palette(ui.ctx());
-    let response = ui
-        .interact(area, ui.id().with("dismiss"), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-    visual::row_action(
-        ui.painter(),
-        area.center(),
-        "x",
-        visual::hover(&response),
-        1.,
-        &p,
-    );
-    response.on_hover_text(label).clicked()
 }

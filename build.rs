@@ -33,6 +33,17 @@ fn main() -> io::Result<()> {
         data = data.replace("currentColor", "white");
         icons.push_str(&format!("{name:?} => {data:?},\n"));
     }
+    // Keep the original Kubai outlines intact in both sidebar states.
+    let paint = kubai_icons::line::paint([255; 3]);
+    for (name, icon) in [
+        ("sidebar-folder", kubai_icons::line::folder()),
+        ("sidebar-folder-open", kubai_icons::line::folder_open()),
+    ] {
+        let svg = icon
+            .look(kubai_icons::line::Variant::Outline, 2.)
+            .svg(&paint);
+        icons.push_str(&format!("{name:?} => {svg:?},\n"));
+    }
     icons.push_str("_ => return None,\n}) }\n");
     fs::write(
         PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("icons.rs"),

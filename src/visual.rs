@@ -209,6 +209,13 @@ pub fn hover(r: &egui::Response) -> f32 {
     fade(&r.ctx, r.id, r.enabled() && (r.hovered() || r.has_focus()))
 }
 
+/// A returning control can have the same ID as the last time it was visible.
+/// Discard the old hover and focus transitions without affecting its neighbors.
+pub(crate) fn reset_interaction(ctx: &Context, id: Id) {
+    ctx.animate_bool_with_time(id.with("hover-fade"), false, 0.);
+    ctx.animate_bool_with_time(id.with("focus"), false, 0.);
+}
+
 // Focus changes immediately. Only its paint transitions, using a separate
 // animation per widget so a quick reversal continues from the current shade.
 pub fn focus_amount(response: &egui::Response) -> f32 {

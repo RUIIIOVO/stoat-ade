@@ -5,11 +5,15 @@ use std::hash::Hash;
 pub(crate) const SIDEBAR_SLIDE_SECONDS: f32 = 0.19;
 
 pub(crate) fn enabled(ui: &Ui) -> bool {
+    ui.style().animation_time > 0. && !reduce_motion()
+}
+
+pub(crate) fn reduce_motion() -> bool {
     #[cfg(target_os = "macos")]
     if objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() {
-        return false;
+        return true;
     }
-    ui.style().animation_time > 0.
+    false
 }
 
 pub(crate) fn progress(ui: &Ui, start: f64, duration: f32) -> f32 {

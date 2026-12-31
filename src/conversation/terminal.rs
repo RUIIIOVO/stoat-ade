@@ -348,9 +348,7 @@ impl Terminal {
                 Size::Wide,
                 &title,
                 s.t("取消", "Cancel"),
-                Button::primary(s.t("粘贴", "Paste"))
-                    .icon("clipboard")
-                    .guarded(),
+                Button::primary(s.t("粘贴", "Paste")).icon("clipboard"),
                 |ui| {
                     dialog::paragraph(
                         ui,

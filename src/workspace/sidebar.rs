@@ -23,6 +23,7 @@ struct Line {
     height: f32,
     opacity: f32,
     navigable: bool,
+    folder_progress: f32,
 }
 
 impl Line {
@@ -33,6 +34,7 @@ impl Line {
             height: ROW,
             opacity: 1.,
             navigable: true,
+            folder_progress: 0.,
         }
     }
 }
@@ -54,14 +56,21 @@ fn reveal(lines: &mut [Line], fraction: f32, open: bool) {
     }
 }
 
-fn rows(ctx: &Context, app: &App) -> Vec<Line> {
+fn rows(ui: &Ui, app: &App) -> Vec<Line> {
+    let animate = crate::visual::motion::enabled(ui);
     let nav = &app.workspace_ui;
     let hosts = &app.state.settings.hosts;
     let show_hosts = app.show_host_names();
     let expand = |row: Row, open: bool| {
-        ctx.animate_bool_with_time_and_easing(Id::new(("sidebar-fold", row)), open, 0.19, |t| {
-            t * t * (3. - 2. * t)
-        })
+        if !animate {
+            return if open { 1. } else { 0. };
+        }
+        ui.ctx().animate_bool_with_time_and_easing(
+            Id::new(("sidebar-fold", row)),
+            open,
+            0.19,
+            |t| t * t * (3. - 2. * t),
+        )
     };
     let mut out = Vec::new();
     for (n, host) in hosts.iter().enumerate() {
@@ -84,7 +93,7 @@ fn rows(ctx: &Context, app: &App) -> Vec<Line> {
             .enumerate()
         {
             let folder = Row::Folder(space.id);
-            out.push(Line::new(
+            let mut line = Line::new(
                 folder,
                 if index > 0 {
                     sp::RAIL_PROJECT_GAP
@@ -93,9 +102,11 @@ fn rows(ctx: &Context, app: &App) -> Vec<Line> {
                 } else {
                     0.
                 },
-            ));
+            );
             let open = !nav.folded_spaces.contains(&space.id);
             let progress = expand(folder, open);
+            line.folder_progress = progress;
+            out.push(line);
             if !open && progress == 0. {
                 continue;
             }
@@ -395,7 +406,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, area: Rect, c: &Palette) {
             app.workspace_ui.scroll_to_tree = true;
         }
     }
-    let lines = rows(ui.ctx(), app);
+    let lines = rows(&ui, app);
     let items: Vec<_> = std::iter::once(Row::NewWorkspace)
         .chain(lines.iter().filter(|l| l.navigable).map(|l| l.row))
         .collect();
@@ -467,7 +478,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, area: Rect, c: &Palette) {
                     entry(
                         &mut item,
                         app,
-                        row,
+                        &line,
                         area,
                         &columns,
                         c,
@@ -494,12 +505,13 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, area: Rect, c: &Palette) {
 fn entry(
     ui: &mut Ui,
     app: &mut App,
-    row: Row,
+    line: &Line,
     area: Rect,
     columns: &Columns,
     c: &Palette,
     key: Option<Key>,
 ) {
+    let row = line.row;
     drop_entry(ui, app, row, area, c);
     let focus = app.workspace_ui.tree == Some(row);
     let selected = matches!(row,Row::Session(id) if Some(id)==app.state.active);
@@ -541,14 +553,9 @@ fn entry(
             let Some(s) = app.state.spaces.iter().find(|s| s.id == id) else {
                 return;
             };
-            let glyph = if app.workspace_ui.folded_spaces.contains(&id) {
-                "folder"
-            } else {
-                "folder-open"
-            };
             (
                 s.name.clone(),
-                glyph,
+                "sidebar-folder",
                 Some(Target::New(id)),
                 Some(Target::Folder(id)),
                 14.,
@@ -624,6 +631,14 @@ fn entry(
             app.workspace_ui.expanded.contains(&space),
             c.muted,
         );
+    } else if matches!(row, Row::Folder(_)) {
+        // A short dissolve in the middle of the fold keeps both endpoints crisp.
+        let open = ((line.folder_progress - 0.2) / 0.6).clamp(0., 1.);
+        for (name, opacity) in [(glyph, 1. - open), ("sidebar-folder-open", open)] {
+            if opacity > 0. {
+                icon(p, center, name, 18., c.muted.gamma_multiply(opacity));
+            }
+        }
     } else if let Row::Session(id) = row
         && let Some(pane) = app.state.panes.get(&id)
     {
@@ -682,7 +697,10 @@ fn entry(
     if response.clicked() {
         ui.ctx().request_repaint();
         choose(app, row);
-        return;
+        // Keep painting the trailing action on the folder toggle frame.
+        if !matches!(row, Row::Folder(_)) {
+            return;
+        }
     }
     if let Some(target) = context
         && (response.secondary_clicked() || (hot && ui.input(|i| i.pointer.secondary_clicked())))

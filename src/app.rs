@@ -750,7 +750,7 @@ impl App {
                                 egui::FontId::proportional(13.),
                                 visual::palette(ctx).muted,
                             );
-                            if copy.right(ui, row, "copy-message").clicked() {
+                            if copy.clicked_right(ui, row, "copy-message") {
                                 ctx.copy_text(msg.text.clone());
                             }
                             ui.add_space(sp::DETAIL_GAP);

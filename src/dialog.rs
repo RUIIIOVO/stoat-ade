@@ -1,4 +1,6 @@
 //! Shared desktop dialogs. The caller owns the draft and any side effects.
+mod transition;
+
 use crate::{
     spacing as sp,
     visual::{self, icon, palette},
@@ -32,13 +34,13 @@ pub(crate) fn frame(ctx: &Context, inset: f32) -> Frame {
     visual::popup_frame(&ctx.style(), inset)
         .corner_radius(sp::RADIUS_DIALOG)
         .fill(p.surface)
-        .stroke((1., p.outline))
+        .stroke((1., p.line))
         .shadow(egui::epaint::Shadow {
-            offset: [0, 8],
-            blur: 28,
+            offset: [0, 10],
+            blur: 32,
             spread: 0,
             color: Color32::from_black_alpha(if ctx.style().visuals.dark_mode {
-                58
+                64
             } else {
                 24
             }),
@@ -53,6 +55,7 @@ pub fn overlay(ctx: &Context, id: Id, inset: f32) -> Modal {
         palette(ctx).ink.gamma_multiply(0.18)
     };
     Modal::new(id)
+        .area(transition::area(ctx, id))
         .frame(frame(ctx, inset))
         .backdrop_color(backdrop)
 }
@@ -198,7 +201,6 @@ pub struct Button<'a> {
     style: Style,
     glyph: Option<&'static str>,
     enabled: bool,
-    guarded: bool,
 }
 
 impl<'a> Button<'a> {
@@ -208,13 +210,12 @@ impl<'a> Button<'a> {
             style: Style::Primary,
             glyph: None,
             enabled: true,
-            guarded: false,
         }
     }
     pub fn danger(label: &'a str) -> Self {
         Self {
             style: Style::Danger,
-            ..Self::primary(label).guarded()
+            ..Self::primary(label)
         }
     }
     pub fn secondary(label: &'a str) -> Self {
@@ -243,11 +244,6 @@ impl<'a> Button<'a> {
         self.enabled = enabled;
         self
     }
-    pub fn guarded(mut self) -> Self {
-        self.guarded = true;
-        self
-    }
-
     fn size(self) -> f32 {
         if self.style == Style::Link { 13. } else { 14. }
     }
@@ -279,11 +275,28 @@ impl<'a> Button<'a> {
         sp::ceil_to_grid(label.size().x + self.prefix() + padding)
     }
 
-    pub fn right(self, ui: &Ui, row: Rect, key: impl Hash) -> Response {
+    pub fn clicked_right(self, ui: &Ui, row: Rect, key: impl Hash) -> bool {
         let width = self.width(ui);
-        let area =
+        let rect =
             Rect::from_min_size(row.right_top() - vec2(width, 0.), vec2(width, row.height()));
-        self.at(ui, area, key)
+        self.clicked_at(ui, rect, key)
+    }
+
+    /// A dialog action must already have been interactive on the previous
+    /// pass. Never reuse focus or a pending activation from another action
+    /// at the same position, e.g. Copy changing to Allow during phone pairing.
+    pub fn clicked_at(self, ui: &Ui, rect: Rect, key: impl Hash) -> bool {
+        let key = ("dialog-action", key, self.label);
+        let id = ui.make_persistent_id(&key);
+        let ready = ui
+            .ctx()
+            .read_response(id)
+            .is_some_and(|prev| prev.enabled() && prev.sense.senses_click());
+        if !ready && self.enabled {
+            ui.memory_mut(|m| m.surrender_focus(id));
+            visual::reset_interaction(ui.ctx(), id);
+        }
+        self.at(ui, rect, key).clicked() && ready && self.enabled
     }
 
     pub fn at(self, ui: &Ui, rect: Rect, key: impl Hash) -> Response {
@@ -306,10 +319,7 @@ impl<'a> Button<'a> {
         let (fill, ink) = match self.style {
             Style::Primary => (p.primary_fill(&response), p.on_primary),
             Style::Danger => (p.danger.lerp_to_gamma(p.danger_hover, hover()), p.on_danger),
-            Style::Secondary => (
-                p.hover.gamma_multiply(hover()),
-                p.muted.lerp_to_gamma(p.ink, hover()),
-            ),
+            Style::Secondary => (p.hover.gamma_multiply(hover()), p.ink),
             Style::Link => {
                 let ink = ui.visuals().hyperlink_color.lerp_to_gamma(p.ink, hover());
                 (Color32::TRANSPARENT, ink)
@@ -398,7 +408,7 @@ pub fn footer(
         .1;
     if let Some(button) = extra {
         let area = Rect::from_min_size(row.min, vec2(button.width(ui), row.height()));
-        if button.at(ui, area, "extra").clicked() {
+        if button.clicked_at(ui, area, "extra") {
             return Some(Choice::Extra);
         }
         if area.width() + sp::CONTROL_GAP + right > row.width() {
@@ -414,22 +424,11 @@ pub fn footer(
         row.right_top() - vec2(right, 0.),
         vec2(cancel_width, row.height()),
     );
-    // egui registers disabled widgets on its initial sizing pass. Focus the
-    // safe choice only after registration, on the first interactive pass.
-    let opening = accept.guarded
-        && ui
-            .ctx()
-            .read_response(ui.make_persistent_id("cancel"))
-            .is_none_or(|response| !response.enabled());
-    let cancelled = cancel.at(ui, back, "cancel");
-    let accepted = accept.at(ui, ok, "accept").clicked();
-    if opening && cancelled.enabled() {
-        cancelled.request_focus();
-        ui.ctx().request_repaint();
-    }
-    if cancelled.clicked() {
+    let cancelled = cancel.clicked_at(ui, back, "cancel");
+    let accepted = accept.clicked_at(ui, ok, "accept");
+    if cancelled {
         Some(Choice::Cancel)
-    } else if accepted && accept.enabled && !opening {
+    } else if accepted {
         Some(Choice::Accept)
     } else {
         None
@@ -442,7 +441,7 @@ pub fn dismiss(ui: &mut Ui, label: &str) -> bool {
     let row = ui
         .allocate_space(vec2(ui.available_width(), sp::DIALOG_ACTION))
         .1;
-    button.right(ui, row, "cancel").clicked()
+    button.clicked_right(ui, row, "cancel")
 }
 
 pub fn actions(ui: &mut Ui, cancel: &str, accept: Button<'_>) -> Option<bool> {
@@ -501,7 +500,7 @@ pub fn input(ui: &mut Ui, editor: TextEdit<'_>, browse: Option<&str>) -> (Respon
         (button, area.shrink(2.))
     });
     let response = visual::edit_line(ui, inner, editor);
-    let picked = browse.is_some_and(|(button, area)| button.at(ui, area, "browse-dir").clicked());
+    let picked = browse.is_some_and(|(button, area)| button.clicked_at(ui, area, "browse-dir"));
     visual::field_outline(ui, row, &response, p.outline);
     (response, picked)
 }

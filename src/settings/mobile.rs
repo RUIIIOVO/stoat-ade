@@ -593,7 +593,7 @@ pub(super) fn dialog(ctx: &Context, app: &mut App, dialog: &mut Dialog) -> bool 
                 Size::Wide,
                 title,
                 s.t("取消", "Cancel"),
-                confirm.guarded(),
+                confirm,
                 |ui| {
                     let p = palette(ui.ctx());
                     if let Some(host) = custom_host {
@@ -747,7 +747,7 @@ fn pairing(ctx: &Context, s: &Settings, phone: &Phone, state: &mut Invitation) -
             let result = actions(
                 ui,
                 s.t("拒绝", "Deny"),
-                Button::primary(s.t("授权", "Allow")).guarded(),
+                Button::primary(s.t("授权", "Allow")),
             );
             accept = result == Some(true);
             result.is_some()

@@ -185,7 +185,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, id: u64, slot: Rect, emphasis: f3
     } else {
         hit(ui, button, "rename-title")
     };
-    let hint = tr(app, "点击改名", "Click to rename");
+    let hint = tr(app, "重命名标题", "Click to rename");
     describe(ui, &response, &format!("{name} · {hint}"));
     let hot = crate::visual::hover(&response);
     let painter = ui

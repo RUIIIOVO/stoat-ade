@@ -678,7 +678,7 @@ impl Dialog {
             let rect = ui
                 .allocate_space(vec2(ui.available_width(), sp::DIALOG_FIELD))
                 .1;
-            action.at(ui, rect, "submit-workspace").clicked()
+            action.clicked_at(ui, rect, "submit-workspace")
         } else {
             match dialog::actions(ui, tr(app, "取消", "Cancel"), action) {
                 Some(false) => {

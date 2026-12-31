@@ -424,10 +424,10 @@ pub(super) fn folder_prompt(
             egui::pos2(end - exit.width(ui), row.top()),
             vec2(exit.width(ui), sp::DIALOG_ACTION),
         );
-        if exit.enabled(enabled).at(ui, back, "exit").clicked() {
+        if exit.enabled(enabled).clicked_at(ui, back, "exit") {
             app.answer_claude_folder(id, prompt, false);
         }
-        if trust.enabled(enabled).at(ui, ok, "trust").clicked() {
+        if trust.enabled(enabled).clicked_at(ui, ok, "trust") {
             app.answer_claude_folder(id, prompt, true);
         }
     });

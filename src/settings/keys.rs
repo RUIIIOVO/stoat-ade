@@ -679,7 +679,7 @@ pub(super) fn confirm(ctx: &Context, app: &mut App, dialog: &Dialog) -> bool {
     } else {
         (
             s.t("替换快捷键？", "Replace shortcut?"),
-            Button::primary(s.t("替换", "Replace")).guarded(),
+            Button::primary(s.t("替换", "Replace")),
         )
     };
     let choice = dialog::confirm(

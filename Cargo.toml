@@ -62,4 +62,5 @@ wgpu = { version = "27", default-features = false, features = ["dx12", "vulkan"]
 wgpu = { version = "27", default-features = false, features = ["vulkan", "gles"] }
 
 [build-dependencies]
+kubai-icons = "0.40.0"
 winresource = "0.1.23"
